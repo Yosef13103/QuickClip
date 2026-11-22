@@ -725,7 +725,7 @@
       ],
       "effort": "medium",
       "status": "implemented",
-      "candidate": "33d7a612eed6fe7dcc01bde088bd6c1cbc94641e",
+      "candidate": "8b3578cd9416cc2a96ce8d2a95e11f88a772f1f9",
       "gates": {
         "local": "pass",
         "ci": "pending",
@@ -734,11 +734,12 @@
       },
       "evidence": [
         "Draft #88 final WPF regression passed Gallery card staging, truthful rail, source-verified playback restart, rapid source switching and fullscreen client layout.",
-        "Generated-media WPF source switching includes a superseded media probe; owner timing and GPU behavior remain pending.",
-        "docs/owner-field-polish.md#local-regression-evidence"
+        "docs/owner-field-polish.md#local-regression-evidence",
+        "2026-11-23 isolated Personal strict Release build passed with zero warnings and errors. Full suite: 1031 passed, 24 opt-in skips. Generated MP4 WPF passed readiness, fade, cancel, missing and corrupt clips, rapid navigation, HWND reuse, draft restart and single-mix export.",
+        "Private evidence: .quickclip-local/agent/evidence/W2-F02-editor-open. Generated-media warm median first-frame-to-ready fell from 120 ms to 74 ms. Cold readiness and the warm 95th percentile were worse in these runs."
       ],
       "blocker": null,
-      "next_action": "Test slow and unavailable sources, reduced motion and monitor transitions."
+      "next_action": "Verify physical composition, reduced motion and mixed DPI. Real HDD RAID0 timing is pending. Coordinate the pre-dispatch Gallery file-existence check with the Gallery worktree."
     },
     {
       "id": "W2-F03",
