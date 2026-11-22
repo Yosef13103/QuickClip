@@ -60,9 +60,72 @@ public sealed class GuidedSetupRenderTests
                 var sources = (GamesSettingsView)view.FindName("GamesPage")!;
                 var catalog = (System.Windows.Controls.ListBox)sources.FindName("Games")!;
                 var apps = (System.Windows.Controls.ItemsControl)sources.FindName("Applications")!;
-                var appsRow = Assert.IsType<System.Windows.Controls.ListBoxItem>(catalog.Items[0]);
+                var appsRow = Assert.IsType<System.Windows.Controls.ListBoxItem>(catalog.Items[1]);
                 var appsRoot = Assert.IsType<System.Windows.Controls.StackPanel>(appsRow.Content);
                 Assert.Contains(apps, appsRoot.Children.Cast<UIElement>());
+                var search = Assert.IsType<System.Windows.Controls.TextBox>(sources.FindName("Search"));
+                var placeholder = Assert.IsType<System.Windows.Controls.ListBoxItem>(catalog.Items[3]);
+                Assert.Same(placeholder, sources.FindName("SearchAnchorItem"));
+                Assert.False(catalog.IsAncestorOf(search)); // Filtering cannot recycle the input.
+                search.Text = "port";
+                search.CaretIndex = search.Text.Length;
+                search.Text += "al";
+                search.CaretIndex = search.Text.Length;
+                Assert.Same(search, sources.FindName("Search"));
+                Assert.Equal("portal", search.Text);
+                Assert.Equal(6, search.CaretIndex);
+                Assert.Equal(120, GamesSettingsView.StickySearchTop(400, 280));
+                Assert.Equal(0, GamesSettingsView.StickySearchTop(400, 460));
+                search.Clear();
+                typeof(GamesSettingsView).GetMethod("AttachStickySearch",
+                    BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sources, []);
+                SaveFrame(view, Path.Combine(output, "sources-inline-search.png"));
+
+                // Fixture rows make the list tall enough to scroll past the anchor,
+                // without scanning installed games or touching the real profile.
+                var collection = Assert.IsType<System.Windows.Data.CompositeCollection>(catalog.ItemsSource);
+                for (int i = 0; i < 24; i++)
+                    collection.Add(new System.Windows.Controls.ListBoxItem
+                    {
+                        Content = $"Fixture game {i + 1} · Ready to record",
+                        Focusable = false, Height = 60
+                    });
+                SaveFrame(view, Path.Combine(output, "sources-catalog-fixture.png"));
+                var findScroller = typeof(GamesSettingsView).GetMethod("FindPageScrollViewer",
+                    BindingFlags.NonPublic | BindingFlags.Static)!;
+                var scroller = Assert.IsType<System.Windows.Controls.ScrollViewer>(
+                    findScroller.Invoke(null, [catalog]));
+                double anchorY = placeholder.TranslatePoint(new Point(0, 0), catalog).Y
+                    + scroller.VerticalOffset;
+                // VirtualizingStackPanel refines its scroll estimate as rows materialize.
+                // Reapply the same target after layout, just as successive wheel ticks do.
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    scroller.ScrollToVerticalOffset(anchorY + 140);
+                    view.UpdateLayout();
+                }
+                SaveFrame(view, Path.Combine(output, "sources-sticky-search.png"));
+                var dock = Assert.IsType<System.Windows.Controls.Border>(sources.FindName("SearchDock"));
+                var transform = Assert.IsType<TranslateTransform>(
+                    sources.FindName("SearchDockTransform"));
+                Assert.Equal(Visibility.Visible, dock.Visibility);
+                Assert.True(transform.Y >= 0 && transform.Y <= 1,
+                    $"Dock y={transform.Y:F1}; anchor document y={anchorY:F1}; scroller offset={scroller.VerticalOffset:F1}; " +
+                    $"scrollable={scroller.ScrollableHeight:F1}; viewport={scroller.ViewportHeight:F1}; " +
+                    $"current anchor y={placeholder.TranslatePoint(new Point(0, 0), catalog).Y:F1}");
+                Assert.Same(search, sources.FindName("Search"));
+                search.Text = "por";
+                search.CaretIndex = search.Text.Length;
+                search.Text += "tal";
+                search.CaretIndex = search.Text.Length;
+                Assert.Equal("portal", search.Text);
+                Assert.Equal(6, search.CaretIndex);
+                Assert.Same(search, sources.FindName("Search"));
+                Assert.Equal(Visibility.Visible, dock.Visibility);
+                // The in-flight filter refresh cannot collapse/recreate this input.
+                // The real WPF dispatcher processes the scroll restore after this event.
+                Assert.Same(search, sources.FindName("Search"));
+                Assert.Equal(6, search.CaretIndex);
 
                 settings.GuidedSetupStep = 6;
                 typeof(SettingsView).GetMethod("ShowGuideStep",

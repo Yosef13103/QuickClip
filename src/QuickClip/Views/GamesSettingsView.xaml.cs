@@ -64,11 +64,22 @@ public partial class GamesSettingsView : UserControl
     private int _uniqueCount, _manualCount, _retainedCount, _offlineCount;
     private GameRow? _expanded;
     private string _query = "";
+    private ScrollViewer? _catalogScroller;
+    private double? _searchAnchorDocumentY;
+    private bool _restoringSearchScroll;
+    private long _searchRevision;
     private static GameCatalogSettings State => AppSettings.Current.Games ?? new();
 
     public GamesSettingsView()
     {
         InitializeComponent();
+        // Search is a permanent sibling of the virtualized list. Only its rendered Y
+        // changes as the placeholder scrolls; filtering never recycles its TextBox.
+        Loaded += (_, _) => AttachStickySearch();
+        Unloaded += (_, _) => DetachStickySearch();
+        Games.SizeChanged += (_, _) => UpdateStickySearch();
+        SearchAnchorItem.Loaded += (_, _) => UpdateStickySearch();
+        SearchAnchorItem.LayoutUpdated += (_, _) => UpdateStickySearch();
         _ignoredExpander = new() { Header = "Ignored issues", Margin = new Thickness(4, 4, 0, 4) };
         _ignoredExpander.Expanded += IgnoredExpansion_Changed;
         _ignoredExpander.Collapsed += IgnoredExpansion_Changed;
@@ -122,6 +133,68 @@ public partial class GamesSettingsView : UserControl
     {
         Content = content, Focusable = false, HorizontalContentAlignment = HorizontalAlignment.Stretch,
     };
+
+    // The search input must never become a recycled ListBox item. The static
+    // placeholder marks its natural document position while the real input stays
+    // in a sibling overlay. ScrollUnit=Pixel gives offsets in WPF device units.
+    private void AttachStickySearch()
+    {
+        var scroller = FindPageScrollViewer(Games);
+        if (ReferenceEquals(scroller, _catalogScroller))
+        {
+            UpdateStickySearch();
+            return;
+        }
+        DetachStickySearch();
+        _catalogScroller = scroller;
+        if (scroller != null) scroller.ScrollChanged += CatalogScroll_Changed;
+        UpdateStickySearch();
+    }
+
+    private void DetachStickySearch()
+    {
+        if (_catalogScroller != null)
+            _catalogScroller.ScrollChanged -= CatalogScroll_Changed;
+        _catalogScroller = null;
+    }
+
+    private void CatalogScroll_Changed(object sender, ScrollChangedEventArgs e)
+    {
+        if (ReferenceEquals(e.OriginalSource, _catalogScroller))
+            UpdateStickySearch();
+    }
+
+    internal static double StickySearchTop(double documentY, double scrollY) =>
+        Math.Max(0, documentY - scrollY);
+
+    private void UpdateStickySearch()
+    {
+        // A CompositeCollection refresh can temporarily scroll the catalog to zero.
+        // Never collapse the active TextBox while its scroll position is being restored.
+        if (_restoringSearchScroll) return;
+        var scroller = _catalogScroller;
+        if (scroller == null || Games.ActualHeight <= 0) return;
+        if (Games.IsAncestorOf(SearchAnchorItem))
+        {
+            var top = SearchAnchorItem.TranslatePoint(new Point(0, 0), Games).Y;
+            if (double.IsFinite(top))
+                _searchAnchorDocumentY = top + scroller.VerticalOffset;
+        }
+        if (_searchAnchorDocumentY is not { } documentY)
+        {
+            SearchDock.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        double naturalY = documentY - scroller.VerticalOffset;
+        if (naturalY >= Games.ActualHeight)
+        {
+            SearchDock.Visibility = Visibility.Collapsed;
+            return;
+        }
+        SearchDockTransform.Y = StickySearchTop(documentY, scroller.VerticalOffset);
+        SearchDock.Visibility = Visibility.Visible;
+    }
 
     // Even a ListBox with its scrollbar disabled owns an internal ScrollViewer
     // that consumes wheel events. Forward them to the page's virtualized scroller.
@@ -613,9 +686,36 @@ public partial class GamesSettingsView : UserControl
 
     private void Search_Changed(object sender, TextChangedEventArgs e)
     {
+        // Filtering can reset the CompositeCollection's scroll position. Don't
+        // collapse the focused TextBox while the original position is restored.
+        var scroller = _catalogScroller;
+        bool wasVisible = SearchDock.Visibility == Visibility.Visible && scroller != null;
+        bool wasSticky = wasVisible && SearchDockTransform.Y <= 1 && _searchAnchorDocumentY.HasValue;
+        double previousOffset = scroller?.VerticalOffset ?? 0;
+        long revision = ++_searchRevision;
+        if (wasVisible) _restoringSearchScroll = true;
+
         _query = Search.Text.Trim();
         RefreshIssueViews();
         UpdateCount();
+
+        if (!wasVisible) return;
+        _ = Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (revision != _searchRevision) return;
+            try
+            {
+                if (_catalogScroller == null) return;
+                double target = wasSticky && _searchAnchorDocumentY is { } anchor
+                    ? anchor : previousOffset;
+                _catalogScroller.ScrollToVerticalOffset(Math.Min(target, _catalogScroller.ScrollableHeight));
+            }
+            finally
+            {
+                _restoringSearchScroll = false;
+                UpdateStickySearch();
+            }
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void Render()
