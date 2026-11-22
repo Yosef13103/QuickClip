@@ -142,4 +142,182 @@ public sealed class DiscordGroupPolicyTests
         Assert.Equal(ActivityState.Joining, Step(16,true,false)); // one incomplete probe retains prior state
         Assert.Equal(ActivityState.Idle, Step(17,false,true,false));
     }
+
+    [Fact]
+    public void Delayed_consumption_and_duplicate_reads_cannot_extend_the_probe_lease()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var first = (Probe(Window(1)), clock.GetTimestamp());
+        clock.Advance(2);
+        evidence.Reconcile(first, DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        Assert.Equal(TimeSpan.FromSeconds(1), evidence.Remaining);
+
+        evidence.Reconcile(first, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        clock.Advance(1);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        evidence.Reconcile(first, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Equal(DiscordGroupStatus.Unknown, evidence.Decision.Status);
+
+        var delayed = (Probe(Window(2)), clock.GetTimestamp());
+        clock.Advance(4);
+        evidence.Reconcile(delayed, DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        Assert.Empty(evidence.Decision.Targets);
+
+        var fresh = (Probe(Window(2)), clock.GetTimestamp());
+        evidence.Reconcile(fresh, DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        Assert.Equal(new[] { Window(2) }, evidence.Decision.Targets);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+    }
+
+    [Fact]
+    public void Stalled_and_incomplete_probes_can_only_keep_survivors_until_the_original_deadline()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var survivor = Window(1);
+        var closed = Window(2);
+        var newWindow = Window(3);
+        evidence.Reconcile((Probe(survivor, closed), clock.GetTimestamp()),
+            DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        long? original = evidence.VerifiedAt;
+
+        clock.Advance(1);
+        var incomplete = (Probe(survivor, newWindow) with { Windows = null }, clock.GetTimestamp());
+        evidence.Reconcile(incomplete, DiscordCaptureMode.WhileOpen, false, true, owner => owner != closed);
+        Assert.Equal(new[] { survivor }, evidence.Decision.Targets);
+        Assert.Equal(original, evidence.VerifiedAt);
+
+        clock.Advance(1);
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Equal(new[] { survivor }, evidence.Decision.Targets);
+        Assert.Equal(original, evidence.VerifiedAt);
+        clock.Advance(1);
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Empty(evidence.Decision.Targets);
+        Assert.Null(evidence.VerifiedAt);
+    }
+
+    [Fact]
+    public void Failed_window_enumeration_cannot_advance_call_join_or_leave()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var sample = Probe(Window(1));
+        void Observe(ProbeResult result, bool capturing = false) =>
+            evidence.Reconcile((result, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+                false, capturing, _ => true);
+
+        Observe(sample);
+        Assert.Equal(ActivityState.Joining, evidence.Activity);
+        clock.Advance(2);
+        Observe(sample with { Windows = null });
+        Assert.Equal(ActivityState.Joining, evidence.Activity);
+        Assert.Empty(evidence.Decision.Targets);
+        clock.Advance(1);
+        Observe(sample);
+        Assert.Equal(ActivityState.LikelyConnected, evidence.Activity);
+        Assert.Equal(new[] { Window(1) }, evidence.Decision.Targets);
+
+        var quiet = sample with { MatchingOwners = 0 };
+        clock.Advance(1);
+        Observe(quiet with { Windows = null }, true);
+        Assert.Equal(ActivityState.LikelyConnected, evidence.Activity);
+        clock.Advance(1);
+        Observe(quiet, true);
+        Assert.Equal(ActivityState.Leaving, evidence.Activity);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        clock.Advance(2);
+        Observe(quiet, true);
+        clock.Advance(2);
+        Observe(quiet with { Windows = null }, true);
+        Assert.Equal(ActivityState.Leaving, evidence.Activity);
+        clock.Advance(1);
+        Observe(quiet, true);
+        Assert.Equal(ActivityState.Idle, evidence.Activity);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Restart_or_priority_preemption_discards_in_flight_evidence(bool manual)
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var mode = manual ? DiscordCaptureMode.Manual : DiscordCaptureMode.WhileOpen;
+        var sample = Probe(Window(1)) with { MatchingOwners = 0 };
+        evidence.Reconcile((sample, clock.GetTimestamp()), mode, manual, false, _ => true);
+        var previous = evidence.VerifiedAt;
+        Assert.True(evidence.MaySave(previous, _ => true, () => false));
+        clock.Advance(1);
+        var pending = (sample, clock.GetTimestamp());
+        evidence.Reset(pending.Item2);
+
+        evidence.Reconcile(pending, mode, manual, false, _ => true);
+        Assert.Equal(DiscordGroupStatus.Unknown, evidence.Decision.Status);
+        Assert.False(evidence.MaySave(previous, _ => true, () => false));
+
+        clock.Advance(1);
+        evidence.Reconcile((sample, clock.GetTimestamp()), mode, manual, false, _ => true);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+    }
+
+    [Fact]
+    public void Expiry_during_save_blocks_each_publication_attempt_even_after_renewal()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var sample = Probe(Window(1));
+        void Observe() => evidence.Reconcile((sample, clock.GetTimestamp()),
+            DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Observe();
+        long? saveEvidence = evidence.VerifiedAt;
+        bool MayPublish() => evidence.MaySave(saveEvidence, _ => true, () => false);
+        Assert.True(MayPublish());
+
+        using var fixture = new PublicationFiles();
+        var directory = fixture.Directory;
+        string existing = Path.Combine(directory, "Clip.mp4");
+        File.WriteAllText(existing, "existing");
+        string staged = QuickClip.Gallery.ClipNaming.ReserveStagingPath(directory, ".mp4");
+        File.WriteAllText(staged, "new");
+        clock.Advance(2);
+        int attempts = 0;
+        Assert.Throws<IOException>(() => Recorder.PublishDiscordReplay(staged, directory, "Clip", () =>
+        {
+            if (++attempts == 2)
+            {
+                clock.Advance(1);
+                Observe();
+            }
+            return MayPublish();
+        }));
+        Assert.Equal(2, attempts);
+        Assert.Equal("new", File.ReadAllText(staged));
+        Assert.Equal("existing", File.ReadAllText(existing));
+        Assert.False(File.Exists(Path.Combine(directory, "Clip (2).mp4")));
+
+        saveEvidence = evidence.VerifiedAt;
+        string path = Recorder.PublishDiscordReplay(staged, directory, "Clip", MayPublish);
+        Assert.Equal("Clip (2).mp4", Path.GetFileName(path));
+        Assert.Equal("new", File.ReadAllText(path));
+        Assert.False(File.Exists(staged));
+    }
+
+    private sealed class ProbeClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        internal void Advance(int seconds) => _timestamp += seconds * TimestampFrequency;
+    }
+
+    private sealed class PublicationFiles : IDisposable
+    {
+        internal string Directory { get; } = System.IO.Directory.CreateTempSubdirectory("qc-discord-save-").FullName;
+        public void Dispose() => System.IO.Directory.Delete(Directory, recursive: true);
+    }
 }

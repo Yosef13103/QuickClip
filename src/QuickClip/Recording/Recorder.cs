@@ -157,7 +157,9 @@ internal sealed partial class Recorder
                 Guid session = _replaySession;
                 if (AppProfile.IsPersonal && _poll != null)
                 {
-                    if (IsRunning) CaptureEngine.RestartVideo();
+                    if (IsRunning && !_discordActive) CaptureEngine.RestartVideo();
+                    // A companion restart needs a fresh window observation.
+                    ResetDiscordObservation(stop: true);
                     ReconcilePersonal();
                 }
                 else if (IsRunning && _replaySession == session)
@@ -475,6 +477,7 @@ internal sealed partial class Recorder
             bool splitChat = RecordingPresets.SplitChat(s), splitMusic = RecordingPresets.SplitMusic(s);
             AudioTracks = endpoints?.Count ?? (1 + (splitChat ? 1 : 0) + (splitMusic ? 1 : 0) + (separateMics ? mics.Count : Math.Min(mics.Count, 1)));
 
+            if (companion != null && !_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt)) return;
             Error = CaptureEngine.Start(monitor?.DeviceName ?? "", aspect, captureFps,
                 companion != null || scaled ? w : 0, companion != null || scaled ? h : 0, encoder, VideoKbps,
                 RecordingPresets.AudioKbps, videoOptions.ReplaySeconds, s.CaptureCursor, splitChat, splitMusic, mics, separateMics, endpoints,
@@ -552,6 +555,11 @@ internal sealed partial class Recorder
         Interlocked.Increment(ref _replayGeneration);
         bool stopNative = IsRunning;
         IsRunning = false;
+        if (_discordActive)
+        {
+            _discordEvidence.Revoke();
+            _discordLeaseTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
         _discordActive = false;
         if (stopNative) CaptureEngine.Stop();
         _runningEndpointPlan = [];
@@ -729,10 +737,13 @@ internal sealed partial class Recorder
             bool gameTriggered;
             EndpointTrack[] savedEndpointPlan;
             EndpointTrack[] savedEndpointPreferences;
+            long? discordEvidence;
             lock (_gate)
             {
+                // Probe renewal can keep capture running, but it cannot extend this save.
+                discordEvidence = _discordActive ? _discordEvidence.VerifiedAt : null;
                 if (!IsRunning || generation != _replayGeneration ||
-                    (AppProfile.IsPersonal && !(_discordActive ? MaySaveDiscord(s) :
+                    (AppProfile.IsPersonal && !(_discordActive ? MaySaveDiscord(AppSettings.Current, discordEvidence) :
                     MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested))) ||
                     CaptureEngine.GetReplayPosition() is not { } active)
                     throw new IOException("The recording session has ended.");
@@ -772,6 +783,15 @@ internal sealed partial class Recorder
             CaptureEngine.ReplaySpan span = default;
             CaptureEngine.ReplayVideo video = default;
             cancellationToken.ThrowIfCancellationRequested();
+            if (discordEvidence.HasValue)
+            {
+                lock (_gate)
+                {
+                    if (!IsRunning || _replaySession != sessionId ||
+                        !MaySaveDiscord(AppSettings.Current, discordEvidence))
+                        throw new IOException("The recording session has ended.");
+                }
+            }
             long nativeStarted = requestedAtTick.HasValue ? Stopwatch.GetTimestamp() : 0;
             string? error = CaptureEngine.SaveReplay(stagingPath, seconds, mediaTitle, position,
                 requestedSeconds.HasValue, anchors, out span, out video);
@@ -804,11 +824,23 @@ internal sealed partial class Recorder
             string path;
             lock (_gate)
             {
-                if (AppProfile.IsPersonal && (!IsRunning || _replaySession != sessionId ||
-                    !(_discordActive ? MaySaveDiscord(s) :
-                        MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested)) || CaptureEngine.VideoSourceLost()))
-                    throw new IOException("The recording source changed before the replay could be saved.");
-                path = ClipNaming.Publish(stagingPath, dir, stem, ".mp4");
+                if (discordEvidence.HasValue)
+                {
+                    path = PublishDiscordReplay(stagingPath, dir, stem, () =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return IsRunning && _replaySession == sessionId &&
+                            MaySaveDiscord(AppSettings.Current, discordEvidence);
+                    });
+                }
+                else
+                {
+                    if (AppProfile.IsPersonal && (!IsRunning || _replaySession != sessionId || _discordActive ||
+                        !MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested) ||
+                        CaptureEngine.VideoSourceLost()))
+                        throw new IOException("The recording source changed before the replay could be saved.");
+                    path = ClipNaming.Publish(stagingPath, dir, stem, ".mp4");
+                }
             }
             complete = true;
             TimeSpan? actual = span.DurationUs >= 0 ? ReplayMarkers.Time(span.DurationUs) : null;
