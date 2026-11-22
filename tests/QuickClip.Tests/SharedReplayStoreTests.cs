@@ -417,9 +417,10 @@ public sealed class SharedReplayStoreTests
     }
 
     [Fact]
-    public void Explicit_cleanup_only_recycles_verified_old_unreferenced_sources_and_respects_active_readers()
+    public void External_manifest_copies_and_undo_keep_shared_sources_pinned_even_after_confirmation()
     {
-        string root = Directory.CreateTempSubdirectory("qc-shared-reclaim-").FullName;
+        string root = Directory.CreateTempSubdirectory("qc-shared-retained-").FullName;
+        string external = Directory.CreateTempSubdirectory("qc-shared-external-").FullName;
         try
         {
             Guid session = Guid.NewGuid();
@@ -433,40 +434,43 @@ public sealed class SharedReplayStoreTests
                     return Receipt(path, session, interval.FirstUs, interval.LastUs);
                 }, () => true, _authorizationGate);
 
-            var future = DateTimeOffset.UtcNow.AddDays(2);
-            Assert.Empty(store.InspectReclaimable(future)); // Active manifest owns its MKV
+            string source = Assert.Single(clip.Manifest.VerifiedPaths(root));
+            string copied = Path.Combine(external, "copied.qclip");
+            File.Copy(clip.Path, copied);
             File.Move(clip.Path, clip.Path + ".deleted");
-            var orphan = Assert.Single(store.InspectReclaimable(future));
-            Assert.StartsWith("source-", Path.GetFileName(orphan.Path));
+            Assert.Equal(root, SharedReplayManifest.LocateRoot(copied, root));
+            Assert.Equal(source, Assert.Single(SharedReplayManifest.Read(copied).VerifiedPaths(root)));
+
+            var future = DateTimeOffset.UtcNow.AddDays(2);
+            Assert.Empty(store.InspectReclaimable(future));
+            var media = MediaSource.Capture(source);
+            var proposed = new SharedReplayStore.ReclaimCandidate(source, media.Stamp, media.Stamp.Bytes);
             Assert.Throws<InvalidOperationException>(() =>
-                store.ReclaimUnreferenced([orphan], false, _ => true, future));
+                store.ReclaimUnreferenced([proposed], false, _ => true, future));
 
             int calls = 0;
-            using (MediaOwnership.Current.TryAcquire([MediaSource.Capture(orphan.Path)], []))
+            using (MediaOwnership.Current.TryAcquire([media], []))
             {
-                var blocked = store.ReclaimUnreferenced([orphan], true,
+                var held = store.ReclaimUnreferenced([proposed], true,
                     _ => { calls++; return true; }, future);
-                Assert.Equal(0, blocked.Files);
-                Assert.Equal(0, calls);
+                Assert.Equal(0, held.Files);
+                Assert.Equal(0, held.Bytes);
             }
-            // A restored clip reference always wins over the cleanup preview.
-            File.Move(clip.Path + ".deleted", clip.Path);
-            Assert.Equal(0, store.ReclaimUnreferenced([orphan], true,
-                _ => { calls++; return true; }, future).Files);
-            Assert.Equal(0, calls);
 
-            File.Move(clip.Path, clip.Path + ".deleted");
-            var recycled = store.ReclaimUnreferenced([orphan], true, path =>
-            {
-                calls++;
-                File.Move(path, path + ".recycled");
-                return true;
-            }, future);
-            Assert.Equal(1, recycled.Files);
-            Assert.Equal(orphan.Bytes, recycled.Bytes);
-            Assert.Equal(1, calls);
+            File.Move(clip.Path + ".deleted", clip.Path); // Undo of logical deletion.
+            var restored = store.ReclaimUnreferenced([proposed], true,
+                _ => { calls++; return true; }, future);
+            Assert.Equal(0, restored.Files);
+            Assert.Equal(0, restored.Bytes);
+            Assert.Equal(0, calls);
+            Assert.True(File.Exists(source));
+            Assert.Equal(source, Assert.Single(SharedReplayManifest.Read(clip.Path).VerifiedPaths(root)));
         }
-        finally { Directory.Delete(root, recursive: true); }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(external, recursive: true);
+        }
     }
 
     private static ReplaySaveReceipt Receipt(string path, Guid session, long first, long last, long epoch = 1) =>

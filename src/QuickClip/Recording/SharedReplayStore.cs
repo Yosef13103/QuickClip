@@ -167,77 +167,24 @@ internal sealed class SharedReplayStore
     internal sealed record ReclaimResult(int Files, long Bytes);
 
     /// <summary>
-    /// Preview only. Requires a verified catalog record, correctly named
-    /// app-owned file, no live manifest reference and a 24-hour Undo grace.
-    /// Returns no candidates while a recorder is actively capturing.
+    /// Pooled source reclamation is unavailable while independent .qclip copies
+    /// can reference the source pool without being registered in this catalog.
+    /// A root-local scan cannot prove that a source is unreferenced globally.
     /// </summary>
-    internal ReclaimCandidate[] InspectReclaimable(DateTimeOffset now)
-    {
-        lock (PoolGate)
-        {
-            if (Recorder.Instance.IsRunning) return [];
-            var refs = LiveReferences(); // any bad manifest/source aborts cleanup
-            string pool = SharedReplayManifest.Pool(_root);
-            var results = new List<ReclaimCandidate>();
-            foreach (var source in _catalog.VerifiedAll())
-            {
-                string path = source.Media.Path;
-                if (!LibraryFiles.Within(path, pool) || refs.ContainsKey(path))
-                    continue;
-                string? directory = Path.GetDirectoryName(path);
-                if (!string.Equals(directory,
-                    Path.Combine(pool, source.Session.ToString("N")),
-                    StringComparison.OrdinalIgnoreCase))
-                    continue;
-                string stem = Path.GetFileNameWithoutExtension(path);
-                if (!stem.StartsWith("source-", StringComparison.Ordinal) ||
-                    !Guid.TryParseExact(stem[7..], "N", out _) ||
-                    Path.GetExtension(path) != ".mkv")
-                    continue;
-                if (source.Media.Stamp.Modified <= 0 ||
-                    now - new DateTimeOffset(new DateTime(source.Media.Stamp.Modified, DateTimeKind.Utc))
-                        < TimeSpan.FromDays(1))
-                    continue;
-                results.Add(new(path, source.Media.Stamp, source.Media.Stamp.Bytes));
-            }
-            return results.ToArray();
-        }
-    }
+    internal ReclaimCandidate[] InspectReclaimable(DateTimeOffset now) => [];
 
     /// <summary>
-    /// Explicitly confirmed storage cleanup only. Freshly rechecks every
-    /// manifest, file identity and MediaJob ownership before recycling MKVs.
-    /// Undo of a previously recycled logical clip may require restoring its
-    /// separately recycled source; the UI must warn users before confirmation.
-    /// Never silently hard-delete shared source media.
+    /// Fail closed even for confirmed or stale callers. No supplied recycle
+    /// callback may be invoked until complete external reference ownership
+    /// and Undo/reader safety are implemented and independently validated.
     /// </summary>
     internal ReclaimResult ReclaimUnreferenced(
         IReadOnlyList<ReclaimCandidate> proposed, bool explicitlyConfirmed,
         Func<string, bool> recycle, DateTimeOffset now)
     {
-        if (!explicitlyConfirmed) throw new InvalidOperationException("Explicit storage cleanup confirmation required.");
-        lock (PoolGate)
-        {
-            if (Recorder.Instance.IsRunning) return new(0, 0);
-            var current = InspectReclaimable(now)
-                .ToDictionary(c => c.Path, StringComparer.OrdinalIgnoreCase);
-            int removed = 0;
-            long bytes = 0;
-            foreach (var entry in proposed)
-            {
-                if (!current.TryGetValue(entry.Path, out var fresh) ||
-                    fresh.Stamp != entry.Stamp || fresh.Bytes != entry.Bytes)
-                    continue;
-                using var exclusive = MediaOwnership.Current.TryMutate(entry.Path);
-                if (exclusive == null) continue;
-                var source = MediaSource.Capture(entry.Path);
-                if (source.Stamp != fresh.Stamp) continue;
-                if (!recycle(entry.Path)) continue;
-                removed++;
-                bytes += entry.Bytes;
-            }
-            return new(removed, bytes);
-        }
+        if (!explicitlyConfirmed)
+            throw new InvalidOperationException("Explicit storage cleanup confirmation required.");
+        return new(0, 0);
     }
 
     /// <summary>

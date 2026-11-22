@@ -737,54 +737,6 @@ public partial class SettingsView : UserControl
         catch (Exception ex) { CaptureDiagnostics.Text = ex.Message; }
     }
 
-    private async void ReclaimSource_Click(object sender, RoutedEventArgs e)
-    {
-        if (!AppProfile.IsPersonal || Recorder.Instance.IsRunning)
-        {
-            ModalDialog.Show(Window.GetWindow(this),
-                "Stop recording before reviewing shared source cleanup.", "Shared source storage");
-            return;
-        }
-        ReclaimSourceButton.IsEnabled = false;
-        try
-        {
-            var store = new SharedReplayStore(AppSettings.Current.ClipsFolder,
-                ReplaySegmentCatalog.Current);
-            var candidates = await Task.Run(() => store.InspectReclaimable(DateTimeOffset.UtcNow));
-            if (candidates.Length == 0)
-            {
-                ModalDialog.Show(Window.GetWindow(this),
-                    "No eligible unreferenced source files were found. Active clips, recently created sources and files needed by Undo are retained.",
-                    "Shared source storage");
-                return;
-            }
-            long total = candidates.Sum(item => item.Bytes);
-            bool confirmed = ModalDialog.ConfirmAction(Window.GetWindow(this),
-                $"{candidates.Length} unreferenced source file(s), {Fmt.Size(total)}, are eligible for cleanup.\n\n" +
-                "The sources are at least 24 hours old and not referenced by any current shared clip. " +
-                "They will go to the Windows Recycle Bin. Emptying the bin frees disk space.\n\n" +
-                "Warning: If you later restore an OLD deleted .qclip from the Recycle Bin, " +
-                "you may also need to restore its source MKVs for that clip to play.",
-                "Reclaim shared storage", "Move unreferenced sources to Recycle Bin",
-                "Keep all sources", destructive: true);
-            if (!confirmed) return;
-            var result = await Task.Run(() => store.ReclaimUnreferenced(candidates,
-                explicitlyConfirmed: true, RecycleBin.TrySend, DateTimeOffset.UtcNow));
-            ModalDialog.Show(Window.GetWindow(this),
-                $"Moved {result.Files} unreferenced source file(s), {Fmt.Size(result.Bytes)}, to the Recycle Bin.\n\n" +
-                "No referenced source files were moved. Empty the Recycle Bin only when you no longer need to recover these files.",
-                "Shared source storage");
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
-        {
-            Log.Failure(DiagnosticCategory.Library, "Shared source cleanup could not be verified", ex);
-            ModalDialog.Show(Window.GetWindow(this),
-                "Cleanup was stopped without deleting any referenced files:\n\n" + ex.Message,
-                "Shared source storage", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-        finally { ReclaimSourceButton.IsEnabled = true; }
-    }
-
     private void FilenameTemplate_Changed(object sender, TextChangedEventArgs e)
     {
         if (FilenamePreview == null) return;
