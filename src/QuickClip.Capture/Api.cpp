@@ -578,6 +578,7 @@ extern "C"
     // Captures the smallest decodable source containing [fromUs,toUs].
     // The preceding keyframe may live earlier than fromUs. Callers must use
     // reported firstUs, never assume packet-accurate trim or source permissions.
+    // Status 2 is success with a late start proven by the initial video packet.
     __declspec(dllexport) int qc_save_replay_range_with_video(
         const wchar_t* path, int64_t fromUs, int64_t toUs, const wchar_t* title, int64_t session,
         QcReplaySpan* span, QcReplayVideo* savedVideo, wchar_t* error, int errorLength)
@@ -598,8 +599,10 @@ extern "C"
         }
         std::string message;
         int seconds = static_cast<int>((toUs - fromUs + 999'999) / 1'000'000);
+        bool shortenedAtSessionStart = false;
         if (g_engine->Save(path, seconds, title ? title : L"", message, span, nullptr, 0, toUs,
-                           savedVideo, fromUs)) return 1;
+                           savedVideo, fromUs, &shortenedAtSessionStart))
+            return shortenedAtSessionStart ? 2 : 1;
         CopyError(message, error, errorLength);
         return 0;
     }
@@ -669,12 +672,13 @@ extern "C"
         }
         std::fill_n(streamCounts, 4, 0);
         int64_t first = 0;
-        auto packets = ring.Snapshot(fromUs, toUs, first, span, nullptr, 0, 0);
+        bool shortenedAtSessionStart = false;
+        auto packets = ring.Snapshot(fromUs, toUs, first, span, nullptr, 0, 0, &shortenedAtSessionStart);
         for (auto& entry : packets)
         {
             ++streamCounts[entry.stream];
             av_packet_free(&entry.packet);
         }
-        return !packets.empty();
+        return packets.empty() ? 0 : shortenedAtSessionStart ? 2 : 1;
     }
 }

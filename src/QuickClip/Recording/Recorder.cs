@@ -29,6 +29,7 @@ internal sealed partial class Recorder
     private readonly ReplayMarkers _replayMarkers = new();
     private Guid _replaySession;
     private long _replayGeneration;
+    private SharedReplayStore.StartupBoundary? _replayStartup;
     private int _replayBufferSeconds;
     private RecordingVideoOptions? _activeVideoOptions;
     private ImmutableArray<EndpointTrack> _runningEndpointPlan = [];
@@ -556,6 +557,7 @@ internal sealed partial class Recorder
         if (stopNative) CaptureEngine.Stop();
         _runningEndpointPlan = [];
         _replaySession = Guid.Empty;
+        _replayStartup = null;
         _activeVideoOptions = null;
         _replayMarkers.Clear();
         (_sessionGame, _sessionGameId, _sessionDisplay, _desktopSource) = (null, null, null, null);
@@ -721,6 +723,7 @@ internal sealed partial class Recorder
             CaptureEngine.ReplayPosition position;
             ReplayMarkers.Candidate[] candidates;
             Guid sessionId;
+            SharedReplayStore.StartupBoundary? startup;
             int gameLookback;
             ReplayDesktopSource? desktopSource;
             string? gameContext;
@@ -740,6 +743,10 @@ internal sealed partial class Recorder
                 seconds = requestedSeconds ?? _replayBufferSeconds;
                 position = active;
                 sessionId = _replaySession;
+                if (_replayStartup is { } boundary &&
+                    (boundary.Session != sessionId || boundary.Epoch != active.Source))
+                    _replayStartup = null;
+                startup = _replayStartup;
                 desktopSource = _desktopSource;
                 candidates = _replayMarkers.Snapshot(position, sessionId);
                 gameLookback = requestedSeconds.HasValue ? Math.Min(seconds, _replayBufferSeconds) : seconds;
@@ -802,7 +809,7 @@ internal sealed partial class Recorder
                     cancellationToken.ThrowIfCancellationRequested();
                     string? saveError = CaptureEngine.SaveReplayRange(partial,
                         range.FirstUs, range.LastUs, mediaTitle, position,
-                        out var savedSpan, out var savedVideo);
+                        out var savedSpan, out var savedVideo, out bool shortenedAtSessionStart);
                     if (saveError != null) throw new IOException(saveError);
                     TimeSpan? actualSegment = savedSpan.DurationUs > 0
                         ? ReplayMarkers.Time(savedSpan.DurationUs) : null;
@@ -815,6 +822,7 @@ internal sealed partial class Recorder
                     {
                         DesktopSource = desktopSource, GameContext = gameContext,
                         GameContextId = gameId,
+                        ShortenedAtSessionStart = shortenedAtSessionStart,
                         VideoOutput = savedVideo.Width > 0 && savedVideo.Height > 0
                             ? new(savedVideo.Width, savedVideo.Height,
                                 savedVideo.FpsDenominator > 0
@@ -830,8 +838,13 @@ internal sealed partial class Recorder
                         ReplaySegmentCatalog.Current).Save(
                         sessionId, epoch, fromUs, toUs, dir,
                         ClipNaming.Stem(s.ClipFilenameTemplate, folder, firstTime, null),
-                        firstTime, folder, WriteRange, Authorized, cancellationToken);
+                        firstTime, folder, WriteRange, Authorized, cancellationToken, startup);
                     complete = true;
+                    if (shared.ProvenStartup is { } proven)
+                    {
+                        lock (_gate)
+                            if (Authorized()) _replayStartup = proven;
+                    }
                     var manifest = shared.Manifest;
                     // Rebase saved/bookmarked frames against the logical first
                     // source timestamp, never against slow MKV publication time.

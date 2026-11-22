@@ -69,17 +69,25 @@ namespace qc
     }
 
     std::vector<PacketRing::Entry> PacketRing::Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
-        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t boundedFrameUs)
+        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t boundedFrameUs,
+        bool* shortenedAtSessionStart)
     {
         std::lock_guard guard(lock_);
         if (boundedFrameUs > 0) fromUs = std::max(fromUs, toUs - windowUs_);
         int64_t firstKey = -1, start = -1, firstKeyInRange = -1, latest = -1;
+        bool firstKeyStartsSession = false;
         for (const auto& e : entries_)
         {
             if (e.stream != 0 || e.timeUs > toUs) continue;
             latest = std::max(latest, e.timeUs);
             if (!e.key) continue;
-            if (firstKey < 0 || e.timeUs < firstKey) firstKey = e.timeUs;
+            if (firstKey < 0 || e.timeUs < firstKey)
+            {
+                firstKey = e.timeUs;
+                // Only the initial graph's first video packet proves startup.
+                // Packet sequence keeps increasing across eviction and clears.
+                firstKeyStartsSession = e.sequence == 1 && e.source == 1;
+            }
             if (e.timeUs <= fromUs) start = std::max(start, e.timeUs);
             if (e.timeUs >= fromUs && (firstKeyInRange < 0 || e.timeUs < firstKeyInRange)) firstKeyInRange = e.timeUs;
         }
@@ -87,6 +95,8 @@ namespace qc
         else if (start < 0) start = firstKey;
         std::vector<Entry> result;
         startUs = start;
+        if (shortenedAtSessionStart)
+            *shortenedAtSessionStart = fromUs == 0 && start > 0 && start == firstKey && firstKeyStartsSession;
         if (start < 0 || (boundedFrameUs > 0 && latest < fromUs)) return result;
         if (boundedFrameUs > 0) toUs = std::min(toUs, latest + boundedFrameUs);
         std::map<int64_t, int64_t> offsets;
@@ -1678,7 +1688,7 @@ namespace qc
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
         QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo,
-        int64_t requestedFromUs)
+        int64_t requestedFromUs, bool* shortenedAtSessionStart)
     {
         if (VideoSourceLost())
         {
@@ -1717,7 +1727,8 @@ namespace qc
                     // Segment ranges deliberately include the preceding IDR for
                     // correct decode/seek of the exact logical slice. Ordinary
                     // bounded Replay requests still begin at the next keyframe.
-                    bounded && requestedFromUs < 0 ? 1'000'000 / shared_->fps : 0);
+                    bounded && requestedFromUs < 0 ? 1'000'000 / shared_->fps : 0,
+                    shortenedAtSessionStart);
         }
         if (entries.empty())
         {

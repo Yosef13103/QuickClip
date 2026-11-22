@@ -18,6 +18,41 @@ public sealed class NativeSharedRangeTests
         [In] Frame[] frames, int frameCount, int bufferSeconds,
         long fromUs, long toUs, out CaptureEngine.ReplaySpan span, [Out] int[] streamCounts);
 
+    [Theory]
+    [InlineData(100_000)]
+    [InlineData(183_333)]
+    public void Only_zero_origin_ranges_report_a_shortened_session_start(long firstUs)
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Frame[] frames = [new(firstUs, 1, 1, 0), new(30_000_000, 1, 1, 0)];
+        int[] counts = new int[4];
+        Assert.Equal(2, qc_test_replay_ring_range(frames, frames.Length, 60,
+            0, 30_000_000, out var span, counts));
+        Assert.Equal(firstUs, span.FirstUs);
+        Assert.Equal([2, 2, 2, 2], counts);
+        Assert.Equal(1, qc_test_replay_ring_range(frames, frames.Length, 60,
+            1, 30_000_000, out span, counts));
+        Assert.Equal(firstUs, span.FirstUs);
+    }
+
+    [Theory]
+    [InlineData(64_000_000, 1, 0, 1)] // eviction
+    [InlineData(3_000_000, 1, 1, 1)] // clear without a change in source ID
+    [InlineData(3_000_000, 2, 1, 1)] // new epoch after a clear
+    [InlineData(3_000_000, 2, 0, 0)] // original epoch produced no video
+    public void A_later_ring_start_cannot_prove_startup(long firstUs, long source, int clear, int earlier)
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Frame[] frames = earlier != 0
+            ? [new(100_000, 1, 1, 0), new(firstUs, source, 1, clear)]
+            : [new(firstUs, source, 1, clear)];
+        Assert.Equal(1, qc_test_replay_ring_range(frames, frames.Length, 60,
+            0, firstUs + 1_000_000, out var span, new int[4]));
+        Assert.Equal(firstUs, span.FirstUs);
+    }
+
     [Fact]
     public void Native_range_includes_previous_IDR_and_all_four_audio_video_stems()
     {

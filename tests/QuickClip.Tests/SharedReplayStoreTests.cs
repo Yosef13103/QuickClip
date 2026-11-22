@@ -61,8 +61,10 @@ public sealed class SharedReplayStoreTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    [Fact]
-    public void Unauthorized_or_wrong_epoch_segments_never_publish_a_clip()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unauthorized_or_wrong_session_or_epoch_segments_never_publish_a_clip(bool wrongSession)
     {
         string root = Directory.CreateTempSubdirectory("qc-shared-reject-").FullName;
         try
@@ -80,12 +82,13 @@ public sealed class SharedReplayStoreTests
             Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
 
             Assert.Throws<InvalidDataException>(() => store.Save(session, 1, 0, 10_000_000,
-                game, "wrong epoch", DateTimeOffset.UtcNow, "Game",
+                game, "wrong identity", DateTimeOffset.UtcNow, "Game",
                 (path, interval) =>
                 {
                     File.WriteAllText(path, "fake MKV");
-                    return Receipt(path, session, interval.FirstUs, interval.LastUs) with
-                    { FirstSourceId = 2, LastSourceId = 2 };
+                    return Receipt(path, wrongSession ? Guid.NewGuid() : session,
+                        100_000, interval.LastUs, wrongSession ? 1 : 2) with
+                    { ShortenedAtSessionStart = true };
                 }, () => true));
             Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
         }
@@ -114,6 +117,166 @@ public sealed class SharedReplayStoreTests
             Assert.Equal(2.5, clip.Manifest.Duration);
             Assert.Equal(requestedCapture.AddMilliseconds(500), clip.Manifest.CapturedAt);
             Assert.Single(clip.Manifest.Slices);
+            Assert.Null(clip.ProvenStartup);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(100_000)]
+    [InlineData(183_333)]
+    public void Repeated_zero_origin_saves_keep_proven_start_and_write_only_uncovered_tails(long firstUs)
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-warm-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var catalog = new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3"));
+            var requestedCapture = DateTimeOffset.UnixEpoch;
+            var writes = new List<SharedTimelinePlanner.Range>();
+            var first = Save(30_000_000, null);
+            var startup = Assert.IsType<SharedReplayStore.StartupBoundary>(first.ProvenStartup);
+            Assert.Equal(new SharedReplayStore.StartupBoundary(session, 1, firstUs), startup);
+            string original = Assert.Single(first.Manifest.VerifiedPaths(root));
+            string originalBytes = File.ReadAllText(original);
+            var second = Save(40_000_000, startup);
+            var third = Save(55_000_000, startup);
+            var repeat = Save(55_000_000, startup);
+            var afterEviction = Save(60_000_000, startup);
+
+            Assert.Equal(
+                [new(0, 30_000_000), new(30_000_000, 40_000_000), new(40_000_000, 55_000_000),
+                    new(55_000_000, 60_000_000)],
+                writes);
+            Assert.Equal([1, 1, 1, 0, 1], new[]
+            {
+                first.NewSources, second.NewSources, third.NewSources, repeat.NewSources, afterEviction.NewSources,
+            });
+            Assert.Equal(0, repeat.NewBytes);
+            Assert.All(new[] { first, second, third, repeat, afterEviction }, saved =>
+            {
+                Assert.Equal(firstUs, saved.Manifest.FirstUs);
+                Assert.Equal(requestedCapture.AddTicks(firstUs * 10), saved.Manifest.CapturedAt);
+                Assert.Equal(original, saved.Manifest.VerifiedPaths(root)[0]);
+            });
+            Assert.Equal(third.Manifest.VerifiedPaths(root), repeat.Manifest.VerifiedPaths(root));
+            Assert.Equal(55_000_000, repeat.Manifest.LastUs);
+            Assert.Equal(originalBytes, File.ReadAllText(original));
+
+            SharedReplayStore.Result Save(long toUs, SharedReplayStore.StartupBoundary? boundary) =>
+                new SharedReplayStore(root, catalog).Save(session, 1, 0, toUs, Path.Combine(root, "Game"),
+                    "warm", requestedCapture, "Game", (path, missing) =>
+                    {
+                        writes.Add(missing);
+                        // The ring can advance after the request is captured.
+                        long oldestKeyframe = toUs == 60_000_000 ? 1_000_000 : firstUs;
+                        bool startsAtSessionStart = missing.FirstUs == 0 && oldestKeyframe == firstUs;
+                        long start = Math.Max(oldestKeyframe, missing.FirstUs - 1_000_000);
+                        File.WriteAllText(path, $"encoded source {start}-{missing.LastUs}");
+                        return Receipt(path, session, start, missing.LastUs) with
+                        { ShortenedAtSessionStart = startsAtSessionStart };
+                    }, () => true, startup: boundary);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Old_startup_boundary_is_ignored_after_session_or_epoch_change(bool restart)
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-identity-").FullName;
+        try
+        {
+            Guid oldSession = Guid.NewGuid();
+            Guid session = restart ? Guid.NewGuid() : oldSession;
+            long epoch = restart ? 1 : 2;
+            var store = new SharedReplayStore(root, new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            var saved = store.Save(session, epoch, 0, 30_000_000, Path.Combine(root, "Game"),
+                "new source", DateTimeOffset.UnixEpoch, "Game", (path, missing) =>
+                {
+                    Assert.Equal(0, missing.FirstUs);
+                    File.WriteAllText(path, "encoded source");
+                    return Receipt(path, session, 183_333, missing.LastUs, epoch) with
+                    { ShortenedAtSessionStart = restart };
+                }, () => true, startup: new(oldSession, 1, 100_000));
+            Assert.Equal(183_333, saved.Manifest.FirstUs);
+            if (restart)
+                Assert.Equal(new SharedReplayStore.StartupBoundary(session, epoch, 183_333), saved.ProvenStartup);
+            else
+                Assert.Null(saved.ProvenStartup);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void Positive_requests_keep_their_own_bounds_even_with_proven_startup()
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-positive-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var store = new SharedReplayStore(root, new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            var requestedCapture = DateTimeOffset.UnixEpoch;
+            var startup = new SharedReplayStore.StartupBoundary(session, 1, 100_000);
+            SharedReplayStore.Result Save(long fromUs, long toUs) => store.Save(session, 1, fromUs, toUs,
+                Path.Combine(root, "Game"), "clip", requestedCapture, "Game",
+                (path, missing) =>
+                {
+                    File.WriteAllText(path, "encoded source");
+                    return Receipt(path, session, Math.Max(missing.FirstUs, 100_000), missing.LastUs);
+                }, () => true, startup: startup);
+
+            Assert.Equal(100_000, Save(0, 30_000_000).Manifest.FirstUs);
+            Assert.Throws<InvalidDataException>(() => Save(50_000, 30_000_000));
+            var rolling = Save(3_000_000, 63_000_000);
+            Assert.Equal(3_000_000, rolling.Manifest.FirstUs);
+            Assert.Equal(requestedCapture, rolling.Manifest.CapturedAt);
+            Assert.Equal(1, rolling.NewSources);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Proven_startup_cannot_hide_eviction_missing_sources_or_an_internal_gap(int lostPart)
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-gap-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var store = new SharedReplayStore(root, new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            string game = Path.Combine(root, "Game");
+            var requestedCapture = DateTimeOffset.UnixEpoch;
+            var first = store.Save(session, 1, 0, 30_000_000, game, "first", requestedCapture, "Game",
+                (path, missing) =>
+                {
+                    File.WriteAllText(path, "initial video");
+                    return Receipt(path, session, 100_000, missing.LastUs) with
+                    { ShortenedAtSessionStart = true };
+                }, () => true);
+            var startup = Assert.IsType<SharedReplayStore.StartupBoundary>(first.ProvenStartup);
+            var tail = store.Save(session, 1, 40_000_000, 50_000_000, game, "tail", requestedCapture, "Game",
+                (path, missing) =>
+                {
+                    File.WriteAllText(path, "tail video");
+                    return Receipt(path, session, missing.FirstUs, missing.LastUs);
+                }, () => true);
+
+            // Cases: intact pool with a gap, missing first source, no valid pool sources.
+            if (lostPart > 0) File.Delete(Assert.Single(first.Manifest.VerifiedPaths(root)));
+            if (lostPart > 1) File.AppendAllText(Assert.Single(tail.Manifest.VerifiedPaths(root)), "tampered");
+            Assert.Throws<InvalidDataException>(() => store.Save(session, 1, 0, 50_000_000, game,
+                "reject", requestedCapture, "Game", (path, missing) =>
+                {
+                    Assert.Equal(lostPart == 0 ? 30_000_000 : 100_000, missing.FirstUs);
+                    Assert.Equal(lostPart > 1 ? 50_000_000 : 40_000_000, missing.LastUs);
+                    File.WriteAllText(path, "only later frames are still in the ring");
+                    return Receipt(path, session, 35_000_000, missing.LastUs);
+                }, () => true, startup: startup));
+            Assert.Equal(2, Directory.GetFiles(game, "*.qclip").Length);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -210,11 +373,11 @@ public sealed class SharedReplayStoreTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    private static ReplaySaveReceipt Receipt(string path, Guid session, long first, long last) =>
+    private static ReplaySaveReceipt Receipt(string path, Guid session, long first, long last, long epoch = 1) =>
         new(path, "Game", session, (int)((last - first) / 1_000_000),
             TimeSpan.FromTicks((last - first) * 10),
             TimeSpan.FromTicks((last - first) * 10),
             TimeSpan.FromTicks(first * 10), TimeSpan.FromTicks(last * 10),
-            1, 1, DateTimeOffset.UtcNow, [])
+            epoch, epoch, DateTimeOffset.UtcNow, [])
         { VideoOutput = new ReplayVideoOutput(1920, 1080, 60) };
 }

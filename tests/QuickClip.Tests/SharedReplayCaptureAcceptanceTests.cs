@@ -94,7 +94,7 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
                 {
                     string? failure = CaptureEngine.SaveReplayRange(stage,
                         missing.FirstUs, missing.LastUs, "Shared live source",
-                        latest, out var span, out var video);
+                        latest, out var span, out var video, out _);
                     Assert.Null(failure);
                     output.WriteLine($"Saved source {missing.FirstUs}..{missing.LastUs}; native {span.FirstUs}..{span.LastUs} duration={span.DurationUs} WxH={video.Width}x{video.Height}");
                     return new ReplaySaveReceipt(stage, "Live", session, lookback,

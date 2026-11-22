@@ -15,8 +15,13 @@ internal sealed class SharedReplayStore
     internal delegate ReplaySaveReceipt WriteRange(string stagingPath,
         SharedTimelinePlanner.Range interval);
 
+    internal sealed record StartupBoundary(Guid Session, long Epoch, long FirstUs);
+
     internal sealed record Result(string Path, SharedReplayManifest Manifest,
-        long NewBytes, int NewSources);
+        long NewBytes, int NewSources)
+    {
+        internal StartupBoundary? ProvenStartup { get; init; }
+    }
 
     private readonly string _root;
     private readonly ReplaySegmentCatalog _catalog;
@@ -33,7 +38,8 @@ internal sealed class SharedReplayStore
 
     internal Result Save(Guid session, long epoch, long fromUs, long toUs,
         string directory, string stem, DateTimeOffset capturedAt, string game,
-        WriteRange write, Func<bool> stillAuthorized, CancellationToken token = default)
+        WriteRange write, Func<bool> stillAuthorized, CancellationToken token = default,
+        StartupBoundary? startup = null)
     {
         if (session == Guid.Empty || epoch <= 0 || fromUs < 0 || toUs <= fromUs ||
             toUs - fromUs > 3_600_000_000L)
@@ -47,13 +53,18 @@ internal sealed class SharedReplayStore
         {
             token.ThrowIfCancellationRequested();
             if (!stillAuthorized()) throw new IOException("Recording source is no longer authorized.");
+            long initiallyRequestedFromUs = fromUs;
+            if (fromUs == 0 && startup is { FirstUs: > 0 } &&
+                startup.Session == session && startup.Epoch == epoch)
+                fromUs = startup.FirstUs;
+            bool appliedStartupBoundary = fromUs != initiallyRequestedFromUs;
             var available = EligibleSources(session, fromUs, toUs, epoch);
             // Existing physical MKVs from older standalone saves are excluded;
             // only this app-owned pool is eligible for reference sharing.
-            long initiallyRequestedFromUs = fromUs;
             var plan = SharedTimelinePlanner.Build(fromUs, toUs, available, epoch);
             long writtenBytes = 0;
             int sourcesAdded = 0;
+            long? provenStartUs = null;
             foreach (var missing in plan.Missing)
             {
                 token.ThrowIfCancellationRequested();
@@ -72,7 +83,7 @@ internal sealed class SharedReplayStore
                         // only when NOTHING earlier was reused; never mask an
                         // internal gap by shifting its start.
                         (written.FirstFrameTime.Ticks / 10 > missing.FirstUs &&
-                            (missing.FirstUs != fromUs || plan.Reused.Count != 0)) ||
+                            (appliedStartupBoundary || missing.FirstUs != fromUs || plan.Reused.Count != 0)) ||
                         written.LastFrameTime.Ticks / 10 < missing.FirstUs ||
                         written.LastFrameTime.Ticks / 10 < missing.LastUs - 250_000)
                         throw new InvalidDataException("The MKV source did not cover the authorized missing interval.");
@@ -83,6 +94,9 @@ internal sealed class SharedReplayStore
                     string final = Path.Combine(pool, "source-" + Guid.NewGuid().ToString("N") + ".mkv");
                     File.Move(staged, final);
                     _catalog.Register(written with { Path = final });
+                    if (missing.FirstUs == 0 && written.ShortenedAtSessionStart &&
+                        written.FirstFrameTime.Ticks / 10 > 0)
+                        provenStartUs = written.FirstFrameTime.Ticks / 10;
                     writtenBytes += bytes;
                     sourcesAdded++;
                 }
@@ -95,7 +109,9 @@ internal sealed class SharedReplayStore
             // If the recorder has only just started, its oldest retained IDR may
             // be newer than the user's requested lookback. Shorten explicitly
             // to actual source availability rather than inventing black frames.
-            if (plan.Reused.Count == 0 && sourcesAdded == 1 && available.Length > 0)
+            // Only native proof from the exact saved snapshot can carry this
+            // adjustment forward. A later retained keyframe is not proof.
+            if (!appliedStartupBoundary && plan.Reused.Count == 0 && sourcesAdded == 1 && available.Length > 0)
             {
                 long earliest = available.Where(s => s.FirstSourceId == epoch)
                     .Select(s => s.FirstUs).DefaultIfEmpty(fromUs).Min();
@@ -115,7 +131,10 @@ internal sealed class SharedReplayStore
             var manifest = SharedReplayManifest.FromSources(_root, session, epoch,
                 firstCapturedAt, game, parts, available);
             var published = manifest.Publish(directory, stem);
-            return new(published, manifest, writtenBytes, sourcesAdded);
+            return new(published, manifest, writtenBytes, sourcesAdded)
+            {
+                ProvenStartup = provenStartUs == fromUs ? new(session, epoch, fromUs) : null,
+            };
         }
     }
 
