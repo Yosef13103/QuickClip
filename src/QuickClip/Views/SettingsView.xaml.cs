@@ -578,6 +578,13 @@ public partial class SettingsView : UserControl
             if (!await Recorder.Instance.UpdateDisplayPermissionsAsync(update) && IsVisible)
                 ModalDialog.Show(Window.GetWindow(this), "Could not save display permissions.", "Settings");
         }
+        catch (Exception ex)
+        {
+            Log.Essential(DiagnosticCategory.Settings, "Updating display permissions failed", ex);
+            if (IsVisible)
+                ModalDialog.Show(Window.GetWindow(this),
+                    "Could not apply display permissions. Recording permissions were not granted. Try again.", "Settings");
+        }
         finally
         {
             CapturePermissionCard.IsEnabled = true;

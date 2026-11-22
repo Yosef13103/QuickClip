@@ -24,7 +24,7 @@ public partial class SettingsView
         ("Your games", "Find installed games or add a missing game."),
         ("Display permissions", "Allowed displays can capture everything visible, including messages. Only allow displays you want recorded."),
         ("Clip feedback", "Pick a sound and notification. Try the preview."),
-        ("You're ready", "Review your choices. Enable recording only when ready.")
+        ("You're ready", "Review your choices, then you're good to go.")
     ];
 
     internal void BeginGuidedSetup()
@@ -221,7 +221,7 @@ public partial class SettingsView
             new("Games", GamesPage.BasicReadiness),
             new("Displays", display),
             new("Hardware", encoder),
-            new("Recording", settings.RecordingEnabled ? "Currently enabled" : "Let's go! will enable recording"),
+            new("Recording", settings.RecordingEnabled ? "On" : "Off"),
             new("Your first clip", "Play a game that QuickClip can record, then press your save shortcut or use Save Clip in the app."),
         ];
     }

@@ -71,6 +71,11 @@ public sealed class GuidedSetupRenderTests
                     BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(view, []);
                 SaveFrame(view, Path.Combine(output, "notification-feedback.png"));
 
+                settings.GuidedSetupStep = 8;
+                typeof(SettingsView).GetMethod("ShowGuideStep",
+                    BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(view, []);
+                SaveFrame(view, Path.Combine(output, "completion.png"));
+
                 settings.Theme = "Light";
                 app.Themes.Apply(app, settings);
                 settings.GuidedSetupStep = 6;

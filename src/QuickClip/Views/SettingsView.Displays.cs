@@ -161,52 +161,96 @@ public partial class SettingsView
         return match.Success ? match.Groups[1].Value : fallback.ToString();
     }
 
+    // Scale each native pixel rectangle into a common 220 × 88 illustration area,
+    // without rounding the actual aspect ratio to a guessed 16:9 or 21:9 preset.
+    internal static Size ScreenIllustrationSize(MonitorInfo monitor)
+    {
+        double width = Math.Max(1, monitor.Width);
+        double height = Math.Max(1, monitor.Height);
+        double scale = Math.Min(220 / width, 88 / height);
+        return new Size(width * scale, height * scale);
+    }
+
     private FrameworkElement BuildScreenIllustration(MonitorInfo monitor)
     {
-        // Deliberate privacy-first illustrative fallback: no screen reads, persisted screenshots,
-        // background polling, or misleading real-content thumbnails.
-        var content = new StackPanel();
-        double ratio = Math.Clamp((double)monitor.Width / Math.Max(1, monitor.Height), 1.15, 3.5);
+        // Pure illustration, not a screenshot or a simulated desktop: exact native
+        // proportions, no capture, no images of private windows, no recurring work.
+        var dimensions = ScreenIllustrationSize(monitor);
+        var art = new Grid { Width = 230, Height = 112 };
         var screen = new Border
         {
-            Width = Math.Min(246, ratio * 95), Height = 95, CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(2), HorizontalAlignment = HorizontalAlignment.Left,
-            Padding = new Thickness(10, 9, 10, 8)
+            Width = dimensions.Width, Height = dimensions.Height,
+            BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(4),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0)
         };
         screen.SetResourceReference(Border.BackgroundProperty, "ElevatedSurfaceBrush");
         screen.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
-        var scene = new Grid();
-        scene.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        scene.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
-        var windows = new Grid { Margin = new Thickness(7, 4, 7, 8) };
-        windows.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
-        windows.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
-        var main = new Border { CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 4, 0), Opacity = .8 };
-        main.SetResourceReference(Border.BackgroundProperty, "SelectionBrush");
-        var side = new Border { CornerRadius = new CornerRadius(4), Margin = new Thickness(4, 5, 0, 0), Opacity = .65 };
-        side.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
-        Grid.SetColumn(side, 1);
-        windows.Children.Add(main);
-        windows.Children.Add(side);
-        scene.Children.Add(windows);
-        var bar = new Border { CornerRadius = new CornerRadius(3), Opacity = .65 };
-        bar.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-        Grid.SetRow(bar, 1);
-        scene.Children.Add(bar);
-        screen.Child = scene;
-        content.Children.Add(screen);
+        if (dimensions.Width >= 110)
+        {
+            var resolution = new TextBlock
+            {
+                Text = $"{monitor.Width} × {monitor.Height}",
+                FontSize = 11, FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            resolution.SetResourceReference(TextBlock.ForegroundProperty, "PrimaryTextBrush");
+            screen.Child = resolution;
+        }
+        art.Children.Add(screen);
+        var stem = new Border
+        {
+            Width = 5, Height = 11,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        stem.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        art.Children.Add(stem);
+        var foot = new Border
+        {
+            Width = 36, Height = 4, CornerRadius = new CornerRadius(2),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 7)
+        };
+        foot.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        art.Children.Add(foot);
+
+        var content = new StackPanel();
+        content.Children.Add(new Viewbox
+        {
+            MaxWidth = 236, Height = 112, Stretch = Stretch.Uniform,
+            StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Child = art
+        });
         content.Children.Add(new TextBlock
         {
-            Text = "Illustration · screen not captured", FontSize = 10, Margin = new Thickness(0, 4, 0, 0),
+            Text = "Screen proportions · illustration only", FontSize = 10,
+            TextAlignment = TextAlignment.Center, Margin = new Thickness(0, 1, 0, 0),
             Style = (Style)FindResource("Hint")
         });
         return content;
     }
 
+    // Snapshot WPF-owned state on the UI thread. The recorder executes the returned
+    // mutation on a worker thread, which must never dereference a WPF control.
+    internal static Action<AppSettings> SnapshotDisplayPermissionUpdate(CheckBox check)
+    {
+        check.Dispatcher.VerifyAccess();
+        if (check.Tag is not string identity || string.IsNullOrWhiteSpace(identity))
+            throw new ArgumentException("The display must have a verified identity.", nameof(check));
+        bool allow = check.IsChecked == true;
+        return settings => CaptureSourcePolicy.SetDisplayPermission(settings, identity, allow);
+    }
+
     private async void DisplayCardPermission_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not CheckBox { Tag: string identity } check || _refreshingDisplays) return;
-        await ApplyDisplayPermissionAsync(s => CaptureSourcePolicy.SetDisplayPermission(s, identity, check.IsChecked == true));
+        if (sender is not CheckBox { Tag: string identity } check ||
+            string.IsNullOrWhiteSpace(identity) || _refreshingDisplays) return;
+        await ApplyDisplayPermissionAsync(SnapshotDisplayPermissionUpdate(check));
     }
 
     private void DisplayCardTarget_Click(object sender, RoutedEventArgs e)

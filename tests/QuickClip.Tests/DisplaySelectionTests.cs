@@ -1,4 +1,6 @@
 using QuickClip.Recording;
+using QuickClip.Views;
+using System.Windows.Controls;
 
 namespace QuickClip.Tests;
 
@@ -6,6 +8,50 @@ public sealed class DisplaySelectionTests
 {
     private static MonitorInfo Display(string device, string identity, int left = 0) =>
         new(device, "Same model", left, 0, 3440, 1440) { CaptureIdentity = identity };
+
+    [Fact]
+    public async Task Wpf_display_permission_snapshot_does_not_access_checkbox_from_worker_thread()
+    {
+        var captured = new TaskCompletionSource<Action<AppSettings>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var check = new CheckBox { Tag = "physical-one", IsChecked = true };
+                var mutation = SettingsView.SnapshotDisplayPermissionUpdate(check);
+                check.IsChecked = false; // Subsequent WPF changes must not change the snapshot.
+                captured.SetResult(mutation);
+            }
+            catch (Exception ex) { captured.SetException(ex); }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+
+        var update = await captured.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var settings = new AppSettings { AllowRecordingDisplaysByDefault = false };
+        Assert.True(await Task.Run(() => Recorder.TryUpdateDisplayPermission(settings, update, _ => true)));
+        Assert.True(CaptureSourcePolicy.AllowsRecordingDisplay(settings, "physical-one"));
+        Assert.False(CaptureSourcePolicy.AllowsRecordingDisplay(settings, "physical-two"));
+    }
+
+    [Fact]
+    public void Monitor_illustrations_preserve_native_aspect_ratio_without_screen_content()
+    {
+        var ultrawide = new MonitorInfo(@"\\.\DISPLAY1", "Ultrawide", 0, 0, 3440, 1440);
+        var standard = new MonitorInfo(@"\\.\DISPLAY2", "Standard", 3440, 0, 1920, 1080);
+        var portrait = new MonitorInfo(@"\\.\DISPLAY3", "Portrait", 5360, 0, 1080, 1920);
+
+        var widePreview = SettingsView.ScreenIllustrationSize(ultrawide);
+        var normalPreview = SettingsView.ScreenIllustrationSize(standard);
+        var portraitPreview = SettingsView.ScreenIllustrationSize(portrait);
+
+        Assert.Equal(3440d / 1440, widePreview.Width / widePreview.Height, 7);
+        Assert.Equal(1920d / 1080, normalPreview.Width / normalPreview.Height, 7);
+        Assert.Equal(1080d / 1920, portraitPreview.Width / portraitPreview.Height, 7);
+        Assert.True(widePreview.Width > normalPreview.Width);
+        Assert.True(portraitPreview.Width < normalPreview.Width);
+        Assert.True(widePreview.Width <= 220 && widePreview.Height <= 88);
+    }
 
     [Fact]
     public void Manual_target_change_never_grants_capture_permission()

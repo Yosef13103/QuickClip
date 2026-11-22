@@ -340,7 +340,7 @@
                                             ToolTip="Keep your choices and resume setup later. Does not change recording." />
                                     <Button VerticalContentAlignment="Center" HorizontalContentAlignment="Center" MinHeight="{DynamicResource QuickClipVisual36}" MinWidth="{DynamicResource QuickClipVisual36}" x:Name="GuideNext" Content="Continue" Click="GuideNext_Click" Margin="0,0,0,4" Style="{DynamicResource AccentButtonStyle}" />
                                 </WrapPanel>
-                                <TextBlock x:Name="GuideCompletionNotice" Text="Let's go! enables recording with your selected permissions. Nothing is saved until you save a clip."
+                                <TextBlock x:Name="GuideCompletionNotice" Text="Finishing setup enables recording."
                                            Visibility="Collapsed" Style="{StaticResource Hint}" TextWrapping="Wrap" MaxWidth="290" HorizontalAlignment="Right" />
                             </StackPanel>
                         </DockPanel>
