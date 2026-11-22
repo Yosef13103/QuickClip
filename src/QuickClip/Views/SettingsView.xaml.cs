@@ -30,6 +30,7 @@ public partial class SettingsView : UserControl
     public SettingsView()
     {
         InitializeComponent();
+        InitializeFeedbackIndicatorExample();
         InitializeDiscord();
         InitializeMicrophoneMeters();
         BuildHotkeyRows();
@@ -52,6 +53,7 @@ public partial class SettingsView : UserControl
             UpdateAvailableBadge();
             ApplySettingsSection(RecordingSection);
             UpdateSettingsExperience();
+            VisualDisplayPanel.SizeChanged += (_, _) => ResizeDisplayCards();
         }
         // Recording settings restart the recorder; wait until the user stops fiddling.
         _restartTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(700), DispatcherPriority.Background, (_, _) =>
@@ -289,7 +291,8 @@ public partial class SettingsView : UserControl
 
             _monitors = await Task.Run(Monitors.List);
             MonitorCombo.ItemsSource = _monitors.Select(m => new Choice(m.Label, m.DeviceName)).ToList();
-            var savedDisplay = _monitors.FirstOrDefault(m => string.Equals(m.DeviceName, s.RecordMonitor, StringComparison.OrdinalIgnoreCase));
+            var savedDisplay = AppProfile.IsPersonal ? CaptureSourcePolicy.StoredManualTarget(s, _monitors) :
+                _monitors.FirstOrDefault(m => string.Equals(m.DeviceName, s.RecordMonitor, StringComparison.OrdinalIgnoreCase));
             // A remembered but disconnected device must never silently select a different display.
             var initialDisplay = savedDisplay ?? (string.IsNullOrWhiteSpace(s.RecordMonitor) || !AppProfile.IsPersonal
                 ? _monitors.FirstOrDefault(m => m.IsPrimary) ?? _monitors.FirstOrDefault() : null);
@@ -432,12 +435,19 @@ public partial class SettingsView : UserControl
                     ? "This display is allowed for automatic game recording and manual recording."
                     : "Recording is blocked on this display. Other allowed displays keep their permission.";
             BackendCombo.IsEnabled = false;
-            CaptureTargetHint.Text = "Automatic recording follows an eligible game to an allowed display. QuickClip records everything visible there, including messages and notifications. Changing the recording display starts a fresh replay.";
+            CaptureTargetHint.Text = _guideActive
+                ? "Games use allowed screens. Manual desktop recording starts only when you ask for it."
+                : "Automatic recording follows an eligible game to an allowed display. QuickClip records everything visible there, including messages and notifications. Changing the recording display starts a fresh replay.";
             ManualDesktopButton.IsEnabled = settings.RecordingEnabled && (Recorder.Instance.ManualDesktopRequested ||
                 identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity));
             ManualDesktopButton.IsChecked = Recorder.Instance.ManualDesktopRequested;
+            VisualDisplayPanel.Visibility = Visibility.Visible;
+            LegacyDisplayControls.Visibility = Visibility.Collapsed;
+            RenderDisplayCards();
             return;
         }
+        VisualDisplayPanel.Visibility = Visibility.Collapsed;
+        LegacyDisplayControls.Visibility = Visibility.Visible;
         ManualDisplayHint.Visibility = Visibility.Collapsed;
         CaptureTargetHint.Text = gameWindow
             ? "Automatic captures a detected game window even when another window covers it. It records the selected monitor when game capture is unavailable. On Windows 10, WGC can display a yellow border. Strict game-only capture requires a future no-monitor fallback policy."
@@ -620,13 +630,8 @@ public partial class SettingsView : UserControl
                 App.Host?.SelectManualDisplay(Recorder.Instance, selected, onlyIfActive: true);
             else
             {
-                string previous = s.RecordMonitor;
-                s.RecordMonitor = selected.DeviceName;
-                if (!s.TrySave())
-                {
-                    s.RecordMonitor = previous;
+                if (!CaptureSourcePolicy.TrySelectManualTarget(s, selected, setting => setting.TrySave()))
                     ModalDialog.Show(Window.GetWindow(this), "Couldn’t save the selected display.", "Settings");
-                }
             }
             var effective = EditingVideo();
             RefreshAreas(effective.Aspect);
