@@ -96,6 +96,7 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
                         missing.FirstUs, missing.LastUs, "Shared live source",
                         latest, out var span, out var video);
                     Assert.Null(failure);
+                    Assert.True(span.DurationUs > 0, "Native MKV source must report positive muxed duration.");
                     output.WriteLine($"Saved source {missing.FirstUs}..{missing.LastUs}; native {span.FirstUs}..{span.LastUs} duration={span.DurationUs} WxH={video.Width}x{video.Height}");
                     return new ReplaySaveReceipt(stage, "Live", session, lookback,
                         span.DurationUs > 0 ? TimeSpan.FromTicks(span.DurationUs * 10) : null,

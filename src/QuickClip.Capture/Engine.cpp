@@ -1821,8 +1821,11 @@ namespace qc
                 {
                     auto* stream = saved->streams[i];
                     if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-                    if (stream->duration > 0)
+                    if (stream->duration > 0 && stream->duration != AV_NOPTS_VALUE)
                         span->durationUs = av_rescale_q(stream->duration, stream->time_base, AVRational{ 1, 1'000'000 });
+                    else if (saved->duration > 0 && saved->duration != AV_NOPTS_VALUE)
+                        // Matroska may provide only container duration. AVFormatContext.duration is already in microseconds.
+                        span->durationUs = saved->duration;
                     if (savedVideo)
                         *savedVideo = { stream->codecpar->width, stream->codecpar->height,
                             stream->avg_frame_rate.num, stream->avg_frame_rate.den };

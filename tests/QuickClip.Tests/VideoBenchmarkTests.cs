@@ -25,6 +25,18 @@ public sealed class VideoBenchmarkTests
         Assert.Throws<ArgumentOutOfRangeException>(() => RecordingPresets.VideoKbps(RecordingQuality.High, 1920, 1080, 60, "hevc", requested));
     }
 
+
+    [Theory]
+    [InlineData("mp4")]
+    [InlineData("mkv")]
+    public void Explicit_media_output_formats_are_constrained(string format) =>
+        VideoBenchmark.Validate(new(AllowDesktopCapture: true, SaveMedia: true, SaveFormat: format));
+
+    [Fact]
+    public void Unknown_media_output_format_fails_before_capture() =>
+        Assert.Throws<ArgumentException>(() => VideoBenchmark.Validate(
+            new(AllowDesktopCapture: true, SaveMedia: true, SaveFormat: "qclip")));
+
     [Theory]
     [InlineData(false, 10, "p4")]
     [InlineData(true, 120, "p4")]
