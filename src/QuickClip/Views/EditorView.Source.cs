@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Threading;
 using QuickClip.Gallery;
 using QuickClip.Library;
@@ -17,21 +18,60 @@ public partial class EditorView
 
     private readonly TaskCompletionSource<bool> _previewInitialization = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource<bool>? _preparedPreview;
+    private GalleryOpenTiming? _galleryOpenTiming;
+    private bool _stagedForGallery;
 
-    internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token)
+    internal Rect? GalleryPreviewBounds => Video.RenderSize is { Width: > 1, Height: > 1 } size
+        ? Video.TransformToAncestor(this).TransformBounds(new Rect(size)) : null;
+
+    internal void StageForGalleryOpen()
     {
-        if (!await _previewInitialization.Task.WaitAsync(token)) return false;
-        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _preparedPreview = ready;
+        _stagedForGallery = true;
+        // The first Loaded needs to create the host. Once initialized it can
+        // decode with the native surface hidden for the entire staging period.
+        if (_player != null) Video.Visibility = Visibility.Hidden;
+    }
+
+    internal void ShowGalleryTransitionThumbnail(ImageSource thumbnail)
+    {
+        GalleryTransitionThumbnail.Source = thumbnail;
+        GalleryTransitionThumbnail.Visibility = Visibility.Visible;
+    }
+
+    internal void EndGalleryOpen()
+    {
+        _stagedForGallery = false;
+        GalleryTransitionThumbnail.Visibility = Visibility.Collapsed;
+        GalleryTransitionThumbnail.Source = null;
+        if (_player != null && _previewReady && SourceReady && !_probingSource)
+        {
+            Video.Visibility = Visibility.Visible;
+            QueueNativePreviewRepaint();
+        }
+    }
+
+    internal bool IsGalleryPreviewReady(string path) =>
+        SourceReady && _previewReady && EditorSource.MatchesLoadedPreview(CurrentFile, path);
+
+    internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token, GalleryOpenTiming? timing)
+    {
+        _galleryOpenTiming = timing;
         try
         {
+            if (!await _previewInitialization.Task.WaitAsync(token)) return false;
+            timing?.Mark(GalleryOpenStage.PlayerReady);
+            if (_loading || _deletingMedia || _exportPreparing || _resettingDraft) return false;
+            var ready = _preparedPreview = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             await OpenAsync(path, token);
             token.ThrowIfCancellationRequested();
             if (!SourceReady || !EditorSource.MatchesLoadedPreview(CurrentFile, path)) return false;
-            return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token) &&
-                SourceReady && EditorSource.MatchesLoadedPreview(CurrentFile, path);
+            return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token) && IsGalleryPreviewReady(path);
         }
-        finally { _preparedPreview = null; }
+        finally
+        {
+            _galleryOpenTiming = null;
+            _preparedPreview = null;
+        }
     }
 
     private void ShowPreviewLoading()
@@ -63,7 +103,11 @@ public partial class EditorView
         // loadfile enqueues opening the media. The playlist entry is available even while
         // demuxing; its ID distinguishes successive loads of the same filename.
         if (_player?.Command("loadfile", path, "replace") == true &&
-            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry)) return;
+            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry))
+        {
+            _galleryOpenTiming?.Mark(GalleryOpenStage.LoadRequested);
+            return;
+        }
         HidePreviewProgress();
         EmptySourceHint.Text = "Preview not available for this file";
         _preparedPreview?.TrySetResult(false);
@@ -90,15 +134,18 @@ public partial class EditorView
             }
 
             if (!EditorSource.MatchesLoadedPreview(_player?.GetString("path"), _media.Path)) return;
+            if (_media.Video != null) _galleryOpenTiming?.Mark(GalleryOpenStage.FirstFrame);
             _previewReady = true;
             _preparedPreview?.TrySetResult(true);
             _idle = false;
-            Video.Visibility = Visibility.Visible;
+            if (!_stagedForGallery) Video.Visibility = Visibility.Visible;
             PlayButton.IsEnabled = true;
             EmptySourceHint.Visibility = Visibility.Collapsed;
             Video.DisableChildWindows();
             DeleteStalePreviews();
-            ApplyPreviewVolumes();
+            // The staged editor cannot change its volumes between ConfigurePreviewAudio
+            // and the first frame. Its filter already contains the restored values.
+            if (!_stagedForGallery) ApplyPreviewVolumes();
             ApplyLoop();
             UpdateOsdGeometry();
             QueueNativePreviewRepaint();
@@ -174,7 +221,7 @@ public partial class EditorView
     /// </summary>
     private void QueueNativePreviewRepaint()
     {
-        if (_restoreRepaintQueued || _closed || !IsVisible || _sourceWindow is not { IsVisible: true } window ||
+        if (_restoreRepaintQueued || _stagedForGallery || _closed || !IsVisible || _sourceWindow is not { IsVisible: true } window ||
             window.WindowState == WindowState.Minimized) return;
         _restoreRepaintQueued = true;
         Dispatcher.BeginInvoke(new Action(() =>
@@ -184,12 +231,13 @@ public partial class EditorView
                 if (EditorSource.ShouldRepaintNativePreview(
                     _sourceWindow?.IsVisible == true,
                     _sourceWindow?.WindowState == WindowState.Minimized,
-                    IsVisible, SourceReady, _previewReady, _media != null))
+                    IsVisible && !_stagedForGallery, SourceReady, _previewReady, _media != null))
                 {
                     // Only update mpv's letterbox after its HWND has been laid out.
                     Video.RefreshAfterRestore();
                     _player?.RefreshTheme();
                     Video.RefreshAfterRestore();
+                    UpdateOsdGeometry();
                 }
             }), DispatcherPriority.ContextIdle)), DispatcherPriority.Loaded);
     }
@@ -207,7 +255,7 @@ public partial class EditorView
         if (!keepLoading) HidePreviewProgress();
         PlayButton.IsEnabled = false;
         // libmpv can retain the last rendered frame while idle. Hide its HWND until
-        // a FileLoaded event verifies that the requested current clip is playing.
+        // a playback restart verifies that the requested current clip has decoded.
         Video.Visibility = Visibility.Hidden;
         _player?.Command("stop");
     }
@@ -238,12 +286,12 @@ public partial class EditorView
         SetRecoveryInteraction(showBlockingPrompt);
         if (showBlockingPrompt)
         {
-            if (IsVisible && !MissingSourceOverlay.IsKeyboardFocusWithin) RetryMissingSourceButton.Focus();
+            if (IsVisible && !_stagedForGallery && !MissingSourceOverlay.IsKeyboardFocusWithin) RetryMissingSourceButton.Focus();
             MissingSourceOverlayTitle.Text = state == EditorSourceState.Missing ? "Recording is missing" : "Recording unavailable";
             MissingSourceOverlayMessage.Text = EditorSource.Message(state) +
                 "\n\nClear editor closes this clip without deleting any recording.";
         }
-        Video.Visibility = ready && _media != null && _previewReady && !_probingSource
+        Video.Visibility = ready && _media != null && _previewReady && !_probingSource && !_stagedForGallery
             ? Visibility.Visible : Visibility.Hidden;
         EmptySourceHint.Visibility = ready
             ? _previewReady && _media != null ? Visibility.Collapsed : Visibility.Visible
@@ -337,12 +385,13 @@ public partial class EditorView
 
     internal Task RefreshMetadataOnReturnAsync() => RefreshMetadataAsync();
 
-    private async Task RefreshMetadataAsync()
+    private async Task RefreshMetadataAsync(CancellationToken token = default)
     {
         if (!AppProfile.IsPersonal || !SourceReady || _closed || _loading || CurrentFile is not { } path ||
             _sourceStamp is not { } stamp || MetadataEditor.HasDraft || MetadataEditor.IsSaving) return;
         var initial = MetadataEditor.AnnotationTarget?.Details;
-        using var timeout = new CancellationTokenSource(SaveDeadline.Duration);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(SaveDeadline.Duration);
         try
         {
             var read = ReadMetadataAsync(path, stamp, timeout.Token);
@@ -373,7 +422,7 @@ public partial class EditorView
         }, token);
     }
 
-    private async Task RefreshSourceAsync()
+    private async Task RefreshSourceAsync(EditorSourceState? checkedState = null, CancellationToken token = default)
     {
         if (_closed || _loading || _deletingMedia || _replacingSource || _recheckingSource ||
             CurrentFile is not { } path) return;
@@ -384,7 +433,8 @@ public partial class EditorView
         RetryMissingSourceButton.IsEnabled = false;
         try
         {
-            var state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
+            var state = checkedState ?? await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
+            token.ThrowIfCancellationRequested();
             if (_closed || _loading || !ReferenceEquals(media, _media) || _sourceStamp != stamp) return;
             if (state != EditorSourceState.Ready)
             {
@@ -394,8 +444,8 @@ public partial class EditorView
             if (!wasUnavailable && !_sourceSuspended) return;
             if (wasUnavailable)
             {
-                await MediaInfo.ProbeAsync(path);
-                state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
+                await MediaInfo.ProbeAsync(path, token);
+                state = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
             }
             if (_closed || _loading || !ReferenceEquals(media, _media) || _sourceStamp != stamp) return;
             SetSourceState(state);
@@ -408,7 +458,7 @@ public partial class EditorView
         {
             if (!_closed && ReferenceEquals(media, _media))
             {
-                var state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
+                var state = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
                 if (!_closed && !_loading && ReferenceEquals(media, _media) && _sourceStamp == stamp)
                     SetSourceState(state == EditorSourceState.Ready ? EditorSourceState.Unreadable : state);
             }

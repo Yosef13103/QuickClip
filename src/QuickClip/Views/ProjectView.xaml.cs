@@ -605,6 +605,10 @@ public partial class ProjectView : UserControl
     }
 
 #if DEBUG
+    internal bool Exporting => _lastExportJob != null && MediaJobs.Current.Snapshot().Any(job =>
+        job.Id == _lastExportJob && job.State is MediaJobState.Queued or MediaJobState.Running or
+            MediaJobState.Retrying or MediaJobState.Validating);
+
     internal string DebugState => $"project={_project?.Name} clips={_clips.Count} total={_timeline.Total:0.00} current={_current} " +
                                   $"pos={_mpvTimePos:0.00} playing={_wantPlay} music={_music?.Duration:0.0}";
     internal void PlayForRender() => TogglePlay();

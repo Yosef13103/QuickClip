@@ -36,7 +36,7 @@ public partial class EditorView
         if (MetadataEditor.ApplyCommittedDetails(details)) ShowClipTitle(details);
     }
 
-    private async Task<StoredClipDraft?> ReadEditDraftAsync(string path, FileStamp stamp)
+    private async Task<StoredClipDraft?> ReadEditDraftAsync(string path, FileStamp stamp, CancellationToken token)
     {
         _draftReadError = null;
         if (!AppProfile.IsPersonal) return null;
@@ -45,7 +45,8 @@ public partial class EditorView
             _draftReadError = "Saving edits is unavailable for the Moments archive.";
             return null;
         }
-        try { return await PersonalLibrary.Current.ReadEditDraftAsync(path, stamp); }
+        try { return await PersonalLibrary.Current.ReadEditDraftAsync(path, stamp).WaitAsync(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _draftReadError = ex is InvalidDataException or IOException

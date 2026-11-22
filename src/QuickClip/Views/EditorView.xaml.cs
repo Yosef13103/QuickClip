@@ -168,14 +168,33 @@ public partial class EditorView : UserControl
         }
         if (string.Equals(CurrentFile, path, StringComparison.OrdinalIgnoreCase))
         {
-            if (EditorSource.Check(path, _sourceStamp, out _) == EditorSourceState.Replaced && CanOpenAnother())
+            var stamp = _sourceStamp;
+            var media = _media;
+            var state = _stagedForGallery
+                ? await Task.Run(() => EditorSource.Check(path, stamp, out _), cancellationToken).WaitAsync(cancellationToken)
+                : EditorSource.Check(path, stamp, out _);
+            if (_closed || cancellationToken.IsCancellationRequested || _loading ||
+                !ReferenceEquals(media, _media) || stamp != _sourceStamp) return;
+            _galleryOpenTiming?.Mark(GalleryOpenStage.Lookup);
+            if (state == EditorSourceState.Replaced)
             {
-                await OpenFileAsync(path, flushCurrent: true, cancellationToken);
-                return;
+                if (CanOpenAnother())
+                {
+                    await OpenFileAsync(path, flushCurrent: true, cancellationToken);
+                    return;
+                }
+                await RefreshSourceAsync(token: cancellationToken);
             }
-            await RefreshSourceAsync();
+            else await RefreshSourceAsync(state, cancellationToken);
+            if (_stagedForGallery && state != EditorSourceState.Ready)
+            {
+                if (state == EditorSourceState.Missing)
+                    throw new FileNotFoundException(EditorSource.Message(state));
+                throw new IOException(EditorSource.Message(state));
+            }
             if (!SourceReady) return;
-            await RefreshMetadataAsync();
+            await RefreshMetadataAsync(cancellationToken);
+            _galleryOpenTiming?.Mark(GalleryOpenStage.Metadata);
             return;
         }
         if (!_uiReady)
@@ -570,7 +589,7 @@ public partial class EditorView : UserControl
             }
             else
             {
-                await RefreshSourceAsync();
+                if (!_stagedForGallery) await RefreshSourceAsync();
                 QueueNativePreviewRepaint();
             }
         };
@@ -602,6 +621,7 @@ public partial class EditorView : UserControl
             await Video.Created;
             if (_closed || _player != null) return;
             _player = new MpvPlayer(Video.Hwnd);
+            _galleryOpenTiming?.Mark(GalleryOpenStage.PlayerCreated);
             _previewAudio = new PreviewAudio(_player);
             _player.PropertyChanged += OnMpvProperty;
             _player.EventReceived += OnMpvEvent;
@@ -611,7 +631,7 @@ public partial class EditorView : UserControl
         {
             _previewInitialization.TrySetResult(false);
             Log.Failure(DiagnosticCategory.Editor, "mpv init failed", ex);
-            if (!_closed)
+            if (!_closed && !_stagedForGallery)
                 ModalDialog.Show(OwnerWindow, "The video preview could not be started:\n\n" + ex.Message, "QuickClip", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
@@ -620,7 +640,7 @@ public partial class EditorView : UserControl
         AttachSourceEvents();
         // VideoHost.Created only completes when the host is first presented.
         // Once libmpv is initialized with that real HWND, hide the idle native
-        // surface and show the WPF-owned placeholder until a verified FileLoaded.
+        // surface and show the WPF-owned placeholder until a verified playback restart.
         Video.Visibility = Visibility.Hidden;
         EmptySourceHint.Visibility = Visibility.Visible;
         _ = Task.Run(() => DeletePreviews(olderThan: TimeSpan.FromDays(1)));
@@ -816,30 +836,36 @@ public partial class EditorView : UserControl
                 {
                     var state = EditorSource.Check(path, null, out var opened);
                     return (state, opened);
-                }, token);
+                }, token).WaitAsync(token);
                 token.ThrowIfCancellationRequested();
                 var source = checkedSource.state;
                 stamp = checkedSource.opened;
+                if (_stagedForGallery && source == EditorSourceState.Missing)
+                    throw new FileNotFoundException(EditorSource.Message(source));
                 if (source != EditorSourceState.Ready) throw new IOException(EditorSource.Message(source));
-                Mouse.OverrideCursor = Cursors.AppStarting;
+                _galleryOpenTiming?.Mark(GalleryOpenStage.Lookup);
+                if (!_stagedForGallery) Mouse.OverrideCursor = Cursors.AppStarting;
                 info = await MediaInfo.ProbeAsync(path, token);
                 token.ThrowIfCancellationRequested();
-                details = await ReadMetadataAsync(path, stamp, token, info.EmbeddedCreationTime)
+                _galleryOpenTiming?.Mark(GalleryOpenStage.Probe);
+                details = await ReadMetadataAsync(path, stamp, token, info.EmbeddedCreationTime).WaitAsync(token)
                     ?? throw new IOException("The recording changed while opening it.");
                 token.ThrowIfCancellationRequested();
-                storedDraft = await ReadEditDraftAsync(path, stamp);
+                _galleryOpenTiming?.Mark(GalleryOpenStage.Metadata);
+                storedDraft = await ReadEditDraftAsync(path, stamp, token);
                 token.ThrowIfCancellationRequested();
                 if (AppProfile.IsPersonal)
                 {
-                    try { recovery = await Task.Run(() => EditorRecovery.Read(stamp)); }
+                    try { recovery = await Task.Run(() => EditorRecovery.Read(stamp), token).WaitAsync(token); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                     {
                         Log.Failure(DiagnosticCategory.Editor, "Could not read editor recovery", ex);
                     }
                 }
-                source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token);
+                source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
                 token.ThrowIfCancellationRequested();
                 if (source != EditorSourceState.Ready) throw new IOException(EditorSource.Message(source));
+                _galleryOpenTiming?.Mark(GalleryOpenStage.Drafts);
                 if (_pendingFile != null && !_replacingSource)
                 {
                     operation?.Cancel();
@@ -857,12 +883,13 @@ public partial class EditorView : UserControl
             catch (Exception ex)
             {
                 if (_pendingFile != null && !_replacingSource) return;
+                if (_stagedForGallery) throw;
                 ModalDialog.Show(OwnerWindow, $"Couldn't open \"{Path.GetFileName(path)}\":\n\n{ex.Message}", "QuickClip", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
             finally
             {
-                Mouse.OverrideCursor = null;
+                if (!_stagedForGallery) Mouse.OverrideCursor = null;
                 _openingSource = null;
                 _probingSource = false;
                 if (!opened)
@@ -873,7 +900,7 @@ public partial class EditorView : UserControl
                     TitleChanged?.Invoke();
                     if (_previewReady)
                     {
-                        Video.Visibility = Visibility.Visible;
+                        if (!_stagedForGallery) Video.Visibility = Visibility.Visible;
                         EmptySourceHint.Visibility = Visibility.Collapsed;
                     }
                     else if (_media == null)
@@ -949,7 +976,7 @@ public partial class EditorView : UserControl
 
             if (_player != null)
             {
-                _player.Command("stop");
+                // StopSourcePreview already stopped the previous playlist entry.
                 _player.SetList("audio-files", []);
                 SetPreviewStart();
                 ConfigurePreviewAudio();
@@ -978,7 +1005,7 @@ public partial class EditorView : UserControl
             _loading = false;
             IsEnabled = enabled;
             UpdateClipNavigation();
-            if (IsVisible) Root.Focus();
+            if (IsVisible && !_stagedForGallery) Root.Focus();
             if (_sourceSuspended && !ClipDeletion.Current.Busy) await RefreshSourceAsync();
             await OpenPendingFileAsync();
         }
@@ -1371,7 +1398,7 @@ public partial class EditorView : UserControl
 
     private void UpdateOsdGeometry()
     {
-        if (_player == null) return;
+        if (_player == null || _stagedForGallery) return;
         double w = _player.GetDouble("osd-dimensions/w") ?? 0, h = _player.GetDouble("osd-dimensions/h") ?? 0;
         if (w <= 0 || h <= 0) return;
         _crop.SetOsd(w, h,

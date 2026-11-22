@@ -27,6 +27,29 @@ public partial class MainWindow
         Log.Event(DiagnosticCategory.Editor, "Draft smoke waiting for Gallery");
         await WaitForAsync(() => Gallery.DraftCardForRender(editorFile) != null, "Gallery did not load the fixture.");
         Log.Event(DiagnosticCategory.Editor, "Draft smoke opening Editor");
+        if (phase == "open-timing")
+        {
+            var other = Path.Combine(AppSettings.Current.ClipsFolder, "fixture-b.mp4");
+            await WaitForAsync(() => Gallery.DraftCardForRender(editorFile)?.Thumbnail != null &&
+                Gallery.DraftCardForRender(other)?.Thumbnail != null, "Timing fixtures did not load.");
+            for (int i = 0; i < 9; i++)
+            {
+                string path = i % 2 == 0 ? editorFile : other;
+                var card = FindCard(Gallery, Gallery.DraftCardForRender(path))
+                    ?? throw new InvalidOperationException("Timing card was not realized.");
+                await OpenGalleryCardAsync(path, card);
+                if (!EditorPage.IsVisible || !EditorPage.PreviewReadyForRender || EditorPage.CurrentFile != path)
+                    throw new InvalidOperationException("The requested timing fixture did not become ready.");
+                if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not return to Gallery.");
+            }
+            File.WriteAllText(Path.Combine(dir, "editor-open-timing.txt"), "Passed");
+            return;
+        }
+        if (phase == "open-regression")
+        {
+            await VerifyGalleryOpenAsync(dir, editorFile);
+            return;
+        }
         if (phase == "presentation")
         {
             await WaitForAsync(() => Gallery.DraftCardForRender(editorFile)?.Thumbnail != null,
@@ -38,10 +61,17 @@ public partial class MainWindow
             if (!Gallery.IsVisible || GalleryNav.IsChecked != true || EditorNav.IsChecked == true)
                 throw new InvalidOperationException("Gallery lost its rail selection before the preview was ready.");
             UpdateLayout();
-            if (SystemParameters.ClientAreaAnimation &&
-                System.Windows.Documents.AdornerLayer.GetAdornerLayer(Gallery)?.GetAdorners(Gallery)?.Length is not > 0)
+            if (System.Windows.Documents.AdornerLayer.GetAdornerLayer(Pages)?.GetAdorners(Pages)?.Length is not > 0)
                 throw new InvalidOperationException("Gallery card transition was not attached.");
             SaveVisual(Path.Combine(dir, "gallery-opening.png"));
+            if (GalleryOpenVisual.AllowsMotion)
+            {
+                var visual = _galleryOpenVisual ?? throw new InvalidOperationException("Gallery transition is missing.");
+                await WaitForGalleryFadeAsync(opening);
+                if (visual.SnapshotScaleForRender <= 1 || visual.SnapshotOpacityForRender is <= 0 or >= 1)
+                    throw new InvalidOperationException("The card did not expand and fade.");
+                SaveVisual(Path.Combine(dir, "gallery-editor-fade.png"));
+            }
             await opening;
             if (!EditorPage.IsVisible || EditorNav.IsChecked != true || !EditorPage.PreviewReadyForRender)
                 throw new InvalidOperationException("Editor did not wait for the loaded playlist entry.");
@@ -156,6 +186,98 @@ public partial class MainWindow
         }
         else throw new ArgumentException("Expected write, read, replace or close-pending.");
         File.WriteAllText(Path.Combine(dir, "editor-draft-" + phase + ".txt"), "Passed");
+    }
+
+    private async Task WaitForGalleryFadeAsync(Task opening)
+    {
+        for (int i = 0; i < 500 && !opening.IsCompleted; i++)
+        {
+            if (_galleryStagedEditor?.Opacity is > 0 and < 1)
+            {
+                if (!Gallery.IsVisible || GalleryNav.IsChecked != true ||
+                    !EditorPage.PreviewReadyForRender || EditorPage.PreviewVisibleForRender)
+                    throw new InvalidOperationException("The fade ran before readiness or exposed the native surface.");
+                return;
+            }
+            await Task.Delay(10);
+        }
+        throw new InvalidOperationException("The Editor did not fade in.");
+    }
+
+    private async Task VerifyGalleryOpenAsync(string dir, string path)
+    {
+        var other = Path.Combine(AppSettings.Current.ClipsFolder, "fixture-b.mp4");
+        var corrupt = Path.Combine(dir, "corrupt-fixture.mp4");
+        using (var file = new FileStream(corrupt, FileMode.CreateNew, FileAccess.Write))
+            file.Write("Invalid MP4"u8);
+
+        // Hold a navigation write to exercise the delayed state and cancellation without
+        // depending on disk latency. Cancelling the open must leave the save alone.
+        var status = (TextBlock)Gallery.FindName("StatusText");
+        string previousStatus = status.Text;
+        var save = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _navigationFlush = save.Task;
+        var waiting = OpenGalleryCardAsync(path, null);
+        try
+        {
+            for (int i = 0; i < 100 && _galleryOpenVisual?.IsShowingProgressForRender != true; i++)
+                await Task.Delay(20);
+            if (_galleryOpenVisual?.IsShowingProgressForRender != true || _galleryStagedEditor != null)
+                throw new InvalidOperationException("Gallery did not provide progress while waiting.");
+            CancelGalleryOpen();
+            await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+            if (save.Task.IsCompleted) throw new InvalidOperationException("Cancelling the open affected the pending save.");
+            if (status.Text != previousStatus) throw new InvalidOperationException("Explicit cancellation reported a failure.");
+            VerifyGalleryRemainsVisible();
+        }
+        finally { save.TrySetResult(true); }
+
+        await OpenGalleryCardAsync(Path.Combine(dir, "missing-fixture.mp4"), null).WaitAsync(TimeSpan.FromSeconds(8));
+        VerifyGalleryRemainsVisible();
+        await OpenGalleryCardAsync(corrupt, null).WaitAsync(TimeSpan.FromSeconds(8));
+        VerifyGalleryRemainsVisible();
+
+        var superseded = OpenGalleryCardAsync(other, null);
+        var latest = OpenGalleryCardAsync(path, null);
+        await Task.WhenAll(superseded, latest).WaitAsync(TimeSpan.FromSeconds(10));
+        if (EditorPage.CurrentFile != path || !EditorPage.PreviewReadyForRender || EditorNav.IsChecked != true)
+            throw new InvalidOperationException("The latest clip did not win rapid Gallery navigation.");
+        var player = EditorPage.PreviewPlayerForRender;
+        var hwnd = EditorPage.PreviewHwndForRender;
+        if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not return to Gallery.");
+        await OpenGalleryCardAsync(path, new Border()); // Detached card fallback.
+        if (EditorNav.IsChecked != true || !EditorPage.PreviewReadyForRender ||
+            !ReferenceEquals(player, EditorPage.PreviewPlayerForRender) || hwnd != EditorPage.PreviewHwndForRender)
+            throw new InvalidOperationException("Reopening without a card did not reuse the loaded preview.");
+        if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not return to Gallery.");
+
+        if (GalleryOpenVisual.AllowsMotion)
+        {
+            for (int i = 0; i < 100 && Gallery.DraftCardForRender(other)?.Thumbnail == null; i++)
+                await Task.Delay(20);
+            var card = FindCard(Gallery, Gallery.DraftCardForRender(other))
+                ?? throw new InvalidOperationException("The second Gallery card was not realized.");
+            var fading = OpenGalleryCardAsync(other, card);
+            await WaitForGalleryFadeAsync(fading);
+            CancelGalleryOpen();
+            await fading;
+            VerifyGalleryRemainsVisible();
+        }
+
+        var switching = OpenGalleryCardAsync(other, null);
+        if (!await ShowPageAsync(SettingsPage)) throw new InvalidOperationException("Settings navigation failed.");
+        await switching;
+        if (SettingsNav.IsChecked != true || EditorPage.IsVisible || _galleryOpenVisual != null)
+            throw new InvalidOperationException("A superseded preview interfered with Settings navigation.");
+        File.WriteAllText(Path.Combine(dir, "editor-draft-open-regression.txt"), "Passed");
+    }
+
+    private void VerifyGalleryRemainsVisible()
+    {
+        if (!Gallery.IsVisible || Gallery.Opacity != 1 || GalleryNav.IsChecked != true || EditorNav.IsChecked == true ||
+            _galleryOpening != null || _galleryOpenVisual != null ||
+            _editor is { IsVisible: true } or { Opacity: not 1 })
+            throw new InvalidOperationException("A cancelled or failed open left a staged Editor or visual.");
     }
 
     private static FrameworkElement? FindCard(DependencyObject root, ClipItem? item)

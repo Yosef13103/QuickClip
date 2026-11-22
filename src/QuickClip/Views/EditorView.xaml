@@ -4,6 +4,7 @@
              xmlns:local="clr-namespace:QuickClip"
              xmlns:views="clr-namespace:QuickClip.Views"
              xmlns:controls="clr-namespace:QuickClip.Controls"
+             Background="{DynamicResource BackgroundBrush}"
              AllowDrop="True">
 
     <UserControl.Resources>
@@ -125,6 +126,8 @@
         <Border Grid.Row="1" Grid.Column="0" Background="{DynamicResource BackgroundBrush}">
             <Grid>
                 <controls:VideoHost x:Name="Video" />
+                <Image x:Name="GalleryTransitionThumbnail" Visibility="Collapsed" Stretch="Uniform"
+                       IsHitTestVisible="False" />
                 <!-- WPF-owned placeholder: mpv keeps its native last-frame surface alive while idle,
                      so a cleared/deleted source must not expose that stale frame. -->
                 <TextBlock x:Name="EmptySourceHint" Text="Open a video or drop it here"

@@ -274,7 +274,7 @@ public partial class MainWindow : Window
         SettingsNav.IsChecked = page == _settings;
     }
 
-    private void ShowPage(UIElement page)
+    private void ShowPage(UIElement page, bool refreshEditorMetadata = true)
     {
         if (page != _editor) _editor?.ExitFullscreen();
         if (page != _player && _player != null)
@@ -283,13 +283,12 @@ public partial class MainWindow : Window
             _player.Unload();
         }
         foreach (UIElement child in Pages.Children)
-            if (child != _galleryStagedEditor || child == page)
-                child.Visibility = child == page ? Visibility.Visible : Visibility.Collapsed;
+            child.Visibility = child == page ? Visibility.Visible : Visibility.Collapsed;
         SetNavigation(page);
         if (page == _editor)
         {
             _editor.RefreshTheme();
-            _ = _editor.RefreshMetadataOnReturnAsync();
+            if (refreshEditorMetadata) _ = _editor.RefreshMetadataOnReturnAsync();
             Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
         }
         if (page == _player) Dispatcher.BeginInvoke(_player.FocusPlayer, DispatcherPriority.Input);
