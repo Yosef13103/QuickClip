@@ -1,4 +1,5 @@
 using QuickClip.Media;
+using QuickClip.Mpv;
 using QuickClip.Recording;
 
 namespace QuickClip.Tests;
@@ -12,8 +13,10 @@ namespace QuickClip.Tests;
 [Collection("media")]
 public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestOutputHelper output)
 {
-    [OptInFact("QUICKCLIP_TEST_CAPTURE")]
-    public async Task Live_NVENC_two_overlapping_saves_reuse_source_and_export_playable_MKV_timeline()
+    [CaptureTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Live_NVENC_two_overlapping_saves_reuse_source_and_export_playable_MKV_timeline(bool explicitEndpoints)
     {
         Assert.True(CaptureEngine.IsAvailable, "Native capture DLL must be present.");
         CaptureEngine.Initialize();
@@ -25,6 +28,40 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
         Assert.Contains(encoder!.Id, available);
         var monitor = Monitors.List().First(m => m.IsPrimary);
         var size = RecordingPresets.OutputSize(monitor.Width, monitor.Height, 720);
+        EndpointTrack[]? endpointPlan = null;
+        string[] expectedAudio;
+        if (explicitEndpoints)
+        {
+            var devices = CaptureEngine.EnumAudioEndpoints();
+            var playback = devices.Where(device => device.Flow == EndpointFlow.Playback).ToArray();
+            var game = playback.FirstOrDefault(device =>
+                device.Name.Contains("Sonar - Gaming", StringComparison.OrdinalIgnoreCase));
+            if (game == null) game = playback.FirstOrDefault(device => device.IsDefault) ??
+                throw new InvalidOperationException("No default playback endpoint is available.");
+            var chat = playback.FirstOrDefault(device =>
+                device.Name.Contains("Sonar - Chat", StringComparison.OrdinalIgnoreCase) &&
+                device.Id != game.Id);
+            chat ??= playback.FirstOrDefault(device => device.Id != game.Id);
+            var mic = devices.Where(device => device.Flow == EndpointFlow.Microphone)
+                .OrderByDescending(device =>
+                    device.Name.Contains("Sonar - Microphone", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(device => device.IsDefault).FirstOrDefault();
+            if (chat == null || mic == null)
+                throw new InvalidOperationException("Three distinct playback/chat/microphone endpoints are required.");
+            endpointPlan =
+            [
+                new(EndpointFlow.Playback, game.Id, "Game"),
+                new(EndpointFlow.Playback, chat.Id, "Chat"),
+                new(EndpointFlow.Microphone, mic.Id, "Mic"),
+            ];
+            expectedAudio = ["QuickClip Full Mix", "Game", "Chat", "Mic"];
+            output.WriteLine($"Endpoint-mode capture: {game.Name}, {chat.Name}, {mic.Name}");
+        }
+        else
+        {
+            expectedAudio = ["QuickClip Full Mix", "Desktop", "Chat", "Music", "Mic"];
+            output.WriteLine("Legacy per-process audio routing capture");
+        }
 
         string root = Directory.CreateTempSubdirectory("qc-shared-live-").FullName;
         var catalog = new ReplaySegmentCatalog(Path.Combine(root, "index", "sources.sqlite3"));
@@ -37,7 +74,11 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
         {
             Assert.Null(CaptureEngine.Start(monitor.DeviceName, "", 30, size.Width, size.Height,
                 encoder.Id, 4500, RecordingPresets.AudioKbps, 10,
-                false, false, false, [], false, [],
+                // null selects legacy source-routing mode; an explicit list
+                // selects endpoint mode, preserving each selected Sonar lane.
+                false, !explicitEndpoints, !explicitEndpoints,
+                explicitEndpoints ? [] : [new("", "Mic")],
+                false, endpointPlan,
                 new() { Backend = CaptureEngine.MonitorBackend.DesktopDuplication }));
             await Task.Delay(3500);
 
@@ -87,11 +128,40 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
             Assert.Equal(2, Directory.GetFiles(SharedReplayManifest.Pool(root),
                 "*.mkv", SearchOption.AllDirectories).Length);
             Assert.Equal(2, store.LiveReferences().Count);
+            foreach (var source in second.Manifest.VerifiedPaths(root).Distinct())
+            {
+                var sourceInfo = await MediaInfo.ProbeAsync(source, localOnly: true);
+                Assert.Equal(expectedAudio,
+                    sourceInfo.Audio.Select(a => a.DisplayName).ToArray());
+                Assert.All(sourceInfo.Audio, stream => Assert.Equal("aac", stream.Codec));
+            }
 
             var playable = SharedReplayManifest.Read(second.Path);
             var physical = playable.VerifiedPaths(root);
             Assert.Equal(second.Manifest.Slices.Length, physical.Length);
             Assert.True(playable.Duration > 1.5);
+            var loaded = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var player = new MpvPlayer(IntPtr.Zero, new Dictionary<string, string>
+            {
+                ["vo"] = "null", ["ao"] = "null", ["force-window"] = "no",
+                ["hwdec"] = "no", ["pause"] = "yes",
+            }))
+            {
+                player.EventReceived += (evt, error) =>
+                {
+                    if (evt == MpvEventId.FileLoaded) loaded.TrySetResult(true);
+                    if (evt == MpvEventId.EndFile && error < 0) loaded.TrySetResult(false);
+                };
+                Assert.True(player.CommandAsync("loadfile", playable.MpvEdl(root), "replace"));
+                Assert.True(await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10)),
+                    "libmpv rejected the real captured virtual replay");
+                Assert.InRange(player.GetDouble("duration") ?? -1,
+                    playable.Duration - .25, playable.Duration + .25);
+                int count = int.TryParse(player.GetString("track-list/count"), out int n) ? n : 0;
+                Assert.Equal(expectedAudio.Length, Enumerable.Range(0, count)
+                    .Count(i => player.GetString($"track-list/{i}/type") == "audio"));
+            }
             output.WriteLine($"Live shared clip duration={playable.Duration:F3}s; slices={physical.Length}; new bytes={second.NewBytes}");
             captureCompleted = true;
         }
@@ -110,10 +180,14 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
             string outputPath = await SharedReplayExporter.ExportAsync(saved[1].Path, target, null);
             var info = await MediaInfo.ProbeAsync(outputPath, localOnly: true);
             Assert.True(info.Video is { Width: > 0, Height: > 0 });
+            Assert.Equal(expectedAudio,
+                info.Audio.Select(a => a.DisplayName).ToArray());
+            Assert.All(info.Audio, stream => Assert.Equal("aac", stream.Codec));
             Assert.InRange(info.Duration, saved[1].Manifest.Duration - .3,
                 saved[1].Manifest.Duration + .3);
             var (status, _, stderr) = await Proc.RunAsync(Deps.FFmpeg!,
-                ["-hide_banner", "-nostdin", "-v", "error", "-i", outputPath, "-f", "null", "NUL"]);
+                ["-hide_banner", "-nostdin", "-v", "error", "-i", outputPath,
+                    "-map", "0", "-f", "null", "NUL"]);
             Assert.True(status == 0, stderr);
         }
         finally { Directory.Delete(root, recursive: true); }
