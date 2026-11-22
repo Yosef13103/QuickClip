@@ -68,7 +68,8 @@ public partial class SettingsView
 
             var permission = new CheckBox
             {
-                Content = "Allow recording here", IsChecked = allowed,
+                Content = new TextBlock { Text = "Allow recording here", TextWrapping = TextWrapping.Wrap },
+                IsChecked = allowed,
                 Tag = monitor.CaptureIdentity, IsEnabled = identifiable && !_refreshingDisplays,
                 Margin = new Thickness(0, 9, 0, 4), Style = (Style)FindResource("SwitchCheckBox"),
                 ToolTip = identifiable
@@ -83,11 +84,12 @@ public partial class SettingsView
             {
                 var target = new RadioButton
                 {
-                    Content = "Use for manual desktop capture", GroupName = "QuickClipManualDisplay",
+                    Content = new TextBlock { Text = "Default for manual capture", TextWrapping = TextWrapping.Wrap },
+                    GroupName = "QuickClipManualDisplay",
                     Tag = monitor.CaptureIdentity, IsChecked = isTarget,
                     IsEnabled = identifiable && !_refreshingDisplays,
                     Margin = new Thickness(0, 5, 0, 0),
-                    ToolTip = "Choose which single screen a manual desktop session will use. Does not grant permission."
+                    ToolTip = "Only sets a preferred screen for a future manual session. Does not enable capture or grant permission."
                 };
                 AutomationProperties.SetName(target, $"Manual capture target display {number}");
                 target.Click += DisplayCardTarget_Click;
@@ -130,20 +132,23 @@ public partial class SettingsView
             : "An allowed screen may include messages and other windows. Choose what you are comfortable recording.";
         ManualTargetTitle.Visibility = ManualTargetHint.Visibility =
             _monitors.Count <= 1 ? Visibility.Collapsed : Visibility.Visible;
-        ManualTargetHint.Text = "Choose one screen for manual desktop capture. This does not start capture or change its permission.";
+        ManualTargetHint.Text = "Optional. Choose a preferred screen on a card, or leave No preferred screen selected. This never enables capture.";
         bool stale = !string.IsNullOrWhiteSpace(settings.RecordMonitor) && selected == null;
-        bool missing = _monitors.Count > 1 && selected == null && !stale;
         bool conflict = selected?.CaptureIdentity is { } id && !CaptureSourcePolicy.AllowsRecordingDisplay(settings, id);
         DisplayTargetConflict.Text = stale
             ? "Saved manual target needs confirmation or is disconnected. Select its card again to reconnect safely."
-            : missing
-                ? "Select a manual desktop target above."
-                : conflict
+            : conflict
                     ? "Manual target is blocked. Choose an allowed display or explicitly allow this one before starting manual capture."
                     : "";
         AllowTargetButton.Visibility = conflict ? Visibility.Visible : Visibility.Collapsed;
         SelectSingleDisplayButton.Visibility = _monitors.Count == 1 && stale &&
             _monitors[0].CaptureIdentity != null ? Visibility.Visible : Visibility.Collapsed;
+        NoManualDefaultButton.Visibility = _monitors.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        NoManualDefaultButton.IsChecked = string.IsNullOrWhiteSpace(settings.RecordMonitor);
+        NoManualDefaultButton.IsEnabled = !Recorder.Instance.ManualDesktopRequested;
+        NoManualDefaultButton.ToolTip = Recorder.Instance.ManualDesktopRequested
+            ? "Stop the current manual desktop capture before clearing its default display."
+            : "No preferred screen. Manual capture stays off until you explicitly start it.";
     }
 
     private void ResizeDisplayCards()
@@ -274,6 +279,29 @@ public partial class SettingsView
         if (!_guideActive && Recorder.Instance.ManualDesktopRequested &&
             CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity))
             App.Host?.SelectManualDisplay(Recorder.Instance, display, onlyIfActive: true);
+        ShowGameWindowState();
+        UpdateCropPreview();
+    }
+
+    private void NoManualDefault_Click(object sender, RoutedEventArgs e)
+    {
+        if (_refreshingDisplays || _loading || _monitors.Count <= 1 ||
+            Recorder.Instance.ManualDesktopRequested)
+        {
+            RenderDisplayCards();
+            return;
+        }
+        if (!CaptureSourcePolicy.TryClearManualTarget(AppSettings.Current, s => s.TrySave()))
+        {
+            RenderDisplayCards();
+            DisplayTargetConflict.Text = "Could not save the manual capture default.";
+            return;
+        }
+        GuideError.Text = "";
+        bool previousLoading = _loading;
+        _loading = true;
+        try { MonitorCombo.SelectedIndex = -1; }
+        finally { _loading = previousLoading; }
         ShowGameWindowState();
         UpdateCropPreview();
     }

@@ -438,9 +438,22 @@ public partial class SettingsView : UserControl
             CaptureTargetHint.Text = _guideActive
                 ? "Games use allowed screens. Manual desktop recording starts only when you ask for it."
                 : "Automatic recording follows an eligible game to an allowed display. QuickClip records everything visible there, including messages and notifications. Changing the recording display starts a fresh replay.";
-            ManualDesktopButton.IsEnabled = settings.RecordingEnabled && (Recorder.Instance.ManualDesktopRequested ||
-                identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity));
+            var manualTarget = CaptureSourcePolicy.StoredManualTarget(settings, _monitors);
+            bool canStartManual = _monitors.Count == 1
+                ? identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity)
+                : manualTarget?.CaptureIdentity is { } id && CaptureSourcePolicy.AllowsRecordingDisplay(settings, id);
+            ManualDesktopButton.IsEnabled = settings.RecordingEnabled &&
+                (Recorder.Instance.ManualDesktopRequested || canStartManual);
             ManualDesktopButton.IsChecked = Recorder.Instance.ManualDesktopRequested;
+            ManualDisplayHint.Visibility = _guideActive ? Visibility.Collapsed : Visibility.Visible;
+            ManualDisplayHint.Text = !settings.RecordingEnabled
+                ? "Enable recording first. Manual capture remains off until you explicitly start it."
+                : Recorder.Instance.ManualDesktopRequested
+                    ? "Manual capture is on. Turn it off to return to automatic game capture."
+                    : canStartManual
+                        ? "Manual capture is off. Turn it on to capture everything visible on your preferred screen, including messages."
+                        : "Choose an allowed default screen above before starting manual capture.";
+            GuideManualCaptureHint.Visibility = _guideActive ? Visibility.Visible : Visibility.Collapsed;
             VisualDisplayPanel.Visibility = Visibility.Visible;
             LegacyDisplayControls.Visibility = Visibility.Collapsed;
             RenderDisplayCards();

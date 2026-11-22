@@ -21,7 +21,7 @@ public partial class SettingsView
         ("Save shortcut", "Pick a shortcut. You can also save from the app."),
         ("Audio", "Choose what to hear. Test your microphone."),
         ("Video quality", "Choose a preset or customize the video."),
-        ("Your games", "Find installed games or add a missing game."),
+        ("Sources", "Set up optional apps like Discord, and review the games QuickClip can detect."),
         ("Display permissions", "Allowed displays can capture everything visible, including messages. Only allow displays you want recorded."),
         ("Clip feedback", "Pick a sound and notification. Try the preview."),
         ("You're ready", "Review your choices, then you're good to go.")
@@ -127,6 +127,7 @@ public partial class SettingsView
         RecordingCheck.Visibility = _guideActive ? hidden : visible;
         RecordingSourceLabel.Visibility = SourceCombo.Visibility = hidden;
         ManualDisplayHint.Visibility = _guideActive ? hidden : visible;
+        GuideManualCaptureHint.Visibility = _guideActive && step == 6 ? visible : hidden;
         CapturePermissionCard.Visibility = !_guideActive || step == 6 ? visible : hidden;
         VisualDisplayPanel.Visibility = visible;
         LegacyDisplayControls.Visibility = hidden;
@@ -396,8 +397,6 @@ public partial class SettingsView
         var selected = CaptureSourcePolicy.StoredManualTarget(settings, monitors);
         if (!string.IsNullOrWhiteSpace(settings.RecordMonitor) && selected == null)
             return "The manual capture target changed or disconnected. Refresh displays and choose it again.";
-        if (monitors.Count > 1 && selected == null)
-            return "Choose one manual desktop target from the display cards.";
         if (selected?.CaptureIdentity is { } identity &&
             !CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity))
             return "The manual target is blocked. Go back and allow it or choose an allowed display.";

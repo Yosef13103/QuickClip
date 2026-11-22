@@ -80,6 +80,25 @@ public sealed class DisplaySelectionTests
     }
 
     [Fact]
+    public void Clearing_default_manual_target_is_optional_persisted_and_never_grants_capture()
+    {
+        var settings = new AppSettings
+        {
+            AllowRecordingDisplaysByDefault = false,
+            RecordMonitor = @"\\.\DISPLAY2", RecordMonitorIdentity = "physical-two",
+            AllowedRecordingDisplays = ["physical-one"]
+        };
+        Assert.False(CaptureSourcePolicy.TryClearManualTarget(settings, _ => false));
+        Assert.Equal("physical-two", settings.RecordMonitorIdentity);
+        Assert.True(CaptureSourcePolicy.TryClearManualTarget(settings, _ => true));
+        Assert.Equal("", settings.RecordMonitor);
+        Assert.Null(settings.RecordMonitorIdentity);
+        Assert.False(CaptureSourcePolicy.AllowsRecordingDisplay(settings, "physical-two"));
+        Assert.Null(SettingsView.ValidateDisplaySetup(settings,
+            [Display(@"\\.\DISPLAY1", "physical-one"), Display(@"\\.\DISPLAY2", "physical-two", 3440)]));
+    }
+
+    [Fact]
     public void Reordered_or_disconnected_display_never_silently_changes_physical_target()
     {
         var original = Display(@"\\.\DISPLAY1", "physical-one");
@@ -103,7 +122,7 @@ public sealed class DisplaySelectionTests
         var settings = new AppSettings { AllowRecordingDisplaysByDefault = false };
         Assert.NotNull(QuickClip.Views.SettingsView.ValidateDisplaySetup(settings, [main, secondary]));
         CaptureSourcePolicy.SetDisplayPermission(settings, "physical-one", true);
-        Assert.Contains("Choose one", QuickClip.Views.SettingsView.ValidateDisplaySetup(settings, [main, secondary])!);
+        Assert.Null(QuickClip.Views.SettingsView.ValidateDisplaySetup(settings, [main, secondary])); // Default manual target is optional.
         Assert.Null(QuickClip.Views.SettingsView.ValidateDisplaySetup(settings, [main]));
         Assert.True(CaptureSourcePolicy.TrySelectManualTarget(settings, secondary, _ => true));
         Assert.Contains("blocked", QuickClip.Views.SettingsView.ValidateDisplaySetup(settings, [main, secondary])!);

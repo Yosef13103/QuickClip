@@ -113,6 +113,16 @@ internal static class CaptureSourcePolicy
         return false;
     }
 
+    internal static bool TryClearManualTarget(AppSettings settings, Func<AppSettings, bool> persist)
+    {
+        var previous = (settings.RecordMonitor, settings.RecordMonitorIdentity);
+        settings.RecordMonitor = "";
+        settings.RecordMonitorIdentity = null;
+        if (persist(settings)) return true;
+        (settings.RecordMonitor, settings.RecordMonitorIdentity) = previous;
+        return false;
+    }
+
     internal static MonitorInfo? StoredManualTarget(AppSettings settings, IReadOnlyList<MonitorInfo> monitors)
     {
         // Legacy targets had only a GDI display name; that name can be reassigned

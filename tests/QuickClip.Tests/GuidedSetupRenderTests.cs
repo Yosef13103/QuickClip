@@ -53,7 +53,20 @@ public sealed class GuidedSetupRenderTests
                 render.Invoke(view, []);
                 Directory.CreateDirectory(output);
                 SaveFrame(view, Path.Combine(output, "two-monitors.png"));
+                settings.GuidedSetupStep = 5;
+                typeof(SettingsView).GetMethod("ShowGuideStep",
+                    BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(view, []);
+                SaveFrame(view, Path.Combine(output, "sources.png"));
+                var sources = (GamesSettingsView)view.FindName("GamesPage")!;
+                var catalog = (System.Windows.Controls.ListBox)sources.FindName("Games")!;
+                var apps = (System.Windows.Controls.ItemsControl)sources.FindName("Applications")!;
+                var appsRow = Assert.IsType<System.Windows.Controls.ListBoxItem>(catalog.Items[0]);
+                var appsRoot = Assert.IsType<System.Windows.Controls.StackPanel>(appsRow.Content);
+                Assert.Contains(apps, appsRoot.Children.Cast<UIElement>());
 
+                settings.GuidedSetupStep = 6;
+                typeof(SettingsView).GetMethod("ShowGuideStep",
+                    BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(view, []);
                 settings.RecordMonitor = @"\\.\DISPLAY2";
                 settings.RecordMonitorIdentity = "disconnected-identity";
                 field.SetValue(view, monitors);
@@ -62,6 +75,10 @@ public sealed class GuidedSetupRenderTests
 
                 settings.RecordMonitor = "";
                 settings.RecordMonitorIdentity = null;
+                field.SetValue(view, monitors);
+                render.Invoke(view, []);
+                Assert.True(((System.Windows.Controls.RadioButton)view.FindName("NoManualDefaultButton")!).IsChecked);
+                SaveFrame(view, Path.Combine(output, "two-monitors-no-default.png"));
                 field.SetValue(view, monitors[..1]);
                 render.Invoke(view, []);
                 SaveFrame(view, Path.Combine(output, "one-monitor.png"));
