@@ -5,6 +5,8 @@ namespace QuickClip.Tests;
 
 public sealed class SharedReplayStoreTests
 {
+    private readonly object _authorizationGate = new();
+
     [Fact]
     public void Two_overlapping_hotkey_saves_persist_only_uncovered_new_media()
     {
@@ -27,9 +29,9 @@ public sealed class SharedReplayStoreTests
             }
 
             var first = store.Save(session, 1, 0, 30_000_000, game, "first",
-                DateTimeOffset.UtcNow, "Game", Write, () => true);
+                DateTimeOffset.UtcNow, "Game", Write, () => true, _authorizationGate);
             var second = store.Save(session, 1, 20_000_000, 50_000_000, game, "second",
-                DateTimeOffset.UtcNow, "Game", Write, () => true);
+                DateTimeOffset.UtcNow, "Game", Write, () => true, _authorizationGate);
 
             Assert.Equal(2, requested.Count);
             Assert.Equal(new SharedTimelinePlanner.Range(0, 30_000_000), requested[0]);
@@ -77,7 +79,7 @@ public sealed class SharedReplayStoreTests
             Assert.Throws<IOException>(() => store.Save(session, 1, 0, 1_000_000,
                 game, "refused", DateTimeOffset.UtcNow, "Game",
                 (path, interval) => { called++; throw new Exception("writer should not run"); },
-                () => false));
+                () => false, _authorizationGate));
             Assert.Equal(0, called);
             Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
 
@@ -89,8 +91,102 @@ public sealed class SharedReplayStoreTests
                     return Receipt(path, wrongSession ? Guid.NewGuid() : session,
                         100_000, interval.LastUs, wrongSession ? 1 : 2) with
                     { ShortenedAtSessionStart = true };
-                }, () => true));
+                }, () => true, _authorizationGate));
             Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Revocation_after_source_preparation_prevents_manifest_publication()
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-revoke-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var store = new SharedReplayStore(root,
+                new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            string game = Path.Combine(root, "Game");
+            string pool = SharedReplayManifest.Pool(root);
+            var gate = new object();
+            bool authorized = true;
+            var prepared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var revoked = new ManualResetEventSlim();
+            async Task RevokeAsync()
+            {
+                try
+                {
+                    await prepared.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    lock (gate) authorized = false;
+                }
+                finally { revoked.Set(); }
+            }
+
+            var save = Task.Run(() => Record.Exception(() => store.Save(session, 1, 0, 3_000_000, game,
+                "revoked", DateTimeOffset.UnixEpoch, "Game", (path, interval) =>
+                {
+                    File.WriteAllText(path, "immutable encoded source");
+                    return Receipt(path, session, interval.FirstUs, interval.LastUs);
+                }, () =>
+                {
+                    bool allowed;
+                    lock (gate) allowed = authorized;
+                    if (allowed && Directory.Exists(pool) &&
+                        Directory.EnumerateFiles(pool, "source-*.mkv", SearchOption.AllDirectories).Any())
+                    {
+                        prepared.TrySetResult();
+                        Assert.True(revoked.Wait(TimeSpan.FromSeconds(10)));
+                    }
+                    return allowed;
+                }, gate)));
+            await Task.WhenAll(save, RevokeAsync());
+            Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
+            Assert.IsType<IOException>(await save);
+            Assert.Equal("immutable encoded source", File.ReadAllText(Assert.Single(
+                Directory.GetFiles(pool, "*.mkv", SearchOption.AllDirectories))));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Publication_rechecks_under_ownership_after_staging_even_when_all_sources_are_reused(bool cancel)
+    {
+        string root = Directory.CreateTempSubdirectory("qc-shared-commit-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var store = new SharedReplayStore(root,
+                new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            string game = Path.Combine(root, "Game");
+            var original = store.Save(session, 1, 0, 3_000_000, game, "original",
+                DateTimeOffset.UnixEpoch, "Game", (path, interval) =>
+                {
+                    Assert.False(Monitor.IsEntered(_authorizationGate));
+                    File.WriteAllText(path, "immutable encoded source");
+                    return Receipt(path, session, interval.FirstUs, interval.LastUs);
+                }, () => true, _authorizationGate);
+
+            using var cts = new CancellationTokenSource();
+            bool checkedStaged = false;
+            SharedReplayStore.Result SaveAgain() => store.Save(session, 1, 0, 3_000_000, game,
+                "repeat", DateTimeOffset.UnixEpoch, "Game",
+                (_, _) => throw new InvalidOperationException("The existing source covers this save."),
+                () =>
+                {
+                    if (!Directory.EnumerateFiles(game, ".quickclip-tmp-*.qclip").Any()) return true;
+                    Assert.True(Monitor.IsEntered(_authorizationGate));
+                    checkedStaged = true;
+                    if (cancel) cts.Cancel();
+                    return cancel;
+                }, _authorizationGate, cts.Token);
+
+            if (cancel) Assert.Throws<OperationCanceledException>(() => SaveAgain());
+            else Assert.Throws<IOException>(() => SaveAgain());
+            Assert.True(checkedStaged);
+            Assert.Equal(original.Path, Assert.Single(Directory.GetFiles(game, "*.qclip")));
+            Assert.Equal("immutable encoded source", File.ReadAllText(Assert.Single(original.Manifest.VerifiedPaths(root))));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -111,7 +207,7 @@ public sealed class SharedReplayStoreTests
                 {
                     File.WriteAllText(path, "keyframe only begins at 0.5 seconds");
                     return Receipt(path, session, 500_000, 3_000_000);
-                }, () => true);
+                }, () => true, _authorizationGate);
             Assert.Equal(500_000, clip.Manifest.FirstUs);
             Assert.Equal(3_000_000, clip.Manifest.LastUs);
             Assert.Equal(2.5, clip.Manifest.Duration);
@@ -175,7 +271,7 @@ public sealed class SharedReplayStoreTests
                         File.WriteAllText(path, $"encoded source {start}-{missing.LastUs}");
                         return Receipt(path, session, start, missing.LastUs) with
                         { ShortenedAtSessionStart = startsAtSessionStart };
-                    }, () => true, startup: boundary);
+                    }, () => true, _authorizationGate, startup: boundary);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -199,7 +295,7 @@ public sealed class SharedReplayStoreTests
                     File.WriteAllText(path, "encoded source");
                     return Receipt(path, session, 183_333, missing.LastUs, epoch) with
                     { ShortenedAtSessionStart = restart };
-                }, () => true, startup: new(oldSession, 1, 100_000));
+                }, () => true, _authorizationGate, startup: new(oldSession, 1, 100_000));
             Assert.Equal(183_333, saved.Manifest.FirstUs);
             if (restart)
                 Assert.Equal(new SharedReplayStore.StartupBoundary(session, epoch, 183_333), saved.ProvenStartup);
@@ -225,7 +321,7 @@ public sealed class SharedReplayStoreTests
                 {
                     File.WriteAllText(path, "encoded source");
                     return Receipt(path, session, Math.Max(missing.FirstUs, 100_000), missing.LastUs);
-                }, () => true, startup: startup);
+                }, () => true, _authorizationGate, startup: startup);
 
             Assert.Equal(100_000, Save(0, 30_000_000).Manifest.FirstUs);
             Assert.Throws<InvalidDataException>(() => Save(50_000, 30_000_000));
@@ -256,14 +352,14 @@ public sealed class SharedReplayStoreTests
                     File.WriteAllText(path, "initial video");
                     return Receipt(path, session, 100_000, missing.LastUs) with
                     { ShortenedAtSessionStart = true };
-                }, () => true);
+                }, () => true, _authorizationGate);
             var startup = Assert.IsType<SharedReplayStore.StartupBoundary>(first.ProvenStartup);
             var tail = store.Save(session, 1, 40_000_000, 50_000_000, game, "tail", requestedCapture, "Game",
                 (path, missing) =>
                 {
                     File.WriteAllText(path, "tail video");
                     return Receipt(path, session, missing.FirstUs, missing.LastUs);
-                }, () => true);
+                }, () => true, _authorizationGate);
 
             // Cases: intact pool with a gap, missing first source, no valid pool sources.
             if (lostPart > 0) File.Delete(Assert.Single(first.Manifest.VerifiedPaths(root)));
@@ -275,7 +371,7 @@ public sealed class SharedReplayStoreTests
                     Assert.Equal(lostPart > 1 ? 50_000_000 : 40_000_000, missing.LastUs);
                     File.WriteAllText(path, "only later frames are still in the ring");
                     return Receipt(path, session, 35_000_000, missing.LastUs);
-                }, () => true, startup: startup));
+                }, () => true, _authorizationGate, startup: startup));
             Assert.Equal(2, Directory.GetFiles(game, "*.qclip").Length);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -305,7 +401,7 @@ public sealed class SharedReplayStoreTests
                             Thread.Sleep(50);
                             File.WriteAllText(staged, "encoded, shared once");
                             return Receipt(staged, session, interval.FirstUs, interval.LastUs);
-                        }, () => true);
+                        }, () => true, _authorizationGate);
                 })).ToArray();
             barrier.Set();
             var finished = await Task.WhenAll(tasks);
@@ -335,7 +431,7 @@ public sealed class SharedReplayStoreTests
                 {
                     File.WriteAllText(path, "original encoded MKV");
                     return Receipt(path, session, interval.FirstUs, interval.LastUs);
-                }, () => true);
+                }, () => true, _authorizationGate);
 
             var future = DateTimeOffset.UtcNow.AddDays(2);
             Assert.Empty(store.InspectReclaimable(future)); // Active manifest owns its MKV

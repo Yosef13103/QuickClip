@@ -780,29 +780,30 @@ internal sealed partial class Recorder
             // only the previously unpersisted part of the rolling packet ring
             // is muxed into an immutable MKV. User-facing saves are tiny logical
             // manifests; Upstream and legacy recordings stay normal media files.
-            if (AppProfile.IsPersonal && sessionId != Guid.Empty && position.Source > 0 &&
-                position.FrameUs > 0)
+            bool useSharedReplay = AppProfile.IsPersonal && sessionId != Guid.Empty &&
+                position.Source > 0 && position.FrameUs > 0;
+            bool SharedSourceAuthorized()
+            {
+                lock (_gate)
+                {
+                    if (!IsRunning || generation != _replayGeneration ||
+                        _replaySession != sessionId || CaptureEngine.VideoSourceLost() ||
+                        !(_discordActive ? MaySaveDiscord(s) :
+                            MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity,
+                                ManualDesktopRequested)))
+                        return false;
+                    return CaptureEngine.GetReplayPosition() is { } current &&
+                        current.Session == position.Session && current.Source == position.Source;
+                }
+            }
+
+            if (useSharedReplay)
             {
                 long epoch = position.Source;
                 long toUs = position.FrameUs;
                 long fromUs = Math.Max(0, toUs - seconds * 1_000_000L);
                 DateTimeOffset firstTime = requestedAt -
                     ReplayMarkers.Time(Math.Max(0, position.EventUs - fromUs));
-                bool Authorized()
-                {
-                    lock (_gate)
-                    {
-                        if (!IsRunning || generation != _replayGeneration ||
-                            _replaySession != sessionId || CaptureEngine.VideoSourceLost() ||
-                            !(_discordActive ? MaySaveDiscord(s) :
-                                MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity,
-                                    ManualDesktopRequested)))
-                            return false;
-                        return CaptureEngine.GetReplayPosition() is { } current &&
-                            current.Session == position.Session && current.Source == epoch;
-                    }
-                }
-
                 ReplaySaveReceipt WriteRange(string partial,
                     SharedTimelinePlanner.Range range)
                 {
@@ -838,12 +839,12 @@ internal sealed partial class Recorder
                         ReplaySegmentCatalog.Current).Save(
                         sessionId, epoch, fromUs, toUs, dir,
                         ClipNaming.Stem(s.ClipFilenameTemplate, folder, firstTime, null),
-                        firstTime, folder, WriteRange, Authorized, cancellationToken, startup);
+                        firstTime, folder, WriteRange, SharedSourceAuthorized, _gate, cancellationToken, startup);
                     complete = true;
                     if (shared.ProvenStartup is { } proven)
                     {
                         lock (_gate)
-                            if (Authorized()) _replayStartup = proven;
+                            if (SharedSourceAuthorized()) _replayStartup = proven;
                     }
                     var manifest = shared.Manifest;
                     // Rebase saved/bookmarked frames against the logical first
@@ -879,7 +880,7 @@ internal sealed partial class Recorder
                             { SessionId = mark.Marker.SessionId }).ToArray(),
                     });
                     lock (_gate)
-                        if (Authorized() && CaptureEngine.GetReplayPosition() is { } active)
+                        if (SharedSourceAuthorized() && CaptureEngine.GetReplayPosition() is { } active)
                             _replayMarkers.AddSavedClip(position, active,
                                 sessionId, folder, mediaTitle);
                     if (s.RecordingDiagnostics && generation == _replayGeneration && IsRunning)
@@ -894,13 +895,16 @@ internal sealed partial class Recorder
                     catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Replay receipt notification failed", ex); }
                     return (sharedClip, sharedReceipt);
                 }
-                catch (Microsoft.Data.Sqlite.SqliteException ex)
+                catch (Microsoft.Data.Sqlite.SqliteException ex) when (!complete)
                 {
                     // The source index is an optimization, not permission to
                     // discard otherwise valid saved footage. Fail back to the
                     // pre-existing standalone MKV muxer; only database errors
                     // trigger this path. Lost authorization or missing video
                     // always fail closed instead.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!SharedSourceAuthorized())
+                        throw new IOException("The recording source changed before the replay could be saved.", ex);
                     Log.Essential(DiagnosticCategory.Library,
                         "Shared source catalog unavailable; using standalone MKV save", ex);
                 }
@@ -952,9 +956,15 @@ internal sealed partial class Recorder
             string path;
             lock (_gate)
             {
-                if (AppProfile.IsPersonal && (!IsRunning || _replaySession != sessionId ||
-                    !(_discordActive ? MaySaveDiscord(s) :
-                        MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested)) || CaptureEngine.VideoSourceLost()))
+                bool sourceChanged = useSharedReplay
+                    ? !SharedSourceAuthorized() ||
+                    span.FirstSource != position.Source || span.LastSource != position.Source
+                    : AppProfile.IsPersonal && (!IsRunning || _replaySession != sessionId ||
+                        !(_discordActive ? MaySaveDiscord(s) :
+                            MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested)) ||
+                        CaptureEngine.VideoSourceLost());
+                cancellationToken.ThrowIfCancellationRequested();
+                if (sourceChanged)
                     throw new IOException("The recording source changed before the replay could be saved.");
                 path = ClipNaming.Publish(stagingPath, dir, stem, extension);
             }

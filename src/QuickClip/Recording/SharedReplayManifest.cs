@@ -176,7 +176,7 @@ internal sealed record SharedReplayManifest(
 
     /// <summary>Staged in the same directory, then atomically published using
     /// the normal collision-safe naming policy. Only a complete manifest is visible.</summary>
-    internal string Publish(string directory, string stem)
+    internal string Publish(string directory, string stem, Func<string, string>? publishStaged = null)
     {
         Validate();
         Directory.CreateDirectory(directory);
@@ -191,7 +191,9 @@ internal sealed record SharedReplayManifest(
             }
             if (new FileInfo(staged).Length > MaxBytes)
                 throw new InvalidDataException("Shared clip metadata exceeds the size limit.");
-            return ClipNaming.Publish(staged, directory, stem, Extension);
+            return publishStaged is null
+                ? ClipNaming.Publish(staged, directory, stem, Extension)
+                : publishStaged(staged);
         }
         finally { if (File.Exists(staged)) File.Delete(staged); }
     }

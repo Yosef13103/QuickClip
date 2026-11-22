@@ -114,7 +114,7 @@ public sealed class SharedReplayCaptureAcceptanceTests(Xunit.Abstractions.ITestO
                     Path.Combine(root, "Live"), $"clip-{n}", DateTimeOffset.UtcNow,
                     "Live", Write, () => CaptureEngine.GetReplayPosition() is { } current &&
                         current.Session == latest.Session && current.Source == latest.Source &&
-                        !CaptureEngine.VideoSourceLost());
+                        !CaptureEngine.VideoSourceLost(), new object());
             }
 
             var first = Capture(1, 3);

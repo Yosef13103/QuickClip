@@ -38,9 +38,13 @@ internal sealed class SharedReplayStore
 
     internal Result Save(Guid session, long epoch, long fromUs, long toUs,
         string directory, string stem, DateTimeOffset capturedAt, string game,
-        WriteRange write, Func<bool> stillAuthorized, CancellationToken token = default,
+        WriteRange write, Func<bool> stillAuthorized, object authorizationGate, CancellationToken token = default,
         StartupBoundary? startup = null)
     {
+        // Lock order: pool ownership before recorder ownership. Callers must
+        // enter Save without the recorder gate and keep authorization checks read-only.
+        if (Monitor.IsEntered(authorizationGate))
+            throw new InvalidOperationException("Enter shared replay saving without the recording gate.");
         if (session == Guid.Empty || epoch <= 0 || fromUs < 0 || toUs <= fromUs ||
             toUs - fromUs > 3_600_000_000L)
             throw new ArgumentException("Invalid shared replay session or interval.");
@@ -130,7 +134,19 @@ internal sealed class SharedReplayStore
                 (fromUs - initiallyRequestedFromUs) * 10));
             var manifest = SharedReplayManifest.FromSources(_root, session, epoch,
                 firstCapturedAt, game, parts, available);
-            var published = manifest.Publish(directory, stem);
+            var published = manifest.Publish(directory, stem, staged =>
+            {
+                // The catalog and durable staging write are already complete.
+                // Retain pool ownership and serialize the final rename with revocation.
+                lock (authorizationGate)
+                {
+                    bool authorized = stillAuthorized();
+                    token.ThrowIfCancellationRequested();
+                    if (!authorized)
+                        throw new IOException("Recording source changed before the clip could be published.");
+                    return ClipNaming.Publish(staged, directory, stem, SharedReplayManifest.Extension);
+                }
+            });
             return new(published, manifest, writtenBytes, sourcesAdded)
             {
                 ProvenStartup = provenStartUs == fromUs ? new(session, epoch, fromUs) : null,
