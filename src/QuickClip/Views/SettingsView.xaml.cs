@@ -744,7 +744,8 @@ public partial class SettingsView : UserControl
             var capture = new DateTimeOffset(2023, 8, 4, 6, 44, 24, TimeSpan.Zero);
             string named = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, "Last round");
             string unnamed = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, null);
-            FilenamePreview.Text = $"{named}.mp4\n{unnamed}.mp4";
+            string extension = ReplayOriginalFormat.Extension(AppProfile.IsPersonal);
+            FilenamePreview.Text = $"{named}{extension}\n{unnamed}{extension}";
         }
         catch (ArgumentException ex) { FilenamePreview.Text = ex.Message; }
     }

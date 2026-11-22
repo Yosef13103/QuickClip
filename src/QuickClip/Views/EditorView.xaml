@@ -350,6 +350,9 @@
                             <TextBlock Text="Export as new file…" />
                         </StackPanel>
                     </Button>
+                    <Button x:Name="RemuxMp4Button" Content="Remux original to MP4" Margin="0,6,0,0"
+                            HorizontalAlignment="Stretch" Visibility="Collapsed" Click="RemuxMp4_Click"
+                            ToolTip="Fast lossless container conversion. Copies the entire original MKV, all audio tracks and their names; use Export for trim/crop/audio edits." />
                     <Grid Margin="0,6,0,0">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                         <Button x:Name="ShareSelectionButton" Content="Share current edit" Click="ShareSelection_Click"

@@ -204,10 +204,21 @@ internal static class ClipLibrary
             try
             {
                 var file = new FileInfo(path);
+                string game = InitialGame(root, path);
+                // Identity-stamped metadata from native Save Clip avoids one
+                // FFprobe process per MKV on large Gallery scans.
+                ClipDetails? cached = null;
+                if (AppProfile.IsPersonal && Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+                {
+                    var details = ClipDetailsStore.Read(file, game, null);
+                    if (details.RecordedDurationSeconds is > 0) cached = details;
+                }
                 var header = previous != null && previous.TryGetValue(path, out var old) &&
                     old.Size == file.Length && old.File.LastWriteTimeUtc == file.LastWriteTimeUtc &&
-                    old.File.CreationTimeUtc == file.CreationTimeUtc ? old.Header : ReadHeader(path);
-                clips.Add(new ClipItem(file, ClipDetailsStore.Read(file, InitialGame(root, path), header.CaptureTime), header));
+                    old.File.CreationTimeUtc == file.CreationTimeUtc ? old.Header :
+                    cached != null ? new ClipHeader(cached.RecordedDurationSeconds, cached.CapturedAt) :
+                    ReadHeader(path);
+                clips.Add(new ClipItem(file, cached ?? ClipDetailsStore.Read(file, game, header.CaptureTime), header));
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {

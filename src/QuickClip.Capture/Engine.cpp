@@ -1715,8 +1715,15 @@ namespace qc
 
         auto freeEntries = [&] { for (auto& e : entries) av_packet_free(&e.packet); };
         std::string utf8 = Narrow(path);
+        // Personal's original source segments use Matroska, preserving the same
+        // compressed H.264/HEVC/AV1 packets and independently named AAC stems.
+        // The muxer comes from the requested file extension; MKV does not
+        // retroactively make a RAM-only replay crash-resilient.
+        const bool matroska = path.size() >= 4 &&
+            _wcsicmp(path.c_str() + path.size() - 4, L".mkv") == 0;
         AVFormatContext* out = nullptr;
-        int ret = avformat_alloc_output_context2(&out, nullptr, "mp4", utf8.c_str());
+        int ret = avformat_alloc_output_context2(&out, nullptr,
+            matroska ? "matroska" : "mp4", utf8.c_str());
         if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); freeEntries(); return false; }
 
         AVStream* vs = avformat_new_stream(out, nullptr);
@@ -1758,7 +1765,7 @@ namespace qc
 
         ret = avio_open(&out->pb, utf8.c_str(), AVIO_FLAG_WRITE);
         AVDictionary* options = nullptr;
-        av_dict_set(&options, "movflags", "+faststart", 0);
+        if (!matroska) av_dict_set(&options, "movflags", "+faststart", 0);
         if (ret >= 0) ret = avformat_write_header(out, &options);
         av_dict_free(&options);
 
@@ -1792,9 +1799,10 @@ namespace qc
         }
         if (span)
         {
-            // The muxer decides the final sample duration. Read the MP4 track header without probing frames.
+            // The muxer decides final duration; probe the saved container
+            // rather than hard-coding MOV, which cannot read Matroska.
             AVFormatContext* saved = nullptr;
-            if (avformat_open_input(&saved, utf8.c_str(), av_find_input_format("mov"), nullptr) >= 0)
+            if (avformat_open_input(&saved, utf8.c_str(), nullptr, nullptr) >= 0)
             {
                 for (unsigned i = 0; i < saved->nb_streams; ++i)
                 {

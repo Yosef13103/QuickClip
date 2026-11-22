@@ -4,6 +4,8 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using QuickClip.Library;
 using QuickClip.Gallery;
+using QuickClip.Controls;
+using QuickClip.Mpv;
 
 namespace QuickClip.Views;
 
@@ -14,6 +16,8 @@ internal sealed class GalleryHoverPreview
     private Grid? _poster;
     private CancellationTokenSource? _pending;
     private DispatcherTimer? _previewTimer;
+    private Border? _mkvSurface;
+    private MpvPlayer? _mkvPlayer;
 
     internal bool IsActive => _poster != null;
 
@@ -34,6 +38,11 @@ internal sealed class GalleryHoverPreview
                 Stop(poster);
                 return;
             }
+            if (Path.GetExtension(item.Path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+            {
+                await StartMkvAsync(poster, item, pending, requireHover);
+                return;
+            }
             var surface = _surface ??= CreateSurface();
             var media = (MediaElement)surface.Child;
             poster.Children.Insert(2, surface);
@@ -52,6 +61,44 @@ internal sealed class GalleryHoverPreview
         }
     }
 
+    /// <summary>
+    /// Matroska/HEVC isn't consistently decoded by Windows MediaElement.
+    /// Use the same bundled libmpv backend as the Player, Editor and Projects.
+    /// Only one hovered card can own this decoder at a time.
+    /// </summary>
+    private async Task StartMkvAsync(Grid poster, ClipItem item, CancellationTokenSource pending, bool requireHover)
+    {
+        var host = new VideoHost { IsHitTestVisible = false };
+        var surface = new Border { Background = Brushes.Black, Child = host,
+            IsHitTestVisible = false, Opacity = 0 };
+        _mkvSurface = surface;
+        poster.Children.Insert(2, surface);
+        await host.Created.WaitAsync(TimeSpan.FromSeconds(4), pending.Token);
+        if (!IsCurrentPoster(poster, item, requireHover)) return;
+        var player = new MpvPlayer(host.Hwnd, new Dictionary<string, string>
+        {
+            ["aid"] = "no",
+            ["mute"] = "yes",
+            ["loop-file"] = "inf",
+            ["keep-open"] = "no",
+        });
+        _mkvPlayer = player;
+        player.PreviewReadyOrFailed += (_, error) =>
+        {
+            if (poster.Dispatcher.HasShutdownStarted) return;
+            poster.Dispatcher.BeginInvoke(() =>
+            {
+                if (_mkvPlayer != player || _mkvSurface != surface || _poster != poster) return;
+                if (error < 0) { Stop(poster); return; }
+                surface.Opacity = 1;
+                host.DisableChildWindows();
+            });
+        };
+        if (!player.CommandAsync("loadfile", item.Path, "replace"))
+            throw new InvalidOperationException("mpv could not open this clip.");
+        player.SetProperty("pause", false);
+    }
+
     public void Stop(Grid? poster = null)
     {
         if (_poster is not { } active || (poster != null && active != poster)) return;
@@ -60,6 +107,17 @@ internal sealed class GalleryHoverPreview
         active.DataContextChanged -= PosterChanged;
         _pending?.Cancel();
         _pending = null;
+        // mpv tears down native child windows. Do not block the WPF dispatcher
+        // while waiting for its playback thread to finish.
+        var mkv = _mkvPlayer;
+        _mkvPlayer = null;
+        if (mkv != null) _ = Task.Run(mkv.Dispose);
+        if (_mkvSurface is { } mkvSurface)
+        {
+            mkvSurface.Opacity = 0;
+            if (active.Children.Contains(mkvSurface)) active.Children.Remove(mkvSurface);
+            _mkvSurface = null;
+        }
         if (_surface is not { Child: MediaElement media } surface || !active.Children.Contains(surface)) return;
         media.Close();
         media.Source = null;

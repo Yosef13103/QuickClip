@@ -11,7 +11,8 @@ internal static partial class ClipNaming
     public static string Stem(string? template, string game, DateTimeOffset capture, string? title)
     {
         template = (template ?? DefaultTemplate).Trim();
-        if (template.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) template = template[..^4];
+        if (template.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+            template.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)) template = template[..^4];
         if (string.IsNullOrWhiteSpace(template) || Tokens().Replace(template, "").IndexOfAny(['{', '}']) >= 0)
             throw new ArgumentException("Use {game}, {yyyy-MM-dd}, {HH-mm-ss}, and {custom_title} as tokens.");
 

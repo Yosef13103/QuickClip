@@ -768,7 +768,10 @@ internal sealed partial class Recorder
             Directory.CreateDirectory(dir);
             DateTimeOffset requestedAt = DateTimeOffset.Now;
             if (AppProfile.IsPersonal) _ = ClipNaming.Stem(s.ClipFilenameTemplate, folder, requestedAt, null);
-            string stagingPath = staged = ClipNaming.ReserveStagingPath(dir, ".mp4");
+            // Preserve the original encoded Personal replay as Matroska; MP4 is
+            // a deliberate export/share format, not a capture-time transcode.
+            string extension = ReplayOriginalFormat.Extension(AppProfile.IsPersonal);
+            string stagingPath = staged = ClipNaming.ReserveStagingPath(dir, extension);
             CaptureEngine.ReplaySpan span = default;
             CaptureEngine.ReplayVideo video = default;
             cancellationToken.ThrowIfCancellationRequested();
@@ -796,8 +799,15 @@ internal sealed partial class Recorder
                 SaveFailed?.Invoke(error);
                 return null;
             }
-            DateTimeOffset? capturedAt = Mp4Info.Read(stagingPath).CaptureTime?.ToLocalTime();
-            DateTimeOffset capture = capturedAt ?? requestedAt;
+            // The native save receipt already contains the encoded timing.
+            // Do not launch FFprobe for every Personal MKV save during gameplay.
+            // The original request clock (not completion time) anchors capture.
+            DateTimeOffset capture = AppProfile.IsPersonal
+                ? requestedAt - ReplayMarkers.Time(Math.Max(0, position.EventUs - span.FirstUs))
+                : requestedAt;
+            DateTimeOffset? capturedAt = AppProfile.IsPersonal
+                ? capture : Mp4Info.Read(stagingPath).CaptureTime?.ToLocalTime();
+            capture = capturedAt ?? capture;
             string stem = AppProfile.IsPersonal ? ClipNaming.Stem(s.ClipFilenameTemplate, folder, capture, null)
                 : $"{folder} {requestedAt:yyyy-MM-dd HH-mm-ss}";
             cancellationToken.ThrowIfCancellationRequested();
@@ -808,10 +818,10 @@ internal sealed partial class Recorder
                     !(_discordActive ? MaySaveDiscord(s) :
                         MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested)) || CaptureEngine.VideoSourceLost()))
                     throw new IOException("The recording source changed before the replay could be saved.");
-                path = ClipNaming.Publish(stagingPath, dir, stem, ".mp4");
+                path = ClipNaming.Publish(stagingPath, dir, stem, extension);
             }
             complete = true;
-            TimeSpan? actual = span.DurationUs >= 0 ? ReplayMarkers.Time(span.DurationUs) : null;
+            TimeSpan? actual = span.DurationUs > 0 ? ReplayMarkers.Time(span.DurationUs) : null;
             var receipt = new ReplaySaveReceipt(path, folder, sessionId, seconds, actual, ReplayMarkers.Time(span.AvailableUs),
                 ReplayMarkers.Time(span.FirstUs), ReplayMarkers.Time(span.LastUs), span.FirstSource, span.LastSource,
                 capturedAt, ReplayMarkers.Match(candidates, anchors, actual))
@@ -831,6 +841,7 @@ internal sealed partial class Recorder
                     GameId = gameId,
                     RecordedCollectionId = collectionId,
                     RecordingSessionId = sessionId == Guid.Empty ? null : sessionId,
+                    RecordedDurationSeconds = actual?.TotalSeconds,
                     InitialAudioMix = initialAudioMix,
                     Bookmarks = receipt.Markers.Select(mark => new ClipBookmark(mark.Offset.TotalSeconds, mark.Marker.Label ?? "Marker")
                     { SessionId = mark.Marker.SessionId }).ToArray(),
@@ -841,6 +852,17 @@ internal sealed partial class Recorder
                 {
                     if (IsRunning && _replaySession == sessionId && CaptureEngine.GetReplayPosition() is { } active)
                         _replayMarkers.AddSavedClip(position, active, sessionId, folder, mediaTitle);
+                }
+            }
+            if (AppProfile.IsPersonal)
+            {
+                try { ReplaySegmentCatalog.Current.Register(receipt); }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not
+                    StackOverflowException and not OperationCanceledException)
+                {
+                    // This optional index must never turn a successfully published
+                    // recording into a failed save, even on schema or disk errors.
+                    Log.Essential(DiagnosticCategory.Library, "Replay segment indexing deferred", ex);
                 }
             }
             int displaySeconds = requestedSeconds.HasValue ? (int)(actual?.TotalSeconds ?? 0) : seconds;
