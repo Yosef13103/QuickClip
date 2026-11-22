@@ -68,6 +68,8 @@ public sealed class GuidedSetupRenderTests
                 Assert.Same(placeholder, sources.FindName("SearchAnchorItem"));
                 Assert.False(catalog.IsAncestorOf(search)); // Filtering cannot recycle the input.
                 search.Text = "port";
+                Assert.Same(placeholder, catalog.Items[0]);
+                Assert.DoesNotContain(appsRow, catalog.Items.Cast<object>());
                 search.CaretIndex = search.Text.Length;
                 search.Text += "al";
                 search.CaretIndex = search.Text.Length;
@@ -77,23 +79,25 @@ public sealed class GuidedSetupRenderTests
                 Assert.Equal(120, GamesSettingsView.StickySearchTop(400, 280));
                 Assert.Equal(0, GamesSettingsView.StickySearchTop(400, 460));
                 search.Clear();
+                Assert.Same(appsRow, catalog.Items[1]);
                 typeof(GamesSettingsView).GetMethod("AttachStickySearch",
                     BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sources, []);
                 SaveFrame(view, Path.Combine(output, "sources-inline-search.png"));
 
-                // Fixture rows make the list tall enough to scroll past the anchor,
-                // without scanning installed games or touching the real profile.
+                // Synthetic fixtures simulate a large game list without inspecting
+                // the user's installed games, screen content, or main profile.
                 var collection = Assert.IsType<System.Windows.Data.CompositeCollection>(catalog.ItemsSource);
-                var padding = Assert.IsType<System.Windows.Data.CollectionContainer>(
-                    sources.FindName("SearchScrollPadding"));
-                int insertAt = collection.IndexOf(padding);
-                Assert.True(insertAt > 0);
+                var fixtureRows = new List<System.Windows.Controls.ListBoxItem>();
                 for (int i = 0; i < 24; i++)
-                    collection.Insert(insertAt + i, new System.Windows.Controls.ListBoxItem
+                {
+                    var row = new System.Windows.Controls.ListBoxItem
                     {
                         Content = $"Fixture game {i + 1} · Ready to record",
                         Focusable = false, Height = 60
-                    });
+                    };
+                    fixtureRows.Add(row);
+                    collection.Add(row);
+                }
                 SaveFrame(view, Path.Combine(output, "sources-catalog-fixture.png"));
                 var findScroller = typeof(GamesSettingsView).GetMethod("FindPageScrollViewer",
                     BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -101,8 +105,6 @@ public sealed class GuidedSetupRenderTests
                     findScroller.Invoke(null, [catalog]));
                 double anchorY = placeholder.TranslatePoint(new Point(0, 0), catalog).Y
                     + scroller.VerticalOffset;
-                // VirtualizingStackPanel refines its scroll estimate as rows materialize.
-                // Reapply the same target after layout, just as successive wheel ticks do.
                 for (int attempt = 0; attempt < 4; attempt++)
                 {
                     scroller.ScrollToVerticalOffset(anchorY + 140);
@@ -113,48 +115,73 @@ public sealed class GuidedSetupRenderTests
                 var transform = Assert.IsType<TranslateTransform>(
                     sources.FindName("SearchDockTransform"));
                 Assert.Equal(Visibility.Visible, dock.Visibility);
-                Assert.True(transform.Y >= 0 && transform.Y <= 1,
-                    $"Dock y={transform.Y:F1}; anchor document y={anchorY:F1}; scroller offset={scroller.VerticalOffset:F1}; " +
-                    $"scrollable={scroller.ScrollableHeight:F1}; viewport={scroller.ViewportHeight:F1}; " +
-                    $"current anchor y={placeholder.TranslatePoint(new Point(0, 0), catalog).Y:F1}");
+                Assert.InRange(transform.Y, 0, 1);
                 Assert.Same(search, sources.FindName("Search"));
+
+                // Search removes Apps/discovery from the *active scrolling range*,
+                // not their backing controls. A narrowed result starts at the top.
                 search.Text = "por";
                 search.CaretIndex = search.Text.Length;
                 search.Text += "tal";
                 search.CaretIndex = search.Text.Length;
                 Assert.Equal("portal", search.Text);
                 Assert.Equal(6, search.CaretIndex);
-                Assert.Same(search, sources.FindName("Search"));
+                Assert.Same(placeholder, catalog.Items[0]);
+                Assert.DoesNotContain(appsRow, catalog.Items.Cast<object>());
                 Assert.Equal(Visibility.Visible, dock.Visibility);
-                // Emulate a narrow search removing 23/24 games, while reserving
-                // noninteractive scroll range beneath the filtered results.
-                Assert.NotNull(padding.Collection);
-                Assert.True(padding.Collection.Cast<System.Windows.Controls.ListBoxItem>().Count() >= 16);
-                Assert.True(System.Windows.Controls.VirtualizingPanel.GetIsVirtualizing(catalog));
-                view.UpdateLayout();
-                double beforeFilterOffset = scroller.VerticalOffset;
-                for (int i = 23; i >= 1; i--) collection.RemoveAt(insertAt + i);
-                view.UpdateLayout();
-                Assert.True(scroller.ScrollableHeight >= anchorY - 2,
-                    $"Search cannot remain sticky: max={scroller.ScrollableHeight:F1}, anchor={anchorY:F1}, " +
-                    $"extent={scroller.ExtentHeight:F1}, viewport={scroller.ViewportHeight:F1}, " +
-                    $"items={catalog.Items.Count}");
-                // WPF may rebase its pixel offset when a virtualized item is removed;
-                // the search's deferred restore must be able to reach its anchor.
-                for (int attempt = 0; attempt < 4; attempt++)
-                {
-                    scroller.ScrollToVerticalOffset(anchorY);
-                    view.UpdateLayout();
-                }
-                Assert.InRange(scroller.VerticalOffset, anchorY - 2, anchorY + 8);
                 Assert.InRange(transform.Y, 0, 1);
+                foreach (var row in fixtureRows.Skip(1)) collection.Remove(row);
+                scroller.ScrollToTop();
+                SaveFrame(view, Path.Combine(output, "sources-one-result-stable.png"));
+                Assert.InRange(scroller.VerticalOffset, 0, 1);
                 Assert.Same(search, sources.FindName("Search"));
                 Assert.Equal("portal", search.Text);
                 Assert.Equal(6, search.CaretIndex);
-                SaveFrame(view, Path.Combine(output, "sources-one-result-stable.png"));
-                Assert.True(GamesSettingsView.SearchPaddingRows(600) >= 16);
-                Assert.True(GamesSettingsView.SearchPaddingRows(1400) >= GamesSettingsView.SearchPaddingRows(600));
 
+                // Even zero results cannot place the search over unrelated apps.
+                collection.Remove(fixtureRows[0]);
+                scroller.ScrollToTop();
+                SaveFrame(view, Path.Combine(output, "sources-zero-results.png"));
+                Assert.Same(placeholder, catalog.Items[0]);
+                Assert.InRange(transform.Y, 0, 1);
+                Assert.Same(search, sources.FindName("Search"));
+
+                // Clearing restores the original Apps/Discord controls and the
+                // natural catalog position without recreating the search input.
+                foreach (var row in fixtureRows) collection.Add(row);
+                search.Clear();
+                Assert.Same(appsRow, catalog.Items[1]);
+                Assert.Contains(apps, appsRoot.Children.Cast<UIElement>());
+                Assert.Same(search, sources.FindName("Search"));
+                scroller.ScrollToTop();
+                view.UpdateLayout();
+                double restoredAnchor = placeholder.TranslatePoint(new Point(0, 0), catalog).Y;
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    scroller.ScrollToVerticalOffset(restoredAnchor);
+                    view.UpdateLayout();
+                }
+                typeof(GamesSettingsView).GetMethod("UpdateStickySearch",
+                    BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(sources, []);
+                SaveFrame(view, Path.Combine(output, "sources-after-clear.png"));
+                Assert.InRange(transform.Y, 0, 1);
+
+                // Repeated edits must not duplicate, reorder, or orphan the
+                // original Apps header or recreate the focused TextBox.
+                for (int cycle = 0; cycle < 12; cycle++)
+                {
+                    search.Text = $"game {cycle}";
+                    Assert.Same(placeholder, catalog.Items[0]);
+                    Assert.DoesNotContain(appsRow, catalog.Items.Cast<object>());
+                    search.Clear();
+                    Assert.Same(appsRow, catalog.Items[1]);
+                    Assert.Equal(1, catalog.Items.Cast<object>().Count(item => ReferenceEquals(item, appsRow)));
+                    Assert.Same(search, sources.FindName("Search"));
+                }
+                view.UpdateLayout();
+                Assert.Equal(Visibility.Visible, dock.Visibility);
+                Assert.InRange(transform.Y, 0, 1);
+                SaveFrame(view, Path.Combine(output, "sources-after-repeated-search.png"));
                 settings.GuidedSetupStep = 6;
                 typeof(SettingsView).GetMethod("ShowGuideStep",
                     BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(view, []);

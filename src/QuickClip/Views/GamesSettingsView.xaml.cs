@@ -65,15 +65,21 @@ public partial class GamesSettingsView : UserControl
     private GameRow? _expanded;
     private string _query = "";
     private ScrollViewer? _catalogScroller;
-    private ListBoxItem[] _searchPaddingItems = [];
+    private readonly ListBoxItem[] _sourceHeaderItems;
+    private bool _searchingGames;
+    private bool _changingSearchLayout;
     private double? _searchAnchorDocumentY;
-    private bool _restoringSearchScroll;
     private long _searchRevision;
     private static GameCatalogSettings State => AppSettings.Current.Games ?? new();
 
     public GamesSettingsView()
     {
         InitializeComponent();
+        // Preserve the Apps and game-discovery controls exactly as constructed.
+        // Only their three static ListBox header items are temporarily removed
+        // while a game search is active; they are reinserted on clear.
+        _sourceHeaderItems = ((CompositeCollection)Games.ItemsSource)
+            .Cast<object>().Take(3).Cast<ListBoxItem>().ToArray();
         // Search is a permanent sibling of the virtualized list. Only its rendered Y
         // changes as the placeholder scrolls; filtering never recycles its TextBox.
         Loaded += (_, _) => AttachStickySearch();
@@ -168,35 +174,37 @@ public partial class GamesSettingsView : UserControl
     internal static double StickySearchTop(double documentY, double scrollY) =>
         Math.Max(0, documentY - scrollY);
 
-    internal static int SearchPaddingRows(double viewport) =>
-        Math.Clamp((int)Math.Ceiling(Math.Max(0, viewport) / 64) + 6, 16, 48);
-
-    private void UpdateSearchPadding(double viewport, bool filterActive)
+    // Keep Apps and discovery controls unchanged and outside the *filtered*
+    // scroll range. While searching, only the search placeholder and the game's
+    // collection views remain. Clearing restores the same three header objects.
+    private void SetGameSearchLayout(bool searching)
     {
-        if (!filterActive)
+        if (_searchingGames == searching) return;
+        var items = (CompositeCollection)Games.ItemsSource;
+        if (searching)
         {
-            SearchScrollPadding.Collection = null;
-            return;
+            foreach (var header in _sourceHeaderItems) items.Remove(header);
         }
-        int rows = SearchPaddingRows(viewport);
-        if (_searchPaddingItems.Length != rows)
+        else
         {
-            _searchPaddingItems = Enumerable.Range(0, rows).Select(_ => new ListBoxItem
-            {
-                Height = 64, Focusable = false, IsTabStop = false,
-                IsHitTestVisible = false, Background = Brushes.Transparent,
-                Content = null
-            }).ToArray();
+            for (int i = 0; i < _sourceHeaderItems.Length; i++)
+                items.Insert(i, _sourceHeaderItems[i]);
         }
-        if (!ReferenceEquals(SearchScrollPadding.Collection, _searchPaddingItems))
-            SearchScrollPadding.Collection = _searchPaddingItems;
+        _searchingGames = searching;
+        _searchAnchorDocumentY = null;
     }
 
     private void UpdateStickySearch()
     {
-        // A CompositeCollection refresh can temporarily scroll the catalog to zero.
-        // Never collapse the active TextBox while its scroll position is being restored.
-        if (_restoringSearchScroll) return;
+        if (_changingSearchLayout) return;
+        // Active search has its own results-only scroll range. The placeholder is
+        // the first item and the persistent TextBox is always fixed above matches.
+        if (_searchingGames)
+        {
+            SearchDockTransform.Y = 0;
+            SearchDock.Visibility = Visibility.Visible;
+            return;
+        }
         var scroller = _catalogScroller;
         if (scroller == null || Games.ActualHeight <= 0) return;
         if (Games.IsAncestorOf(SearchAnchorItem))
@@ -709,53 +717,63 @@ public partial class GamesSettingsView : UserControl
         } });
     }
 
+    private void PositionGameSearch(bool searching)
+    {
+        var scroller = _catalogScroller;
+        if (scroller == null) return;
+        _changingSearchLayout = true;
+        try
+        {
+            scroller.ScrollToTop();
+            Games.UpdateLayout();
+            if (!searching && Games.IsAncestorOf(SearchAnchorItem))
+            {
+                // After restoring Apps/discovery, put the catalog back beneath
+                // the search *before* another frame can render its old offset.
+                double anchor = SearchAnchorItem.TranslatePoint(new Point(0, 0), Games).Y;
+                scroller.ScrollToVerticalOffset(Math.Min(Math.Max(0, anchor), scroller.ScrollableHeight));
+                Games.UpdateLayout();
+            }
+        }
+        finally
+        {
+            _changingSearchLayout = false;
+            UpdateStickySearch();
+        }
+    }
+
     private void Search_Changed(object sender, TextChangedEventArgs e)
     {
-        // Filtering can reset the CompositeCollection's scroll position. Don't
-        // collapse the focused TextBox while the original position is restored.
-        var scroller = _catalogScroller;
-        bool wasVisible = SearchDock.Visibility == Visibility.Visible && scroller != null;
-        bool wasSticky = wasVisible && SearchDockTransform.Y <= 1 && _searchAnchorDocumentY.HasValue;
-        double previousOffset = scroller?.VerticalOffset ?? 0;
+        // Search only game views. Apps and discovery controls remain intact but
+        // exit the scrolling list while there is a query, so a single match always
+        // starts immediately below the search bar. No filler rows, no stale offset.
         long revision = ++_searchRevision;
-        if (wasVisible) _restoringSearchScroll = true;
-
         _query = Search.Text.Trim();
+        bool searching = _query.Length > 0;
+        bool layoutChanged = searching != _searchingGames;
+        _changingSearchLayout = true;
+        try
+        {
+            SetGameSearchLayout(searching);
+            RefreshIssueViews();
+            UpdateCount();
+            SearchDockTransform.Y = 0;
+            SearchDock.Visibility = Visibility.Visible;
+        }
+        finally { _changingSearchLayout = false; }
 
-        // VirtualizingStackPanel controls its own scroll extent: setting
-        // MinHeight enlarges the *viewport*, not the scrollable content.
-        // Nonfocusable padding rows provide a real scroll range below results
-        // without altering the window or interfering with filtered game rows.
-        double viewport = scroller?.ViewportHeight > 0 ? scroller.ViewportHeight : Games.ActualHeight;
-        UpdateSearchPadding(viewport, wasVisible && _query.Length > 0);
-        RefreshIssueViews();
-        UpdateCount();
+        // Restore the correct visual position synchronously on mode changes.
+        // Waiting exclusively for a dispatcher callback leaves an intermediate
+        // frame with the search floating among rows after rapid clear/retype.
+        if (layoutChanged) PositionGameSearch(searching);
+        else if (searching) _catalogScroller?.ScrollToTop();
 
-        if (!wasVisible) return;
+        // VirtualizingStackPanel may refine its extent later in the layout pass.
+        // Reconcile once after layout, without ever refocusing the TextBox.
         _ = Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (revision != _searchRevision) return;
-            try
-            {
-                var current = _catalogScroller;
-                if (current == null) return;
-                double target = wasSticky && _searchAnchorDocumentY is { } anchor
-                    ? anchor : previousOffset;
-                current.UpdateLayout();
-
-                // VirtualizingStackPanel may refine extent estimates while the
-                // remaining rows materialize. Converge without changing focus.
-                for (int attempt = 0; attempt < 3; attempt++)
-                {
-                    current.ScrollToVerticalOffset(Math.Min(target, current.ScrollableHeight));
-                    current.UpdateLayout();
-                }
-            }
-            finally
-            {
-                _restoringSearchScroll = false;
-                UpdateStickySearch();
-            }
+            if (revision == _searchRevision && IsLoaded)
+                PositionGameSearch(searching);
         }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
