@@ -310,7 +310,8 @@
         "hardware": "not_applicable"
       },
       "evidence": [
-        "Reconciled the earlier display/replay ordering and delayed recorder feedback against PR #78. Reproduced layered HUD affinity error and custom theme return failure in disposable WPF tests. Discovery regressions remain covered by prior W2-G6 fixtures. See private W2-FRONTEND and docs/owner-field-polish.md."
+        "Reconciled the earlier display/replay ordering and delayed recorder feedback against PR #78. Reproduced layered HUD affinity error and custom theme return failure in disposable WPF tests. Discovery regressions remain covered by prior W2-G6 fixtures. See private W2-FRONTEND and docs/owner-field-polish.md.",
+        "UI audit #6: reproduced hybrid audio double counting with synthetic libmpv PCM and selected the generated Full Mix for recognized hybrid clips. See .quickclip-local/agent/evidence/ui-audit-6/ in the audit-hybrid-player-audio-gpt62 checkout for the baseline and candidate checks."
       ],
       "blocker": null,
       "next_action": "Continue hardware-only game migration, audio, recovery, save latency and editor/gallery lifecycle reconciliation using approved disposable owner scenarios."
