@@ -120,13 +120,39 @@ internal sealed class ReplaySegmentCatalog
     /// Potential same-session sources for overlap inspection, not permission to
     /// packet-copy or automatically delete anything. Revalidates current file IDs.
     /// </summary>
-    internal Source[] Candidates(Guid session)
+    internal Source[] Candidates(Guid session, long? fromUs = null, long? toUs = null,
+        long? epoch = null)
     {
         if (session == Guid.Empty) return [];
+        if (fromUs is < 0 || toUs is < 0 ||
+            fromUs.HasValue && toUs.HasValue && toUs <= fromUs ||
+            epoch is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(fromUs), "Invalid source query.");
         lock (_gate)
         {
             using var db = Open();
-            return CandidatesUnlocked(db, session);
+            return CandidatesUnlocked(db, session, fromUs, toUs, epoch);
+        }
+    }
+
+    /// <summary>
+    /// Manual storage maintenance only. Verify persistent file identity before
+    /// considering a source for deletion. Never derive ownership from filenames
+    /// or directories alone.
+    /// </summary>
+    internal Source[] VerifiedAll()
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var query = Command(db, null, "SELECT DISTINCT session FROM sources;");
+            using var reader = query.ExecuteReader();
+            var sessions = new List<Guid>();
+            while (reader.Read())
+                if (Guid.TryParseExact(reader.GetString(0), "N", out var session))
+                    sessions.Add(session);
+            reader.Close();
+            return sessions.SelectMany(session => CandidatesUnlocked(db, session)).ToArray();
         }
     }
 
@@ -233,14 +259,23 @@ internal sealed class ReplaySegmentCatalog
         }
     }
 
-    private static Source[] CandidatesUnlocked(SqliteConnection db, Guid session)
+    private static Source[] CandidatesUnlocked(SqliteConnection db, Guid session,
+        long? fromUs = null, long? toUs = null, long? epoch = null)
     {
         var candidates = new List<Source>();
         using var cmd = Command(db, null, """
             SELECT id,first_us,last_us,first_source,last_source,width,height,path,
                    file_identity,created_ticks,modified_ticks,bytes
-            FROM sources WHERE session=$session ORDER BY first_us,last_us,id;
-            """, ("$session", session.ToString("N")));
+            FROM sources
+            WHERE session=$session
+              AND ($from IS NULL OR last_us>$from)
+              AND ($to IS NULL OR first_us<$to)
+              AND ($epoch IS NULL OR (first_source=$epoch AND last_source=$epoch))
+            ORDER BY first_us,last_us,id;
+            """, ("$session", session.ToString("N")),
+            ("$from", fromUs.HasValue ? fromUs.Value : DBNull.Value),
+            ("$to", toUs.HasValue ? toUs.Value : DBNull.Value),
+            ("$epoch", epoch.HasValue ? epoch.Value : DBNull.Value));
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {

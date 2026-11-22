@@ -62,8 +62,16 @@ public partial class EditorView
         _previewEntry = 0;
         // loadfile enqueues opening the media. The playlist entry is available even while
         // demuxing; its ID distinguishes successive loads of the same filename.
-        if (_player?.Command("loadfile", path, "replace") == true &&
-            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry)) return;
+        try
+        {
+            string playable = Recording.SharedReplayPlayback.MpvInput(path, AppSettings.Current.ClipsFolder);
+            if (_player?.Command("loadfile", playable, "replace") == true &&
+                long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry)) return;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            Log.Failure(DiagnosticCategory.Editor, "Shared replay preview unavailable", ex);
+        }
         HidePreviewProgress();
         EmptySourceHint.Text = "Preview not available for this file";
         _preparedPreview?.TrySetResult(false);
@@ -89,7 +97,13 @@ public partial class EditorView
                 return;
             }
 
-            if (!EditorSource.MatchesLoadedPreview(_player?.GetString("path"), _media.Path)) return;
+            // A virtual EDL's path property need not equal the .qclip filename
+            // or even its original EDL URL after demuxing. The unique mpv
+            // playlist entry ID and current source-stamp state are checked
+            // above, so don't reject a valid shared clip on a path mismatch.
+            if (!Recording.SharedReplayManifest.IsManifest(_media.Path) &&
+                !EditorSource.MatchesLoadedPreview(_player?.GetString("path"), _media.Path))
+                return;
             _previewReady = true;
             _preparedPreview?.TrySetResult(true);
             _idle = false;

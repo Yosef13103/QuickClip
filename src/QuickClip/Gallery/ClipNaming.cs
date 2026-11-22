@@ -12,7 +12,10 @@ internal static partial class ClipNaming
     {
         template = (template ?? DefaultTemplate).Trim();
         if (template.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
-            template.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)) template = template[..^4];
+            template.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
+            template = template[..^4];
+        else if (template.EndsWith(".qclip", StringComparison.OrdinalIgnoreCase))
+            template = template[..^6];
         if (string.IsNullOrWhiteSpace(template) || Tokens().Replace(template, "").IndexOfAny(['{', '}']) >= 0)
             throw new ArgumentException("Use {game}, {yyyy-MM-dd}, {HH-mm-ss}, and {custom_title} as tokens.");
 

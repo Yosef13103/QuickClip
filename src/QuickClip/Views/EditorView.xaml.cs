@@ -1747,6 +1747,7 @@ public partial class EditorView : UserControl
     private void RefreshFormatList()
     {
         string srcExt = _media != null ? Path.GetExtension(_media.Path).ToLowerInvariant() : "";
+        if (srcExt == Recording.SharedReplayManifest.Extension) srcExt = ".mp4";
         object? current = (FormatCombo.SelectedItem as Choice)?.Value ?? _settings.Format;
         // Fresh MKV originals export as an MP4 by default. An explicit
         // subsequent "Same as source" choice still allows MKV export.
@@ -1829,6 +1830,8 @@ public partial class EditorView : UserControl
     {
         bool hasVideo = _media?.Video != null;
         string srcExt = _media != null ? Path.GetExtension(_media.Path) : ".mp4";
+        if (Recording.SharedReplayManifest.IsManifest(_media?.Path ?? ""))
+            srcExt = ".mp4";
         string key = forOverwrite ? "source" : (FormatCombo.SelectedItem as Choice)?.Value as string ?? "source";
         if (key == "source") return Containers.ForExtension(srcExt, hasVideo);
         return Containers.Choices.FirstOrDefault(c => c.Key == key) ?? Containers.Mp4;
@@ -1908,7 +1911,10 @@ public partial class EditorView : UserControl
         RemuxMp4Button.Visibility = Show(isMkvOriginal);
         RemuxMp4Button.IsEnabled = isMkvOriginal && !busy;
         ShareSelectionButton.IsEnabled = ShareSelectionOptionsButton.IsEnabled = hasVideo && !busy;
-        SaveOverButton.IsEnabled = _media != null && !busy;
+        // A virtual shared source must never be overwritten with encoded bytes
+        // under the .qclip extension. Use Export As New to get an independent MP4.
+        SaveOverButton.IsEnabled = _media != null && !busy &&
+            !Recording.SharedReplayManifest.IsManifest(_media.Path);
         DeleteMediaButton.IsEnabled = _media != null && !busy && !_deletingMedia;
         FavoriteButton.IsEnabled = _media != null && !busy && !_deletingMedia;
         MetadataEditor.IsEnabled = !busy;
@@ -2168,7 +2174,8 @@ public partial class EditorView : UserControl
 
     private async void SaveOver_Click(object sender, RoutedEventArgs e)
     {
-        if (_media == null || _exportCts != null || _deletingMedia) return;
+        if (_media == null || _exportCts != null || _deletingMedia ||
+            Recording.SharedReplayManifest.IsManifest(_media.Path)) return;
         if (!VerifySource(_media.Path) || !SourceReady) return;
         string original = _media.Path;
         var container = CurrentContainer(forOverwrite: true);

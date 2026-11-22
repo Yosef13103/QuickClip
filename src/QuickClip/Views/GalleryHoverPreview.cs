@@ -38,7 +38,8 @@ internal sealed class GalleryHoverPreview
                 Stop(poster);
                 return;
             }
-            if (Path.GetExtension(item.Path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+            if (Path.GetExtension(item.Path).Equals(".mkv", StringComparison.OrdinalIgnoreCase) ||
+                Recording.SharedReplayManifest.IsManifest(item.Path))
             {
                 await StartMkvAsync(poster, item, pending, requireHover);
                 return;
@@ -94,7 +95,8 @@ internal sealed class GalleryHoverPreview
                 host.DisableChildWindows();
             });
         };
-        if (!player.CommandAsync("loadfile", item.Path, "replace"))
+        string playback = Recording.SharedReplayPlayback.MpvInput(item.Path, AppSettings.Current.ClipsFolder);
+        if (!player.CommandAsync("loadfile", playback, "replace"))
             throw new InvalidOperationException("mpv could not open this clip.");
         player.SetProperty("pause", false);
     }

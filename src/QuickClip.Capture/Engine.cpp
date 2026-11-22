@@ -1677,7 +1677,8 @@ namespace qc
     }
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
-        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo)
+        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo,
+        int64_t requestedFromUs)
     {
         if (VideoSourceLost())
         {
@@ -1689,6 +1690,12 @@ namespace qc
         int64_t endUs = NowUs() - shared_->t0;
         const bool bounded = requestUs >= 0;
         if (bounded) endUs = std::min(endUs, requestUs);
+        if (requestedFromUs >= 0 &&
+            (requestUs < 0 || requestedFromUs >= endUs || endUs - requestedFromUs > 3'600'000'000LL))
+        {
+            error = "Invalid source segment time bounds.";
+            return false;
+        }
         int64_t endSample = endUs * SampleRate / 1000000;
         for (int i = 0; i < 50; i++)
         {
@@ -1703,8 +1710,14 @@ namespace qc
             // A size change clears the ring under the same lock. Snapshot matching stream parameters and packets.
             std::scoped_lock guard(shared_->infoLock, shared_->videoLock);
             video = shared_->video;
-            if (video && !VideoSourceLost()) entries = shared_->ring.Snapshot(endUs - static_cast<int64_t>(seconds) * 1000000, endUs, startUs,
-                span, anchors, count, bounded ? 1'000'000 / shared_->fps : 0);
+            if (video && !VideoSourceLost())
+                entries = shared_->ring.Snapshot(
+                    requestedFromUs >= 0 ? requestedFromUs : endUs - static_cast<int64_t>(seconds) * 1000000,
+                    endUs, startUs, span, anchors, count,
+                    // Segment ranges deliberately include the preceding IDR for
+                    // correct decode/seek of the exact logical slice. Ordinary
+                    // bounded Replay requests still begin at the next keyframe.
+                    bounded && requestedFromUs < 0 ? 1'000'000 / shared_->fps : 0);
         }
         if (entries.empty())
         {

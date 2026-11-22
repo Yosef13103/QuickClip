@@ -40,12 +40,22 @@ internal static class ClipSharing
                     ReserveShareFolder(dir);
                     try
                     {
+                        // A logical clip is not a video file. Flatten its verified
+                        // sources only for this explicit share; all source leases
+                        // remain held until the job completes.
+                        using var prepared = Recording.SharedReplayManifest.IsManifest(clip)
+                            ? await Recording.SharedReplayMaterializer.PrepareAsync(clip, job: null, ct)
+                            : null;
+                        string input = prepared?.Path ?? clip;
+                        var physical = await MediaInfo.ProbeAsync(input, ct, localOnly: true);
                         string encoder = ShareCopy.Encoder(await VideoEncoders.GetAvailableAsync().WaitAsync(ct));
                         string published = await MediaProcessing.PublishAsync(output, ".mp4", null, async staging =>
                         {
                             var plan = edits == null
-                                ? ShareCopy.Plan(await MediaInfo.ProbeAsync(clip, ct, localOnly: true), staging, encoder, limit, motionBlur: motionBlur)
-                                : ShareCopy.Plan(edits with { OutputPath = staging }, encoder, limit, allowCopy: true, motionBlur);
+                                ? ShareCopy.Plan(physical, staging, encoder, limit, motionBlur: motionBlur)
+                                : ShareCopy.Plan(edits with { Media = physical, OutputPath = staging,
+                                    VideoMode = prepared != null ? VideoMode.Encode : edits.VideoMode },
+                                    encoder, limit, allowCopy: true, motionBlur);
                             long ceiling = TargetSizeExport.Ceiling(plan, limit);
                             MediaProcessing.CheckFreeSpace(dir, ceiling);
                             await TargetSizeExport.RunAsync(plan, ceiling, "libx264",

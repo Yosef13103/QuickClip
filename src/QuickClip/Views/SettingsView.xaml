@@ -1058,6 +1058,13 @@
                         <TextBlock x:Name="RecordingFreeSpace" Style="{StaticResource Hint}" VerticalAlignment="Center" />
                     </DockPanel>
                     <ContentControl x:Name="LibraryDriveUsage" ContentTemplate="{StaticResource DriveUsageTemplate}" />
+                    <StackPanel x:Name="SharedSourceStorage" Margin="0,14,0,0" Visibility="Collapsed">
+                        <TextBlock Text="Shared recording storage" FontWeight="SemiBold" />
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                   Text="Overlapping clips reuse original MKV segments. Clip deletion leaves shared sources intact so other clips and Undo keep working. Cleanup only considers unreferenced sources older than one day." />
+                        <Button x:Name="ReclaimSourceButton" Content="Review unreferenced source files..." HorizontalAlignment="Left" Margin="0,8,0,0"
+                                Click="ReclaimSource_Click" />
+                    </StackPanel>
                     <StackPanel x:Name="LibraryOptions" Margin="0,16,0,0">
                         <TextBlock Text="Additional Gallery sources" FontWeight="SemiBold" />
                         <TextBlock Text="These folders stay visible in Gallery. New recordings go to the location above." Style="{StaticResource Hint}" />
