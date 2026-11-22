@@ -452,9 +452,6 @@
                                 <Button x:Name="RequireDisplayApprovalButton" Content="Require approval for new displays"
                                         Style="{StaticResource TextButton}" Click="RequireDisplayApproval_Click"
                                         HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,0,0,9" />
-                                <TextBlock x:Name="ManualTargetTitle" Text="Manual capture preference" FontWeight="SemiBold"
-                                           FontSize="{DynamicResource QuickClipText16}" Margin="0,2,0,4" />
-                                <TextBlock x:Name="ManualTargetHint" Style="{StaticResource Hint}" TextWrapping="Wrap" />
                                 <TextBlock x:Name="DisplayTargetConflict" Foreground="{DynamicResource WarningBrush}"
                                            TextWrapping="Wrap" Margin="0,7,0,0" AutomationProperties.LiveSetting="Polite" />
                                 <Button x:Name="AllowTargetButton" Content="Allow selected display"

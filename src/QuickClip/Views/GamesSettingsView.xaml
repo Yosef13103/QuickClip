@@ -328,6 +328,8 @@
                 <CollectionContainer x:Name="IgnoredItems" />
                 <CollectionContainer x:Name="OtherGamesHeading" />
                 <CollectionContainer x:Name="GameItems" />
+                <!-- Noninteractive trailing scroll space during filtering, outside game views. -->
+                <CollectionContainer x:Name="SearchScrollPadding" />
             </CompositeCollection>
         </ListBox.ItemsSource>
             <ListBox.ItemContainerStyle>

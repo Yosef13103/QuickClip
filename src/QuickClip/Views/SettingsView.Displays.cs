@@ -130,9 +130,6 @@ public partial class SettingsView
         DisplayPrivacyHint.Text = _monitors.Count > 1
             ? "Only gaming display? Leave other screens off to avoid capturing chats or unrelated windows. Allow both if games move between screens."
             : "An allowed screen may include messages and other windows. Choose what you are comfortable recording.";
-        ManualTargetTitle.Visibility = ManualTargetHint.Visibility =
-            _monitors.Count <= 1 ? Visibility.Collapsed : Visibility.Visible;
-        ManualTargetHint.Text = "Optional. Choose a preferred screen on a card, or leave No preferred screen selected. This never enables capture.";
         bool stale = !string.IsNullOrWhiteSpace(settings.RecordMonitor) && selected == null;
         bool conflict = selected?.CaptureIdentity is { } id && !CaptureSourcePolicy.AllowsRecordingDisplay(settings, id);
         DisplayTargetConflict.Text = stale

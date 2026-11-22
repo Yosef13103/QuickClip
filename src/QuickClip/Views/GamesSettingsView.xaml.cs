@@ -65,6 +65,7 @@ public partial class GamesSettingsView : UserControl
     private GameRow? _expanded;
     private string _query = "";
     private ScrollViewer? _catalogScroller;
+    private ListBoxItem[] _searchPaddingItems = [];
     private double? _searchAnchorDocumentY;
     private bool _restoringSearchScroll;
     private long _searchRevision;
@@ -166,6 +167,30 @@ public partial class GamesSettingsView : UserControl
 
     internal static double StickySearchTop(double documentY, double scrollY) =>
         Math.Max(0, documentY - scrollY);
+
+    internal static int SearchPaddingRows(double viewport) =>
+        Math.Clamp((int)Math.Ceiling(Math.Max(0, viewport) / 64) + 6, 16, 48);
+
+    private void UpdateSearchPadding(double viewport, bool filterActive)
+    {
+        if (!filterActive)
+        {
+            SearchScrollPadding.Collection = null;
+            return;
+        }
+        int rows = SearchPaddingRows(viewport);
+        if (_searchPaddingItems.Length != rows)
+        {
+            _searchPaddingItems = Enumerable.Range(0, rows).Select(_ => new ListBoxItem
+            {
+                Height = 64, Focusable = false, IsTabStop = false,
+                IsHitTestVisible = false, Background = Brushes.Transparent,
+                Content = null
+            }).ToArray();
+        }
+        if (!ReferenceEquals(SearchScrollPadding.Collection, _searchPaddingItems))
+            SearchScrollPadding.Collection = _searchPaddingItems;
+    }
 
     private void UpdateStickySearch()
     {
@@ -696,6 +721,13 @@ public partial class GamesSettingsView : UserControl
         if (wasVisible) _restoringSearchScroll = true;
 
         _query = Search.Text.Trim();
+
+        // VirtualizingStackPanel controls its own scroll extent: setting
+        // MinHeight enlarges the *viewport*, not the scrollable content.
+        // Nonfocusable padding rows provide a real scroll range below results
+        // without altering the window or interfering with filtered game rows.
+        double viewport = scroller?.ViewportHeight > 0 ? scroller.ViewportHeight : Games.ActualHeight;
+        UpdateSearchPadding(viewport, wasVisible && _query.Length > 0);
         RefreshIssueViews();
         UpdateCount();
 
@@ -705,10 +737,19 @@ public partial class GamesSettingsView : UserControl
             if (revision != _searchRevision) return;
             try
             {
-                if (_catalogScroller == null) return;
+                var current = _catalogScroller;
+                if (current == null) return;
                 double target = wasSticky && _searchAnchorDocumentY is { } anchor
                     ? anchor : previousOffset;
-                _catalogScroller.ScrollToVerticalOffset(Math.Min(target, _catalogScroller.ScrollableHeight));
+                current.UpdateLayout();
+
+                // VirtualizingStackPanel may refine extent estimates while the
+                // remaining rows materialize. Converge without changing focus.
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    current.ScrollToVerticalOffset(Math.Min(target, current.ScrollableHeight));
+                    current.UpdateLayout();
+                }
             }
             finally
             {

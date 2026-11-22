@@ -84,8 +84,12 @@ public sealed class GuidedSetupRenderTests
                 // Fixture rows make the list tall enough to scroll past the anchor,
                 // without scanning installed games or touching the real profile.
                 var collection = Assert.IsType<System.Windows.Data.CompositeCollection>(catalog.ItemsSource);
+                var padding = Assert.IsType<System.Windows.Data.CollectionContainer>(
+                    sources.FindName("SearchScrollPadding"));
+                int insertAt = collection.IndexOf(padding);
+                Assert.True(insertAt > 0);
                 for (int i = 0; i < 24; i++)
-                    collection.Add(new System.Windows.Controls.ListBoxItem
+                    collection.Insert(insertAt + i, new System.Windows.Controls.ListBoxItem
                     {
                         Content = $"Fixture game {i + 1} · Ready to record",
                         Focusable = false, Height = 60
@@ -122,10 +126,34 @@ public sealed class GuidedSetupRenderTests
                 Assert.Equal(6, search.CaretIndex);
                 Assert.Same(search, sources.FindName("Search"));
                 Assert.Equal(Visibility.Visible, dock.Visibility);
-                // The in-flight filter refresh cannot collapse/recreate this input.
-                // The real WPF dispatcher processes the scroll restore after this event.
+                // Emulate a narrow search removing 23/24 games, while reserving
+                // noninteractive scroll range beneath the filtered results.
+                Assert.NotNull(padding.Collection);
+                Assert.True(padding.Collection.Cast<System.Windows.Controls.ListBoxItem>().Count() >= 16);
+                Assert.True(System.Windows.Controls.VirtualizingPanel.GetIsVirtualizing(catalog));
+                view.UpdateLayout();
+                double beforeFilterOffset = scroller.VerticalOffset;
+                for (int i = 23; i >= 1; i--) collection.RemoveAt(insertAt + i);
+                view.UpdateLayout();
+                Assert.True(scroller.ScrollableHeight >= anchorY - 2,
+                    $"Search cannot remain sticky: max={scroller.ScrollableHeight:F1}, anchor={anchorY:F1}, " +
+                    $"extent={scroller.ExtentHeight:F1}, viewport={scroller.ViewportHeight:F1}, " +
+                    $"items={catalog.Items.Count}");
+                // WPF may rebase its pixel offset when a virtualized item is removed;
+                // the search's deferred restore must be able to reach its anchor.
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    scroller.ScrollToVerticalOffset(anchorY);
+                    view.UpdateLayout();
+                }
+                Assert.InRange(scroller.VerticalOffset, anchorY - 2, anchorY + 8);
+                Assert.InRange(transform.Y, 0, 1);
                 Assert.Same(search, sources.FindName("Search"));
+                Assert.Equal("portal", search.Text);
                 Assert.Equal(6, search.CaretIndex);
+                SaveFrame(view, Path.Combine(output, "sources-one-result-stable.png"));
+                Assert.True(GamesSettingsView.SearchPaddingRows(600) >= 16);
+                Assert.True(GamesSettingsView.SearchPaddingRows(1400) >= GamesSettingsView.SearchPaddingRows(600));
 
                 settings.GuidedSetupStep = 6;
                 typeof(SettingsView).GetMethod("ShowGuideStep",
