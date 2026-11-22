@@ -16,7 +16,9 @@ internal static class VideoBenchmark
 
     internal static void Validate(Options options)
     {
-        if (!options.AllowDesktopCapture || options.Seconds is < 5 or > 30 || options.Fps is < 15 or > 240 ||
+        int maxSeconds = options.SaveMedia && Environment.GetEnvironmentVariable("QUICKCLIP_BENCH_ALLOW_LONG") == "1"
+            ? 70 : 30;
+        if (!options.AllowDesktopCapture || options.Seconds < 5 || options.Seconds > maxSeconds || options.Fps is < 15 or > 240 ||
             options.Height < 0 || options.Height > 4320 ||
             options.Encoder is not ("h264_nvenc" or "hevc_nvenc") || options.Preset is not ("p4" or "p3" or "p2") ||
             options.SaveFormat is not ("mp4" or "mkv") ||

@@ -26,6 +26,13 @@ public sealed class VideoBenchmarkTests
     }
 
 
+    [Fact]
+    public void Long_capture_without_media_save_is_never_allowed_even_with_lab_gate()
+    {
+        Assert.Throws<ArgumentException>(() => VideoBenchmark.Validate(
+            new(AllowDesktopCapture: true, Seconds: 65, SaveMedia: false)));
+    }
+
     [Theory]
     [InlineData("mp4")]
     [InlineData("mkv")]
