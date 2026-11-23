@@ -1,6 +1,10 @@
 #if DEBUG
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using QuickClip.Gallery;
@@ -11,6 +15,10 @@ namespace QuickClip;
 // Debug-only: renders each page of this window to PNG files (no screen capture) for checking the layout.
 public partial class MainWindow
 {
+    private Func<string, CancellationToken, Task>? _galleryPresentationGate;
+    private TimeSpan? _galleryPresentationTimeout;
+    private bool _galleryPresentationReduceMotion;
+
     private async Task VerifyEditorDraftAsync(string dir, string? editorFile, string phase)
     {
         if (!AppProfile.IsPersonal || AppProfile.UsesDefaultDataRoot || Recorder.Instance.IsRunning ||
@@ -34,16 +42,20 @@ public partial class MainWindow
             UpdateLayout();
             var item = Gallery.DraftCardForRender(editorFile);
             var card = FindCard(Gallery, item) ?? throw new InvalidOperationException("Gallery card was not realized.");
+            var watch = Stopwatch.StartNew();
             var opening = OpenGalleryCardAsync(editorFile, card);
+            long feedbackMs = watch.ElapsedMilliseconds;
             if (!Gallery.IsVisible || GalleryNav.IsChecked != true || EditorNav.IsChecked == true)
                 throw new InvalidOperationException("Gallery lost its rail selection before the preview was ready.");
             UpdateLayout();
             if (SystemParameters.ClientAreaAnimation &&
-                System.Windows.Documents.AdornerLayer.GetAdornerLayer(Gallery)?.GetAdorners(Gallery)?.Length is not > 0)
+                _galleryOpenVisual?.PosterForRender.IsEmpty != false)
                 throw new InvalidOperationException("Gallery card transition was not attached.");
             SaveVisual(Path.Combine(dir, "gallery-opening.png"));
             await opening;
-            if (!EditorPage.IsVisible || EditorNav.IsChecked != true || !EditorPage.PreviewReadyForRender)
+            long openMs = watch.ElapsedMilliseconds;
+            if (!EditorPage.IsVisible || EditorNav.IsChecked != true || !EditorPage.PreviewReadyForRender ||
+                _galleryOpenVisual != null)
                 throw new InvalidOperationException("Editor did not wait for the loaded playlist entry.");
             EditorPage.ToggleFullscreenForRender();
             await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
@@ -68,7 +80,30 @@ public partial class MainWindow
             if (!player.VerifyRestoredLayoutForRender())
                 throw new InvalidOperationException("The standalone player controls did not restore.");
 
+            if (!Environment.GetCommandLineArgs().Contains("--gallery-transition-fast-only"))
+                await VerifyGalleryTransitionRacesAsync(dir, editorFile, feedbackMs, openMs);
+            else
+                File.WriteAllText(Path.Combine(dir, "gallery-transition.txt"),
+                    $"First open: overlay attached {feedbackMs} ms, Editor committed {openMs} ms");
             File.WriteAllText(Path.Combine(dir, "editor-draft-presentation.txt"), "Passed");
+            return;
+        }
+        if (phase == "transition-close")
+        {
+            UpdateLayout();
+            _galleryPresentationGate = (_, token) => Task.Delay(Timeout.Infinite, token);
+            var opening = OpenGalleryCardAsync(editorFile, null);
+            try
+            {
+                await WaitForAsync(() => _galleryStagedEditor != null, "The transition did not stage an Editor before close.");
+                if (!await RequestCloseAsync().WaitAsync(TimeSpan.FromSeconds(15)))
+                    throw new InvalidOperationException("An open Gallery preview blocked window close.");
+                await opening;
+            }
+            finally { CancelGalleryOpen(); }
+            if (_galleryOpenVisual != null || EditorPage.PreviewVisibleForRender)
+                throw new InvalidOperationException("Closing left a Gallery preview visible.");
+            File.WriteAllText(Path.Combine(dir, "editor-draft-transition-close.txt"), "Passed");
             return;
         }
         await OpenInEditorAsync(editorFile);
@@ -156,6 +191,196 @@ public partial class MainWindow
         }
         else throw new ArgumentException("Expected write, read, replace or close-pending.");
         File.WriteAllText(Path.Combine(dir, "editor-draft-" + phase + ".txt"), "Passed");
+    }
+
+    private async Task VerifyGalleryTransitionRacesAsync(string dir, string first, long feedbackMs, long openMs)
+    {
+        string second = Path.Combine(AppSettings.Current.ClipsFolder, "fixture-b.mp4");
+        var timings = new List<string> { $"First open: overlay attached {feedbackMs} ms, Editor committed {openMs} ms" };
+        var editor = EditorPage;
+        var originalWidth = Width;
+        var watch = new Stopwatch();
+        var entered = NewGate();
+        var release = NewGate();
+        long readyMs = 0;
+        var earlierGalleryFolder = AppSettings.Current.ClipsFolder;
+
+        static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+        static bool Near(Rect first, Rect second) => !first.IsEmpty && !second.IsEmpty &&
+            Math.Abs(first.X - second.X) < 2 && Math.Abs(first.Y - second.Y) < 2 &&
+            Math.Abs(first.Width - second.Width) < 2 && Math.Abs(first.Height - second.Height) < 2;
+        static async Task WaitUntilAsync(Func<bool> predicate)
+        {
+            for (int i = 0; i < 180 && !predicate(); i++) await Task.Delay(16);
+            if (!predicate()) throw new InvalidOperationException("Gallery transition did not reach the expected visual state.");
+        }
+
+        Task StartHold(string path, FrameworkElement? card = null)
+        {
+            entered = NewGate();
+            release = NewGate();
+            _galleryPresentationGate = async (loaded, token) =>
+            {
+                if (loaded != path) return;
+                readyMs = watch.ElapsedMilliseconds;
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+            };
+            watch.Restart();
+            return OpenGalleryCardAsync(path, card);
+        }
+
+        void AssertGallery()
+        {
+            if (!Gallery.IsVisible || GalleryNav.IsChecked != true || EditorNav.IsChecked == true ||
+                editor.PreviewVisibleForRender)
+                throw new InvalidOperationException("Gallery staging exposed an Editor preview or changed rail selection.");
+        }
+
+        void AssertEditor(string path, string frame)
+        {
+            if (editor.CurrentFile != path || !editor.IsVisible || EditorNav.IsChecked != true ||
+                !editor.PreviewReadyForRender || _galleryOpenVisual != null ||
+                !editor.SavePreviewForRender(Path.Combine(dir, frame)))
+                throw new InvalidOperationException("The requested Editor preview did not win the handoff.");
+        }
+
+        static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+        await ShowPageAsync(Gallery);
+        await WaitUntilAsync(() => Gallery.DraftCardForRender(second)?.Thumbnail != null);
+        UpdateLayout();
+        var card = FindCard(Gallery, Gallery.DraftCardForRender(second))
+            ?? throw new InvalidOperationException("The second Gallery card was not realized.");
+        var tickGaps = new List<double>();
+        long lastTick = Stopwatch.GetTimestamp();
+        var heartbeat = new System.Windows.Threading.DispatcherTimer(TimeSpan.FromMilliseconds(16),
+            System.Windows.Threading.DispatcherPriority.Input, (_, _) =>
+            {
+                tickGaps.Add(Stopwatch.GetElapsedTime(lastTick).TotalMilliseconds);
+                lastTick = Stopwatch.GetTimestamp();
+            }, Dispatcher);
+        var slow = StartHold(second, card);
+        var visual = _galleryOpenVisual!;
+        var origin = visual.PosterForRender;
+        await WaitUntilAsync(() => visual.FeedbackForRender);
+        timings.Add($"Slow open: visible progress {watch.ElapsedMilliseconds} ms");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        AssertGallery();
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            await WaitUntilAsync(() => Near(visual.TargetForRender, visual.PosterForRender));
+            if (Near(origin, visual.PosterForRender))
+                throw new InvalidOperationException("The poster did not move toward the Editor preview.");
+            var target = visual.TargetForRender;
+            Width -= 140;
+            UpdateLayout();
+            await WaitUntilAsync(() => !Near(target, visual.TargetForRender) && Near(visual.TargetForRender, visual.PosterForRender));
+            timings.Add($"Poster origin {origin}, destination {target}, resized destination {visual.TargetForRender}");
+        }
+        var layer = AdornerLayer.GetAdornerLayer(Pages);
+        var cancelPoint = visual.ActionForRender.TranslatePoint(
+            new Point(visual.ActionForRender.ActualWidth / 2, visual.ActionForRender.ActualHeight / 2), layer);
+        if (layer.InputHitTest(cancelPoint) is not DependencyObject hit ||
+            hit != visual.ActionForRender && !visual.ActionForRender.IsAncestorOf(hit))
+            throw new InvalidOperationException("The slow-open Cancel button did not receive hit tests.");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        AssertGallery();
+        heartbeat.Stop();
+        SaveVisual(Path.Combine(dir, "gallery-opening-slow.png"));
+        long releaseMs = watch.ElapsedMilliseconds;
+        release.SetResult();
+        await slow;
+        tickGaps.Sort();
+        timings.Add($"Slow-open UI heartbeat: p95 {tickGaps[(int)Math.Ceiling(tickGaps.Count * .95) - 1]:0.#} ms, max {tickGaps[^1]:0.#} ms between ticks");
+        timings.Add($"Slow open: decoded ready {readyMs} ms, gate released {releaseMs} ms, Editor committed {watch.ElapsedMilliseconds} ms");
+        AssertEditor(second, "gallery-transition-blue.png");
+        Width = originalWidth;
+
+        await ShowPageAsync(Gallery);
+        var superseded = StartHold(first);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        AssertGallery();
+        _galleryPresentationGate = null;
+        var middle = OpenGalleryCardAsync(second, null);
+        var latest = OpenGalleryCardAsync(first, null);
+        await Task.WhenAll(superseded, middle, latest);
+        AssertEditor(first, "gallery-transition-red.png");
+        editor.SetUndoReceiptForRender();
+
+        await ShowPageAsync(Gallery);
+        _galleryPresentationReduceMotion = true;
+        var cancelled = StartHold(second, FindCard(Gallery, Gallery.DraftCardForRender(second)));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => _galleryOpenVisual?.FeedbackForRender == true);
+        if (!_galleryOpenVisual!.PosterForRender.IsEmpty)
+            throw new InvalidOperationException("Reduced motion rendered a moving poster.");
+        Click(_galleryOpenVisual.ActionForRender);
+        await cancelled;
+        AssertGallery();
+        _galleryPresentationReduceMotion = false;
+
+        var escaped = StartHold(second);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(this), 0, Key.Escape)
+            { RoutedEvent = PreviewKeyDownEvent });
+        await escaped;
+        AssertGallery();
+        _galleryPresentationGate = null;
+        await OpenGalleryCardAsync(first, null);
+        if (!editor.CanUndo)
+            throw new InvalidOperationException("A cancelled Gallery open discarded the previous recording's Undo receipt.");
+        await ShowPageAsync(Gallery);
+
+        var navigating = StartHold(second);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (!await ShowPageAsync(SettingsPage)) throw new InvalidOperationException("Rail navigation was blocked by loading.");
+        await navigating;
+        if (SettingsNav.IsChecked != true || editor.IsVisible || _galleryOpenVisual != null)
+            throw new InvalidOperationException("A cancelled Gallery preview overrode rail navigation.");
+        await ShowPageAsync(Gallery);
+
+        var minimizing = StartHold(second);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        WindowState = WindowState.Minimized;
+        await minimizing;
+        WindowState = WindowState.Normal;
+        AssertGallery();
+
+        var revoked = StartHold(second);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            AppSettings.Current.ClipsFolder = Path.Combine(dir, "revoked");
+            release.SetResult();
+            await revoked;
+            AssertGallery();
+            if (_galleryOpenVisual?.MessageForRender != "This clip is no longer in a Gallery source.")
+                throw new InvalidOperationException("A revoked Gallery source reached the Editor.");
+        }
+        finally { AppSettings.Current.ClipsFolder = earlierGalleryFolder; }
+
+        _galleryPresentationTimeout = TimeSpan.FromSeconds(2.5);
+        var timedOut = StartHold(second);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await timedOut;
+        AssertGallery();
+        if (_galleryOpenVisual?.MessageForRender != "The preview took too long.")
+            throw new InvalidOperationException("Timeout did not offer retry.");
+        _galleryPresentationTimeout = null;
+        _galleryPresentationGate = null;
+        Click(_galleryOpenVisual.RetryForRender);
+        await _galleryOpenTask!;
+        AssertEditor(second, "gallery-transition-retry.png");
+
+        await ShowPageAsync(Gallery);
+        await OpenGalleryCardAsync(Path.Combine(earlierGalleryFolder, "missing-fixture.mp4"), null);
+        AssertGallery();
+        if (_galleryOpenVisual?.RetryForRender.IsVisible != true)
+            throw new InvalidOperationException("An unavailable clip did not offer retry.");
+
+        timings.Add("Passed resize, rapid A/B/A, detached-card fallback, reduced motion, Cancel, Esc, rail, minimize, source revocation, timeout/retry and missing clip.");
+        File.WriteAllLines(Path.Combine(dir, "gallery-transition.txt"), timings);
     }
 
     private static FrameworkElement? FindCard(DependencyObject root, ClipItem? item)
@@ -258,10 +483,21 @@ public partial class MainWindow
                     throw new InvalidOperationException("Superseded navigation unloaded the current preview.");
 
                 if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not open Gallery.");
-                var staged = OpenGalleryCardAsync(editorFile, null);
-                if (_galleryStagedEditor != editor) throw new InvalidOperationException("Gallery did not stage the preview.");
-                CancelGalleryOpen();
-                await staged;
+                var stagedReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _galleryPresentationGate = (_, token) =>
+                {
+                    stagedReady.SetResult();
+                    return Task.Delay(Timeout.Infinite, token);
+                };
+                try
+                {
+                    var staged = OpenGalleryCardAsync(editorFile, null);
+                    await stagedReady.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    if (_galleryStagedEditor != editor) throw new InvalidOperationException("Gallery did not stage the preview.");
+                    CancelGalleryOpen();
+                    await staged;
+                }
+                finally { _galleryPresentationGate = null; }
                 if (!Gallery.IsVisible || editor.IsVisible || editor.PreviewReadyForRender)
                     throw new InvalidOperationException("Cancelling a staged preview changed the visible page or left the preview ready.");
                 await OpenGalleryCardAsync(editorFile, null);

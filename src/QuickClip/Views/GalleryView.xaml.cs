@@ -905,10 +905,12 @@ public partial class GalleryView : UserControl
 
     private void Poster_MouseEnter(object sender, MouseEventArgs e)
     {
-        if (!_galleryScrollAnimating && !_galleryZoomPending && Environment.TickCount64 - _lastGalleryWheelMs > 300 &&
+        if (!SuppressHoverPreview && !_galleryScrollAnimating && !_galleryZoomPending && Environment.TickCount64 - _lastGalleryWheelMs > 300 &&
             Window.GetWindow(this)?.IsActive == true && sender is Grid poster && ItemOf(poster) is { } item)
             _hoverPreview.Start(poster, item);
     }
+
+    internal bool SuppressHoverPreview { get; set; }
 
     internal void StopHoverPreview() => _hoverPreview.Stop();
 
@@ -1010,13 +1012,10 @@ public partial class GalleryView : UserControl
 
     private void OpenClip(ClipItem item, FrameworkElement? card = null)
     {
-        if (!IsAvailable(item)) return;
         if (AppProfile.IsPersonal && card != null && CardOpenRequested is { } open)
             open(item.Path, card);
-        else OpenRequested?.Invoke(item.Path);
+        else if (IsAvailable(item)) OpenRequested?.Invoke(item.Path);
     }
-
-    internal void ShowEditorOpenStatus(string message) => ShowStatus(message);
 
     private void Play(ClipItem? item)
     {

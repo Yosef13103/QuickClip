@@ -20,6 +20,39 @@ public partial class EditorView
 
     private readonly TaskCompletionSource<bool> _previewInitialization = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource<bool>? _preparedPreview;
+    private bool _galleryPreviewStaged;
+    private (OverwriteUndo Undo, FileStamp Stamp)? _galleryUndo;
+
+    internal void BeginGalleryPreview()
+    {
+        _galleryPreviewStaged = true;
+        if (Video.Hwnd != IntPtr.Zero) Video.Visibility = Visibility.Hidden;
+        if (_undo is { } undo && _sourceStamp is { } stamp) _galleryUndo = (undo, stamp);
+    }
+
+    internal void EndGalleryPreview(bool present)
+    {
+        _galleryPreviewStaged = false;
+        if (present)
+        {
+            RestoreGalleryUndo();
+            RevealNativePreview();
+        }
+        else SuspendPagePreview();
+    }
+
+    // A superseded open may have prepared another clip's editor state. Retain the
+    // original Undo receipt until an open commits, and only restore it to the same file.
+    private void RestoreGalleryUndo()
+    {
+        if (_galleryUndo is { } saved && saved.Stamp == _sourceStamp &&
+            EditorSource.MatchesLoadedPreview(saved.Undo.Clip, CurrentFile))
+        {
+            _undo = saved.Undo;
+            UndoButton.Visibility = Visibility.Visible;
+        }
+        _galleryUndo = null;
+    }
 
     internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token)
     {
@@ -31,10 +64,22 @@ public partial class EditorView
             await OpenAsync(path, token);
             token.ThrowIfCancellationRequested();
             if (!SourceReady || !EditorSource.MatchesLoadedPreview(CurrentFile, path)) return false;
-            return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token) &&
-                SourceReady && EditorSource.MatchesLoadedPreview(CurrentFile, path);
+            return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token);
         }
         finally { _preparedPreview = null; }
+    }
+
+    internal async Task<bool> VerifyPreparedPreviewAsync(string path, CancellationToken token)
+    {
+        bool Ready() => !_closed && _galleryPreviewStaged && SourceReady && _previewReady &&
+            EditorSource.MatchesLoadedPreview(CurrentFile, path);
+        if (!Ready() || _sourceStamp is not { } stamp) return false;
+        long entry = _previewEntry;
+        int release = _sourceReleaseVersion;
+        var source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
+        return source == EditorSourceState.Ready && !token.IsCancellationRequested && Ready() &&
+            release == _sourceReleaseVersion && stamp == _sourceStamp &&
+            EditorSource.MatchesPreparedFrame(entry, _previewEntry, _player?.GetString("path"), path);
     }
 
     private void ShowPreviewLoading()
@@ -83,7 +128,9 @@ public partial class EditorView
             if (_closed || _probingSource || _pendingFile != null || !SourceReady || _media == null ||
                 entryId == 0 || entryId != _previewEntry) return;
             HidePreviewProgress();
-            if (error < 0)
+            // The wrapper emits success on the first PLAYBACK_RESTART after FILE_LOADED
+            // for this entry. For video, also require an active output configuration.
+            if (error < 0 || _media.Video != null && _player?.GetDouble("video-out-params/w") is not > 0)
             {
                 _previewReady = false;
                 _previewEntry = 0;
@@ -92,7 +139,10 @@ public partial class EditorView
                 EmptySourceHint.Visibility = Visibility.Visible;
                 EmptySourceHint.Text = "Preview not available for this file";
                 _preparedPreview?.TrySetResult(false);
-                Log.Event(DiagnosticCategory.Editor, "mpv playback ended with an error", DiagnosticSeverity.Error, error);
+                if (error < 0)
+                    Log.Event(DiagnosticCategory.Editor, "mpv playback ended with an error", DiagnosticSeverity.Error, error);
+                else
+                    Log.Event(DiagnosticCategory.Editor, "mpv preview has no active video output", DiagnosticSeverity.Error);
                 return;
             }
 
@@ -100,16 +150,28 @@ public partial class EditorView
             _previewReady = true;
             _preparedPreview?.TrySetResult(true);
             _idle = false;
-            Video.Visibility = Visibility.Visible;
             PlayButton.IsEnabled = true;
-            EmptySourceHint.Visibility = Visibility.Collapsed;
             Video.DisableChildWindows();
             DeleteStalePreviews();
             ApplyPreviewVolumes();
             ApplyLoop();
             UpdateOsdGeometry();
-            QueueNativePreviewRepaint();
+            if (!_galleryPreviewStaged) RevealNativePreview();
         });
+    }
+
+    private void RevealNativePreview()
+    {
+        if (!_previewReady || !SourceReady) return;
+        if (_media?.Video == null)
+        {
+            EmptySourceHint.Text = "♪  Audio only";
+            EmptySourceHint.Visibility = Visibility.Visible;
+            return;
+        }
+        Video.Visibility = Visibility.Visible;
+        EmptySourceHint.Visibility = Visibility.Collapsed;
+        QueueNativePreviewRepaint();
     }
     private bool _restoreRepaintQueued;
     private bool _sourceEventsAttached;
@@ -218,7 +280,7 @@ public partial class EditorView
                 if (EditorSource.ShouldRepaintNativePreview(
                     _sourceWindow?.IsVisible == true,
                     _sourceWindow?.WindowState == WindowState.Minimized,
-                    IsVisible, SourceReady, _previewReady, _media != null))
+                    IsVisible && !_galleryPreviewStaged, SourceReady, _previewReady, _media != null))
                 {
                     // Only update mpv's letterbox after its HWND has been laid out.
                     Video.RefreshAfterRestore();
@@ -247,7 +309,7 @@ public partial class EditorView
         if (!keepLoading) HidePreviewProgress();
         PlayButton.IsEnabled = false;
         // libmpv can retain the last rendered frame while idle. Hide its HWND until
-        // a FileLoaded event verifies that the requested current clip is playing.
+        // playback restart verifies that the requested current clip is ready.
         Video.Visibility = Visibility.Hidden;
         _player?.Command("stop");
     }

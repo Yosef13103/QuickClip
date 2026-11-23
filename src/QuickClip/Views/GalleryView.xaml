@@ -50,7 +50,7 @@
                               ClipToBounds="True" MouseEnter="Poster_MouseEnter" MouseLeave="Poster_MouseLeave"
                               Unloaded="Poster_MouseLeave" SizeChanged="Poster_SizeChanged">
                             <Border CornerRadius="7,7,0,0" Background="{DynamicResource SurfaceBrush}" />
-                            <Border CornerRadius="7,7,0,0">
+                            <Border x:Name="PosterImage" CornerRadius="7,7,0,0">
                                 <Border.Background>
                                     <ImageBrush ImageSource="{Binding Thumbnail}" Stretch="UniformToFill" />
                                 </Border.Background>
