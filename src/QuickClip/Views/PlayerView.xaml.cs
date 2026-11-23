@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using QuickClip.Gallery;
 using QuickClip.Media;
 using QuickClip.Mpv;
+using QuickClip.Recording;
 using QuickClip.Shell;
 
 namespace QuickClip.Views;
@@ -19,7 +20,6 @@ namespace QuickClip.Views;
 public partial class PlayerView : UserControl
 {
     private const string PlayGlyph = "\uE768", PauseGlyph = "\uE769", FullScreenGlyph = "\uE740", ExitFullScreenGlyph = "\uE73F";
-    private const int MessageOverlayId = 1;
 
     private readonly DispatcherTimer _childWindowTimer;
     private readonly DispatcherTimer _hideTimer;
@@ -30,6 +30,9 @@ public partial class PlayerView : UserControl
     private List<ClipItem> _clips = [];
     private int _index = -1;
     private int _openToken;
+    private bool _closed;
+    private long _timePosEntry;
+    private double _queuedTimePos;
     private bool _openWhenLoaded;
     private double _duration, _mpvTimePos;
     private int _timePosQueued;
@@ -46,6 +49,7 @@ public partial class PlayerView : UserControl
     public string? ClipTitle => Current?.Title;
     internal string[] EditorNavigationPaths() => _clips.Select(clip => clip.Path).ToArray();
     internal bool HasPlaylist => _clips.Count > 0;
+    internal Func<IntPtr, MpvPlayer> PlayerFactory { get; init; } = hwnd => new MpvPlayer(hwnd);
 
     private ClipItem? Current => _index >= 0 && _index < _clips.Count ? _clips[_index] : null;
 
@@ -112,6 +116,7 @@ public partial class PlayerView : UserControl
             TitleText.Text = "No clips to play";
             InfoText.Text = "Record a clip or add a recording folder in Settings.";
             PreviousButton.IsEnabled = NextButton.IsEnabled = false;
+            DeleteButton.IsEnabled = false;
             FloatingPrevious.IsEnabled = FloatingNext.IsEnabled = false;
             FullScreenButton.IsEnabled = PlayButton.IsEnabled = SeekBar.IsEnabled = false;
             _duration = 0;
@@ -136,7 +141,8 @@ public partial class PlayerView : UserControl
     {
         _openToken++;
         _openWhenLoaded = false;
-        _player?.Command("stop");
+        _player?.StopPlayback();
+        Video.Visibility = Visibility.Hidden;
         ShowMessage(null);
     }
 
@@ -175,6 +181,8 @@ public partial class PlayerView : UserControl
 
     public async Task CloseAsync()
     {
+        _closed = true;
+        _openToken++;
         _childWindowTimer.Stop();
         DismissFullscreenControls();
         // mpv tears down its child window during shutdown, which needs this thread to keep pumping.
@@ -186,15 +194,15 @@ public partial class PlayerView : UserControl
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (_player != null) return;
+        if (_player != null || _closed) return;
         await Video.Created;
-        if (_player != null) return;
+        if (_player != null || _closed) return;
         try
         {
-            _player = new MpvPlayer(Video.Hwnd);
+            _player = PlayerFactory(Video.Hwnd);
             _audio = new PreviewAudio(_player);
-            _player.PropertyChanged += OnMpvProperty;
-            _player.EventReceived += OnMpvEvent;
+            _player.PlaybackPropertyChanged += OnMpvProperty;
+            _player.PreviewReadyOrFailed += OnMpvReadyOrFailed;
         }
         catch (Exception ex)
         {
@@ -220,12 +228,14 @@ public partial class PlayerView : UserControl
         int token = ++_openToken;
         _index = index;
         var clip = _clips[index];
+        DeleteButton.IsEnabled = SharedReplaySourceProtection.CanMutate(clip.Path);
         TitleText.Text = clip.Title;
         InfoText.Text = string.Join("  ·  ", new[] { clip.Folder, clip.Ago, clip.SizeText, $"{index + 1} of {_clips.Count}" }.Where(s => s.Length > 0));
         PreviousButton.IsEnabled = FloatingPrevious.IsEnabled = index > 0;
         NextButton.IsEnabled = FloatingNext.IsEnabled = index < _clips.Count - 1;
         TitleChanged?.Invoke();
-        _player.Command("stop");
+        _player.StopPlayback();
+        Video.Visibility = Visibility.Hidden;
         ResetVideoZoom();
         _duration = clip.Duration ?? 0;
         _mpvTimePos = 0;
@@ -267,13 +277,12 @@ public partial class PlayerView : UserControl
         }
 
         _eof = false;
-        _player.Command("stop");
         _audio.ConfigurePlayback(info);
         _player.SetProperty("pause", false);
         try
         {
-            _player.CommandAsync("loadfile",
-                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current), "replace");
+            if (Recording.SharedReplayPlayback.Load(_player, clip.Path, AppSettings.Current) == 0)
+                throw new ExportException("mpv could not open this clip.");
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
                                    ExportException or System.Text.Json.JsonException)
@@ -297,22 +306,28 @@ public partial class PlayerView : UserControl
     // mpv events (arrive on mpv's thread)
     // ------------------------------------------------------------------------------------------
 
-    private void OnMpvProperty(string name, object? value)
+    private void OnMpvProperty(long entry, string name, object? value)
     {
         if (name == "time-pos")
         {
             // Coalesce: at most one pending UI update for the (frequent) position changes.
-            _mpvTimePos = value is double d ? d : 0;
+            _queuedTimePos = value is double d ? d : 0;
+            Interlocked.Exchange(ref _timePosEntry, entry);
             if (Interlocked.Exchange(ref _timePosQueued, 1) == 0)
                 Dispatcher.BeginInvoke(FlushTimePos, DispatcherPriority.Input);
             return;
         }
-        Dispatcher.BeginInvoke(() => HandleMpvProperty(name, value));
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_player?.RequestedEntry == entry) HandleMpvProperty(name, value);
+        });
     }
 
     private void FlushTimePos()
     {
         _timePosQueued = 0;
+        if (_player?.RequestedEntry != Interlocked.Read(ref _timePosEntry)) return;
+        _mpvTimePos = _queuedTimePos;
         if (!_dragging) ShowPosition(_mpvTimePos);
     }
 
@@ -339,25 +354,24 @@ public partial class PlayerView : UserControl
         }
     }
 
-    private void OnMpvEvent(MpvEventId id, int error) => Dispatcher.BeginInvoke(() =>
+    private void OnMpvReadyOrFailed(long entry, int error) => Dispatcher.BeginInvoke(() =>
     {
-        if (id is MpvEventId.FileLoaded or MpvEventId.VideoReconfig) Video.DisableChildWindows();
-        if (id == MpvEventId.EndFile && error < 0 && Current != null)
+        if (_player?.RequestedEntry != entry) return;
+        if (error < 0)
         {
+            Video.Visibility = Visibility.Hidden;
             ShowMessage("This clip can't be played");
             Log.Event(DiagnosticCategory.Editor, "mpv playback ended with an error", DiagnosticSeverity.Error, error);
+            return;
         }
+        Video.Visibility = Visibility.Visible;
+        Video.DisableChildWindows();
     });
 
-    /// <summary>Centered text drawn by mpv over the video area (null clears it).</summary>
     private void ShowMessage(string? text)
     {
-        if (_player == null) return;
-        if (string.IsNullOrEmpty(text))
-            _player.Command("osd-overlay", MessageOverlayId.ToString(), "none", "");
-        else
-            _player.Command("osd-overlay", MessageOverlayId.ToString(), "ass-events",
-                @"{\an5\fnSegoe UI\fs28\bord0\shad0\1c&H909090&}" + text, "0", "720");
+        PlaybackMessage.Text = text ?? "";
+        PlaybackMessage.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     // ------------------------------------------------------------------------------------------
@@ -445,6 +459,7 @@ public partial class PlayerView : UserControl
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
         if (_deleting || Current is not { } clip || _player == null) return;
+        if (!SharedReplaySourceProtection.CanMutate(clip.Path)) return;
         _deleting = true;
         try
         {

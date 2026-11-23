@@ -75,7 +75,8 @@ internal static class ProjectLibrary
         }
         project.Clips.AddRange(files.OrderBy(File.GetCreationTime));
 
-        if (saved?.Music is { } music && File.Exists(Path.Combine(project.MusicFolder, music)))
+        if (saved?.Music is { } music && music == Path.GetFileName(music) &&
+            File.Exists(Path.Combine(project.MusicFolder, music)))
             project.Music = Path.Combine(project.MusicFolder, music);
         return project;
     }
@@ -83,12 +84,15 @@ internal static class ProjectLibrary
     public static void Save(Project project)
     {
         var saved = new Saved([.. project.Clips.Select(Path.GetFileName).OfType<string>()], project.Music is { } m ? Path.GetFileName(m) : null);
-        File.WriteAllText(Path.Combine(project.Folder, FileName), JsonSerializer.Serialize(saved, Json));
+        string path = Path.Combine(project.Folder, FileName);
+        SharedReplaySourceProtection.RequireMutable(path);
+        File.WriteAllText(path, JsonSerializer.Serialize(saved, Json));
     }
 
     public static Project Create(string clipsFolder, string name)
     {
         string folder = UniquePath(Path.Combine(Root(clipsFolder), SafeName(name)), "");
+        SharedReplaySourceProtection.RequireMutableDirectory(folder);
         Directory.CreateDirectory(folder);
         var project = new Project(folder);
         Save(project);
@@ -103,6 +107,8 @@ internal static class ProjectLibrary
         string target = string.Equals(safe, project.Name, StringComparison.OrdinalIgnoreCase)
             ? Path.Combine(Path.GetDirectoryName(project.Folder)!, safe) // only the case changes
             : UniquePath(Path.Combine(Path.GetDirectoryName(project.Folder)!, safe), "");
+        SharedReplaySourceProtection.RequireMovableTree(project.Folder);
+        SharedReplaySourceProtection.RequireMutableDirectory(target);
         Directory.Move(project.Folder, target);
         return Load(target);
     }
@@ -117,6 +123,11 @@ internal static class ProjectLibrary
         for (int i = 0; i < files.Count; i++)
         {
             string source = files[i];
+            if (!SharedReplaySourceProtection.CanMutate(source))
+            {
+                progress?.Report(i + 1);
+                continue;
+            }
             string target = Path.Combine(project.Folder, Path.GetFileName(source));
             bool already = File.Exists(target) && new FileInfo(target).Length == new FileInfo(source).Length;
             if (!already)
@@ -135,6 +146,7 @@ internal static class ProjectLibrary
     /// <summary>Takes the clip out of the project (to the Recycle Bin; the gallery's clip stays).</summary>
     public static bool RemoveClip(Project project, string clip)
     {
+        if (!SharedReplaySourceProtection.CanMutate(clip)) return false;
         if (File.Exists(clip) && !RecycleBin.TrySend(clip)) return false;
         project.Clips.Remove(clip);
         Save(project);
@@ -147,11 +159,13 @@ internal static class ProjectLibrary
         string? old = project.Music;
         if (file != null)
         {
+            SharedReplaySourceProtection.RequireMutableDirectory(project.MusicFolder);
             Directory.CreateDirectory(project.MusicFolder);
             string target = Path.Combine(project.MusicFolder, Path.GetFileName(file));
             if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
             {
                 if (File.Exists(target)) target = UniquePath(Path.Combine(project.MusicFolder, Path.GetFileNameWithoutExtension(file)), Path.GetExtension(file));
+                SharedReplaySourceProtection.RequireMutable(target);
                 await Task.Run(() => File.Copy(file, target));
             }
             project.Music = target;
@@ -171,6 +185,7 @@ internal static class ProjectLibrary
             bool shared = Recording.SharedReplayManifest.IsManifest(source);
             string target = UniquePath(Path.Combine(folder, Path.GetFileNameWithoutExtension(source)),
                 shared ? ".mp4" : Path.GetExtension(source));
+            SharedReplaySourceProtection.RequireMutable(target);
             if (shared)
             {
                 // Never hand an external folder a tiny JSON manifest with
@@ -190,6 +205,8 @@ internal static class ProjectLibrary
     /// <summary>A hard link when the target is on the same drive, otherwise a copy.</summary>
     internal static void LinkOrCopy(string source, string target)
     {
+        SharedReplaySourceProtection.RequireMutable(source);
+        SharedReplaySourceProtection.RequireMutable(target);
         if (!CreateHardLink(target, source, IntPtr.Zero)) File.Copy(source, target);
     }
 

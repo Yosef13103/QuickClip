@@ -11,6 +11,7 @@ internal enum MpvFormat
     Int64 = 4,
     Double = 5,
     Node = 6,
+    NodeMap = 8,
 }
 
 internal enum MpvEventId
@@ -58,6 +59,22 @@ internal struct MpvEventEndFile
     public long PlaylistEntryId;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct MpvNode
+{
+    // The union is eight bytes in the supported x64 build.
+    public long Value;
+    public MpvFormat Format;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct MpvNodeList
+{
+    public int Count;
+    public IntPtr Values;
+    public IntPtr Keys;
+}
+
 internal static class MpvNative
 {
     private const string Lib = "libmpv-2.dll";
@@ -88,6 +105,12 @@ internal static class MpvNative
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     public static extern int mpv_command(IntPtr ctx, IntPtr[] args);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int mpv_command_ret(IntPtr ctx, IntPtr[] args, out MpvNode result);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void mpv_free_node_contents(ref MpvNode node);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     public static extern int mpv_command_async(IntPtr ctx, ulong replyUserdata, IntPtr[] args);

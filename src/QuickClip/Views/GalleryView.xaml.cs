@@ -1050,7 +1050,8 @@ public partial class GalleryView : UserControl
     private void ClipMenu_Opened(object sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu menu || menu.DataContext is not ClipItem item) return;
-        int count = ClipsFor(item).Count;
+        var paths = ClipsFor(item);
+        int count = paths.Count;
         string clips = count == 1 ? "" : $" {count} selected clips";
         // Snapshot before populating dynamic submenus.
         foreach (var entry in MenuEntries(menu.Items).ToArray())
@@ -1069,7 +1070,9 @@ public partial class GalleryView : UserControl
             if (entry.Tag is "collection") entry.Visibility = PersonalLibrary.Enabled ? Visibility.Visible : Visibility.Collapsed;
             if (entry.Tag is "favorite") entry.Header = item.IsFavorite ? "Remove from favorites" : "Add to favorites";
             if (entry.Tag as string == "copy") entry.Header = count == 1 ? "Copy to folder…" : $"Copy{clips} to folder…";
+            if (entry.Tag is "delete") entry.IsEnabled = paths.Any(Recording.SharedReplaySourceProtection.CanMutate);
             if (entry.Tag as string != "projects") continue;
+            entry.IsEnabled = paths.Any(Recording.SharedReplaySourceProtection.CanMutate);
             entry.Header = count == 1 ? "Add to project" : $"Add{clips} to project";
             entry.Items.Clear();
             foreach (var project in _projects)
@@ -1357,14 +1360,22 @@ public partial class GalleryView : UserControl
     private async Task DeleteClipsAsync(List<string> paths)
     {
         if (!SelectionActions.IsEnabled || ClipDeletion.Current.Busy) return;
+        int requested = paths.Count;
+        paths = paths.Where(Recording.SharedReplaySourceProtection.CanMutate).ToList();
+        int excluded = requested - paths.Count;
+        if (excluded > 0 && paths.Count == 0)
+        {
+            ShowStatus("The selected clips are protected or unavailable.");
+            return;
+        }
         var result = await WithProgressAsync("Moving to the Recycle Bin", paths.Count, progress =>
             ClipDeletion.Current.DeleteAsync(paths,
-                batch => ClipDeleteDialog.Confirm(Window.GetWindow(this), batch, force: batch.Count > 1),
+                batch => ClipDeleteDialog.Confirm(Window.GetWindow(this), batch, force: requested > 1),
                 StopHoverPreview, progress));
         if (result.Cancelled) return;
         string message = result.Deleted == 0 ? "No clips were moved to the Recycle Bin."
             : $"{result.Deleted} clip(s) sent to the Recycle Bin.";
-        if (result.Failed > 0) message += $" {result.Failed} could not be recycled.";
+        if (result.Failed + excluded > 0) message += $" {result.Failed + excluded} could not be recycled.";
         if (result.Deleted > 0 && ClipDeletion.Current.CanUndo) message += " Use Undo delete to restore available clips.";
         ShowStatus(message);
         await ReloadAsync();

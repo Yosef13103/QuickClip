@@ -48,7 +48,8 @@ public partial class EditorView
     private void RestoreGalleryUndo()
     {
         if (_galleryUndo is { } saved && saved.Stamp == _sourceStamp &&
-            EditorSource.MatchesLoadedPreview(saved.Undo.Clip, CurrentFile))
+            EditorSource.MatchesLoadedPreview(saved.Undo.Clip, CurrentFile) &&
+            SharedReplaySourceProtection.CanMutate(saved.Undo.Clip))
         {
             _undo = saved.Undo;
             UndoButton.Visibility = Visibility.Visible;

@@ -1,5 +1,6 @@
 using QuickClip.Shell;
 using QuickClip.Media;
+using QuickClip.Recording;
 
 namespace QuickClip.Gallery;
 
@@ -13,7 +14,7 @@ internal sealed class ClipDeletion
     private readonly Action<RecycledFile, string> _restore;
     private readonly List<RecycledFile> _undo = [];
     internal bool Busy { get; private set; }
-    internal bool CanUndo => _undo.Count > 0;
+    internal bool CanUndo => _undo.Any(receipt => SharedReplaySourceProtection.CanMutate(receipt.OriginalPath));
     internal event Action? Changed;
     internal event Action<IReadOnlyList<string>>? Releasing;
 
@@ -61,6 +62,7 @@ internal sealed class ClipDeletion
                         {
                             for (int attempt = 0; attempt < 6; attempt++)
                             {
+                                if (!SharedReplaySourceProtection.CanMutate(path)) break;
                                 if (sent = _recycle(path)) break;
                                 if (attempt < 5) Thread.Sleep(150);
                             }

@@ -16,6 +16,7 @@ using QuickClip.Library;
 using ClipBookmark = QuickClip.Gallery.ClipBookmark;
 using QuickClip.Media;
 using QuickClip.Mpv;
+using QuickClip.Recording;
 using QuickClip.Shell;
 using Container = QuickClip.Media.Container;
 
@@ -213,6 +214,7 @@ public partial class EditorView : UserControl
     private async void DeleteMedia_Click(object sender, RoutedEventArgs e)
     {
         if (_deletingMedia || _loading || _exportPreparing || _resettingDraft || _exportCts != null || _media is not { } media) return;
+        if (!SharedReplaySourceProtection.CanMutate(media.Path)) return;
         _deletingMedia = true;
         try
         {
@@ -1957,9 +1959,11 @@ public partial class EditorView : UserControl
         ShareSelectionButton.IsEnabled = ShareSelectionOptionsButton.IsEnabled = hasVideo && !busy;
         // A virtual shared source must never be overwritten with encoded bytes
         // under the .qclip extension. Use Export As New to get an independent MP4.
-        SaveOverButton.IsEnabled = _media != null && !busy &&
+        bool mutable = !busy && _media != null && SharedReplaySourceProtection.CanMutate(_media.Path);
+        SaveOverButton.IsEnabled = mutable && _media != null &&
             !Recording.SharedReplayManifest.IsManifest(_media.Path);
-        DeleteMediaButton.IsEnabled = _media != null && !busy && !_deletingMedia;
+        DeleteMediaButton.IsEnabled = mutable && !_deletingMedia;
+        UndoButton.IsEnabled = mutable && !_replacingSource;
         FavoriteButton.IsEnabled = _media != null && !busy && !_deletingMedia;
         MetadataEditor.IsEnabled = !busy;
         AddSoundButton.IsEnabled = _media != null;
@@ -2219,7 +2223,8 @@ public partial class EditorView : UserControl
     private async void SaveOver_Click(object sender, RoutedEventArgs e)
     {
         if (_media == null || _exportCts != null || _deletingMedia ||
-            Recording.SharedReplayManifest.IsManifest(_media.Path)) return;
+            SharedReplayManifest.IsManifest(_media.Path) ||
+            !SharedReplaySourceProtection.CanMutate(_media.Path)) return;
         if (!VerifySource(_media.Path) || !SourceReady) return;
         string original = _media.Path;
         var container = CurrentContainer(forOverwrite: true);
@@ -2398,6 +2403,7 @@ public partial class EditorView : UserControl
     private async Task<(string Final, DateTime? RecycledUtc)> ReplaceOriginalAsync(string tempPath, ClipDetails details)
     {
         string original = _media!.Path;
+        SharedReplaySourceProtection.RequireMutable(original);
         DateTime created = File.GetCreationTime(original);
         await ReleaseFileAsync();
         if (!VerifySource(original)) throw new IOException(EditorSource.Message(_sourceState));
@@ -2414,6 +2420,7 @@ public partial class EditorView : UserControl
             {
                 string dir = Path.GetDirectoryName(original)!;
                 string keep = UniquePath(dir, Path.GetFileNameWithoutExtension(original) + " (edited)", Path.GetExtension(original));
+                SharedReplaySourceProtection.RequireMutable(keep);
                 File.Move(tempPath, keep);
                 if (AppProfile.IsPersonal) ClipDetailsStore.TryWrite(keep, details);
                 await OpenFileAsync(original);
@@ -2423,14 +2430,22 @@ public partial class EditorView : UserControl
             await RetryAsync(() =>
             {
                 if (!VerifySource(original)) return false;
+                SharedReplaySourceProtection.RequireMutable(original);
                 File.Delete(original);
                 return true;
             });
             if (!SourceReady) throw new IOException(EditorSource.Message(_sourceState));
         }
 
-        await RetryAsync(() => { File.Move(tempPath, original); return true; });
-        try { File.SetCreationTime(original, created); } catch { }
+        await RetryAsync(() =>
+        {
+            SharedReplaySourceProtection.RequireMutable(original);
+            SharedReplaySourceProtection.RequireMutable(tempPath);
+            File.Move(tempPath, original);
+            return true;
+        });
+        if (SharedReplaySourceProtection.CanMutate(original))
+            try { File.SetCreationTime(original, created); } catch { }
         if (AppProfile.IsPersonal) ClipDetailsStore.TryWrite(original, details);
         await OpenFileAsync(original);
         return (original, recycled ? before : null);
@@ -2459,6 +2474,7 @@ public partial class EditorView : UserControl
     {
         if (_undo is not { } undo || _exportCts != null || _loading || _replacingSource) return;
         string clip = undo.Clip, dir = Path.GetDirectoryName(clip)!;
+        if (!SharedReplaySourceProtection.CanMutate(clip)) return;
         string name = Path.GetFileNameWithoutExtension(clip), ext = Path.GetExtension(clip);
         string? parked = null;
         UndoButton.IsEnabled = false;
@@ -2476,9 +2492,15 @@ public partial class EditorView : UserControl
             // Out of the Recycle Bin beside the clip first, so nothing is lost if the edited version can't be moved.
             parked = UniquePath(dir, name + ".quickclip-restore", ext);
             await RetryAsync(() => { RecycleBin.Restore(original, parked); return true; });
-            if (!await RetryAsync(() => RecycleBin.TrySend(clip)))
+            if (!await RetryAsync(() => VerifySource(clip) && RecycleBin.TrySend(clip)))
                 throw new IOException("The edited clip couldn't be moved to the Recycle Bin.");
-            await RetryAsync(() => { File.Move(parked, clip); return true; });
+            await RetryAsync(() =>
+            {
+                SharedReplaySourceProtection.RequireMutable(clip);
+                SharedReplaySourceProtection.RequireMutable(parked);
+                File.Move(parked, clip);
+                return true;
+            });
             parked = null;
             if (AppProfile.IsPersonal) ClipDetailsStore.TryWrite(clip, undo.OriginalDetails);
             Log.Event(DiagnosticCategory.Editor, "Saved clip edit undone");
@@ -2504,7 +2526,7 @@ public partial class EditorView : UserControl
         finally
         {
             _replacingSource = false;
-            UndoButton.IsEnabled = true;
+            UndoButton.IsEnabled = SharedReplaySourceProtection.CanMutate(clip);
             UndoButton.Visibility = _undo != null ? Visibility.Visible : Visibility.Collapsed;
             if (Visibility == Visibility.Visible) await ResumePagePreviewAsync();
         }

@@ -178,14 +178,12 @@ internal sealed record SharedReplayManifest(
     /// </summary>
     internal string MpvEdl(string root) => FormatMpvEdl(VerifiedPaths(root));
 
-    internal string MpvEdl(string path, AppSettings settings) =>
-        FormatMpvEdl(ResolveSources(path, settings).Select(source => source.Path).ToArray());
-
-    internal (string Input, IDisposable Sources) OpenMpvEdl(string path, AppSettings settings)
+    internal (string Input, IDisposable Sources) OpenMpvEdl(string path, AppSettings settings,
+        CancellationToken token = default)
     {
         var sources = ResolveSources(path, settings);
         string input = FormatMpvEdl(sources.Select(source => source.Path).ToArray());
-        return (input, MediaSource.HoldVerifiedReads(sources));
+        return (input, MediaSource.HoldVerifiedReads(sources, token));
     }
 
     private string FormatMpvEdl(string[] paths)
