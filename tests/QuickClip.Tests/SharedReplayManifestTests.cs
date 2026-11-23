@@ -100,10 +100,12 @@ public sealed class SharedReplayManifestTests
             string wrong = Path.Combine(newRoot, slice.RelativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(wrong)!);
             File.Copy(source, wrong);
-            Assert.Contains(source, OpenInput(copied, settings));
+            using var verifiedSource = LibraryFiles.OpenMedia(source);
+            string stable = LibraryFiles.StablePath(verifiedSource);
+            Assert.Contains(stable, OpenInput(copied, settings));
             Assert.Equal(stamp, Assert.Single(SharedReplayManifest.Read(copied).ResolveSources(copied, settings)).Stamp);
             var nextOnly = new AppSettings { ClipsFolder = newRoot };
-            Assert.Contains(source, OpenInput(logical, nextOnly));
+            Assert.Contains(stable, OpenInput(logical, nextOnly));
             var failure = Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(
                 () => OpenInput(copied, nextOnly));
             Assert.Contains("original shared MKVs could not be verified", failure.Message);
@@ -143,7 +145,8 @@ public sealed class SharedReplayManifestTests
             Assert.Equal(sources[1].Media.Stamp, MediaSource.Capture(moved).Stamp);
             Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(() => OpenInput(copy, settings));
             File.Move(a, Path.Combine(newPool, "a.mkv"));
-            Assert.Contains(moved, OpenInput(copy, settings));
+            using (var file = QuickClip.Library.LibraryFiles.OpenMedia(moved))
+                Assert.Contains(QuickClip.Library.LibraryFiles.StablePath(file), OpenInput(copy, settings));
         }
         finally { Directory.Delete(root, recursive: true); }
     }

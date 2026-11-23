@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using QuickClip.Library;
 using QuickClip.Recording;
 using QuickClip.Media;
 using QuickClip.Shell;
@@ -81,12 +82,14 @@ internal static class ProjectLibrary
         return project;
     }
 
-    public static void Save(Project project)
+    public static void Save(Project project) => Save(project, null);
+
+    internal static void Save(Project project, Action? beforePublish)
     {
         var saved = new Saved([.. project.Clips.Select(Path.GetFileName).OfType<string>()], project.Music is { } m ? Path.GetFileName(m) : null);
         string path = Path.Combine(project.Folder, FileName);
         SharedReplaySourceProtection.RequireMutable(path);
-        File.WriteAllText(path, JsonSerializer.Serialize(saved, Json));
+        ProjectMetadataWrite.Commit(path, stream => JsonSerializer.Serialize(stream, saved, Json), beforePublish);
     }
 
     public static Project Create(string clipsFolder, string name)

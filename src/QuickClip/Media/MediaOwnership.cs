@@ -41,6 +41,49 @@ internal sealed record MediaSource(string Path, FileStamp Stamp)
         }
     }
 
+    /// <summary>
+    /// Retain verified file handles while native playback uses identity-stable volume paths
+    /// obtained from those same handles, not mutable mapped drive letters.
+    /// </summary>
+    internal static (string[] Paths, IDisposable Reads) HoldVerifiedPaths(
+        IReadOnlyList<MediaSource> sources, CancellationToken ct = default)
+    {
+        var reads = new VerifiedReads();
+        var result = new string[sources.Count];
+        var filePaths = new Dictionary<MediaSource, string>();
+        try
+        {
+            for (int i = 0; i < sources.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var source = sources[i];
+                if (filePaths.TryGetValue(source, out var previous))
+                {
+                    result[i] = previous;
+                    continue;
+                }
+
+                var handle = source.OpenVerified();
+                reads.Handles.Add(handle);
+                string stable = LibraryFiles.StablePath(handle);
+                if (!stable.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
+                    throw new ExportException("Shared replay playback requires a stable local volume.");
+
+                // OpenVerified retains FILE_SHARE_READ without delete-sharing. This pins
+                // the file and, on Windows, prevents moving its ancestor directories.
+                // Avoid extra directory handles: playback must not block Gallery writes.
+                filePaths.Add(source, stable);
+                result[i] = stable;
+            }
+            return (result, reads);
+        }
+        catch
+        {
+            reads.Dispose();
+            throw;
+        }
+    }
+
     private sealed class VerifiedReads : IDisposable
     {
         internal List<Microsoft.Win32.SafeHandles.SafeFileHandle> Handles { get; } = [];
