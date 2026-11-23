@@ -42,7 +42,7 @@ public partial class GalleryView
                 if (!card.IsLoaded || !card.IsVisible || card.ActualHeight <= 0) continue;
                 Point pos = card.TranslatePoint(new Point(), ClipArea);
                 if (pos.Y + card.ActualHeight < 0 || pos.Y > ClipArea.ActualHeight) continue;
-                RequestThumbnail(card);
+                _ = RequestThumbnail(card);
             }
         }), System.Windows.Threading.DispatcherPriority.Background);
     }

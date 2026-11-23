@@ -23,6 +23,8 @@ public partial class GalleryView : UserControl
     private const int DecodedThumbnailLimit = 96;
     private readonly LinkedList<ClipItem> _decodedThumbnails = new();
     private readonly Dictionary<ClipItem, LinkedListNode<ClipItem>> _thumbnailNodes = [];
+    private readonly Dictionary<ClipItem, CancellationTokenSource> _thumbnailRequests = [];
+    private string[]? _configuredThumbnailSources;
 
     private sealed record Folder(GalleryFolderSelection Selection, string Name, int Count, DateTime Latest,
         bool Expandable = false, bool Expanded = false, int Depth = 0,
@@ -211,6 +213,7 @@ public partial class GalleryView : UserControl
         _zoomPreview?.Abort();
         StopGalleryWheel();
         _lifetime.Cancel();
+        _thumbnailRequests.Clear();
         _hoverPreview.Stop();
         Recorder.Instance.ClipSaved -= OnClipSaved;
         ClipDeletion.Current.Changed -= OnDeletionChanged;
@@ -226,6 +229,7 @@ public partial class GalleryView : UserControl
             catch (Exception) { /* The initiating command handles the failure. */ }
         }
         Rows.ItemsSource = null;
+        while (_decodedThumbnails.First is { } node) ForgetThumbnail(node.Value);
         _clips = [];
         await SaveGalleryZoomAsync();
         await ProjectPane.CloseAsync();
@@ -261,6 +265,10 @@ public partial class GalleryView : UserControl
     internal void RefreshConfiguredSources()
     {
         if (_released) return;
+        var settings = AppSettings.Current;
+        _configuredThumbnailSources = [settings.ClipsFolder, .. SavedRecordingFolders.Additional(settings)];
+        foreach (var clip in _thumbnailRequests.Keys.Concat(_thumbnailNodes.Keys).Distinct().ToArray())
+            if (!IsConfiguredThumbnailSource(clip)) RetireThumbnail(clip);
         _scanRoot = true;
         _ = ReloadAsync();
     }
@@ -444,20 +452,23 @@ public partial class GalleryView : UserControl
 
     private void PublishClips(Dictionary<string, ClipItem> previous)
     {
+        var retiredThumbnails = _thumbnailNodes.Keys.Concat(_thumbnailRequests.Keys).ToHashSet();
         foreach (var clip in _clips)
         {
+            retiredThumbnails.Remove(clip);
             // Keep thumbnails already on screen so a new clip doesn't make every card flicker.
             if (previous.TryGetValue(clip.Path, out var old) && !ReferenceEquals(old, clip))
             {
                 if (old.Details.IndexId is { } clipId && clipId == clip.Details.IndexId &&
                     old.Details.IndexRevision > clip.Details.IndexRevision)
                     clip.ApplyDetails(old.Details); // A save callback arrived while the query was in flight.
-                if (old.Size == clip.Size && old.Thumbnail != null &&
+                if (old.Size == clip.Size && old.Thumbnail != null && IsConfiguredThumbnailSource(clip) &&
                     old.File.LastWriteTimeUtc == clip.File.LastWriteTimeUtc && old.File.CreationTimeUtc == clip.File.CreationTimeUtc)
                 {
                     clip.Thumbnail = old.Thumbnail;
-                    clip.ThumbnailWidth = old.ThumbnailWidth;
-                    if (_thumbnailNodes.Remove(old, out var node)) _decodedThumbnails.Remove(node);
+                    clip.ThumbnailWidth = clip.DecodedThumbnailWidth = old.DecodedThumbnailWidth;
+                    RetireThumbnail(old);
+                    retiredThumbnails.Remove(old);
                     RememberThumbnail(clip);
                 }
             }
@@ -466,6 +477,7 @@ public partial class GalleryView : UserControl
             clip.SelectionChanged -= OnClipSelectionChanged;
             clip.SelectionChanged += OnClipSelectionChanged;
         }
+        foreach (var retired in retiredThumbnails) RetireThumbnail(retired);
         _selected.IntersectWith(_clips.Select(c => c.Path));
         RefreshKnownTags();
         RebuildFolders(preserveScroll: previous.Count > 0);
@@ -884,11 +896,11 @@ public partial class GalleryView : UserControl
 
     private static ClipItem? ItemOf(object sender) => (sender as FrameworkElement)?.DataContext as ClipItem;
 
-    private void Card_Loaded(object sender, RoutedEventArgs e) => RequestThumbnail((FrameworkElement)sender);
+    private void Card_Loaded(object sender, RoutedEventArgs e) => _ = RequestThumbnail((FrameworkElement)sender);
 
     private void Poster_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (e.WidthChanged && sender is FrameworkElement poster && poster.IsLoaded) RequestThumbnail(poster);
+        if (e.WidthChanged && sender is FrameworkElement poster && poster.IsLoaded) _ = RequestThumbnail(poster);
     }
 
     private void Poster_MouseEnter(object sender, MouseEventArgs e)
@@ -908,12 +920,15 @@ public partial class GalleryView : UserControl
     // Scrolling reuses cards for other clips without raising Loaded again.
     private void Card_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        if (sender is FrameworkElement element && element.IsLoaded) RequestThumbnail(element);
+        if (sender is FrameworkElement element && element.IsLoaded) _ = RequestThumbnail(element);
     }
 
-    private async void RequestThumbnail(FrameworkElement card)
+    private bool IsConfiguredThumbnailSource(ClipItem item) =>
+        _configuredThumbnailSources is not { } sources || sources.Any(root => LibraryFiles.Within(item.Path, root));
+
+    private async Task RequestThumbnail(FrameworkElement card)
     {
-        if (ItemOf(card) is not { } item) return;
+        if (_released || ItemOf(card) is not { } item || !IsConfiguredThumbnailSource(item)) return;
         int width = ThumbnailCache.WidthFor(CardWidth * VisualTreeHelper.GetDpi(card).DpiScaleX);
         if (item.ThumbnailWidth >= width)
         {
@@ -921,27 +936,35 @@ public partial class GalleryView : UserControl
             return;
         }
         if (DeferThumbnailDuringWheelGesture(card)) return;
+        if (_thumbnailRequests.Remove(item, out var previous)) previous.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _thumbnailRequests[item] = request;
         item.ThumbnailWidth = width;
         try
         {
-            var token = _lifetime.Token;
+            var token = request.Token;
             var image = await Task.Run(async () =>
             {
                 string? thumb = await ThumbnailCache.GetAsync(item.File, item.Duration, width, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 return thumb == null ? null : ThumbnailCache.LoadImage(thumb, width);
             }, token);
-            if (image != null && !_released && item.ThumbnailWidth == width)
+            if (image != null && !token.IsCancellationRequested)
             {
+                item.DecodedThumbnailWidth = width;
                 item.Thumbnail = image;
                 RememberThumbnail(item);
             }
             // A failed decode keeps the placeholder until the clip changes or the library is refreshed.
         }
-        catch (OperationCanceledException) when (_released) { }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Loading thumbnail failed", ex);
+        }
+        finally
+        {
+            if (_thumbnailRequests.GetValueOrDefault(item) == request) _thumbnailRequests.Remove(item);
         }
     }
 
@@ -950,11 +973,21 @@ public partial class GalleryView : UserControl
         if (_thumbnailNodes.Remove(item, out var previous)) _decodedThumbnails.Remove(previous);
         _thumbnailNodes[item] = _decodedThumbnails.AddFirst(item);
         if (_decodedThumbnails.Count <= DecodedThumbnailLimit) return;
-        var oldest = _decodedThumbnails.Last!.Value;
-        _decodedThumbnails.RemoveLast();
-        _thumbnailNodes.Remove(oldest);
-        oldest.Thumbnail = null;
-        oldest.ThumbnailWidth = 0;
+        ForgetThumbnail(_decodedThumbnails.Last!.Value);
+    }
+
+    private void RetireThumbnail(ClipItem item)
+    {
+        if (_thumbnailRequests.Remove(item, out var request)) request.Cancel();
+        ForgetThumbnail(item);
+    }
+
+    private void ForgetThumbnail(ClipItem item)
+    {
+        if (_thumbnailNodes.Remove(item, out var node)) _decodedThumbnails.Remove(node);
+        item.Thumbnail = null;
+        item.DecodedThumbnailWidth = 0;
+        if (!_thumbnailRequests.ContainsKey(item)) item.ThumbnailWidth = 0;
     }
 
     private void Card_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
