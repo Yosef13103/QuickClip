@@ -20,6 +20,7 @@ internal sealed class GalleryHoverPreview
     private MpvPlayer? _mkvPlayer;
 
     internal bool IsActive => _poster != null;
+    internal string? CurrentClipPath => (_poster?.DataContext as ClipItem)?.Path;
     internal Func<IntPtr, IReadOnlyDictionary<string, string>, MpvPlayer> PlayerFactory { get; init; } =
         (hwnd, options) => new MpvPlayer(hwnd, options);
 

@@ -30,6 +30,7 @@ internal sealed class ClipDeletion
         {
             var batch = paths.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (batch.Count == 0 || !confirm(batch)) return new(0, 0, true);
+            ReplayAutoConsolidation.Current.Invalidate(batch);
             var ownership = new Dictionary<string, IDisposable>(StringComparer.OrdinalIgnoreCase);
             foreach (string path in batch)
             {

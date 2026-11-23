@@ -67,6 +67,7 @@ public partial class ProjectView : UserControl
     private Guid? _lastExportJob;
     private bool _closed;
     private bool _openWhenLoaded;
+    private bool _draggingOrder, _orderSaveFailed;
     private long _timePosEntry;
     private double _queuedTimePos;
 
@@ -87,6 +88,9 @@ public partial class ProjectView : UserControl
     public event Action? ProjectChanged;
 
     public string? ProjectFolder => _project?.Folder;
+    internal string? CurrentClipPath => _current >= 0 && _current < _clips.Count ? _clips[_current].Path :
+        _project != null ? _clips.FirstOrDefault()?.Path : null;
+    internal bool CanCloseForReplayCombination => !_draggingOrder && !_orderSaveFailed;
     internal Func<IntPtr, MpvPlayer> PlayerFactory { get; init; } = hwnd => new MpvPlayer(hwnd);
 
     public ProjectView()
@@ -138,6 +142,7 @@ public partial class ProjectView : UserControl
 
     public async Task ShowAsync(Project project)
     {
+        _orderSaveFailed = false;
         Unload();
         int token = _loadToken;
         _project = project;
@@ -464,6 +469,7 @@ public partial class ProjectView : UserControl
         _pressed = null;
         var before = _clips.ToList();
         dragged.IsDragged = true;
+        _draggingOrder = true;
         try
         {
             DragDrop.DoDragDrop(ClipList, new DataObject(typeof(ProjectClip), dragged), DragDropEffects.Move);
@@ -471,6 +477,7 @@ public partial class ProjectView : UserControl
         finally
         {
             dragged.IsDragged = false;
+            _draggingOrder = false;
         }
         if (!before.SequenceEqual(_clips)) CommitOrder();
     }
@@ -666,9 +673,11 @@ public partial class ProjectView : UserControl
         try
         {
             if (_project != null) ProjectLibrary.Save(_project);
+            _orderSaveFailed = false;
         }
         catch (Exception ex)
         {
+            _orderSaveFailed = true;
             Log.Failure(DiagnosticCategory.Editor, "Saving the project failed", ex);
         }
     }

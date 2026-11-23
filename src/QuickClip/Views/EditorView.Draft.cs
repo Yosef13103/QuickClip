@@ -288,6 +288,14 @@ public partial class EditorView
 
     internal bool CanLeaveAfterSaveFailure => !_leavingClip && !_resettingDraft && !_loading;
 
+    internal async Task<bool> FlushForReplayCombinationAsync()
+    {
+        if (_deletingMedia || _replacingSource || _exportPreparing || _exportCts != null ||
+            _tracks.Any(track => track.IsSound) ||
+            _openedDraft != null && _openedDraft != DraftSignature()) return false;
+        return await FlushForNavigationAsync();
+    }
+
     internal async Task<bool> FlushForNavigationAsync()
     {
         if (!CanLeaveAfterSaveFailure) return false;

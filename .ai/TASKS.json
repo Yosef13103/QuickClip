@@ -915,6 +915,26 @@
       "next_action": "Review the manual Gallery flow and run owner-supervised capture, playback, and save-latency checks on the exact local candidate."
     },
     {
+      "id": "W2-B-AUTO",
+      "title": "Consolidate consecutive replay saves",
+      "kind": "implementation",
+      "depends_on": [{ "task": "W2-B-MANUAL", "gate": "local" }],
+      "read": ["PRODUCT Editor, Gallery and storage", "QUALITY Q2/Q5", "docs/overlapping-replay-research.md"],
+      "scope": [
+        "Opt-in recording save and session lifecycle on the verified replay union foundation.",
+        "Viewer draft and lease coordination, deletion invalidation, and reversible Gallery publication."
+      ],
+      "acceptance": [
+        "Generated A/V continuity; serialized saves and session boundary; viewer release and safe fallback; registry-free Windows Personal validation."
+      ],
+      "status": "implemented",
+      "candidate": null,
+      "gates": { "local": "pass", "ci": "pending", "review": "pending", "hardware": "pending" },
+      "evidence": [".quickclip-local/agent/evidence/replay-overlap-automatic/REPORT.md"],
+      "blocker": "The separate destructive Shell and Project foundation review remains blocked.",
+      "next_action": "Verify exact local HEAD and exercise owner-supervised physical capture, preview, feedback, and save latency."
+    },
+    {
       "id": "W2-E2",
       "title": "Collections and scoped organization",
       "kind": "implementation",

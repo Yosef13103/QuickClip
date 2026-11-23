@@ -47,6 +47,7 @@ public partial class PlayerView : UserControl
     public event Action? TitleChanged;
 
     public string? ClipTitle => Current?.Title;
+    internal string? CurrentClipPath => Current?.Path;
     internal string[] EditorNavigationPaths() => _clips.Select(clip => clip.Path).ToArray();
     internal bool HasPlaylist => _clips.Count > 0;
     internal Func<IntPtr, MpvPlayer> PlayerFactory { get; init; } = hwnd => new MpvPlayer(hwnd);

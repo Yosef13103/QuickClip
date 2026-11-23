@@ -47,6 +47,7 @@ public partial class SettingsView
         settings.OverlapMode = mode;
         if (settings.TrySave())
         {
+            Recording.ReplayAutoConsolidation.Current.Reset();
             ShowOverlapModeHint(mode);
             return;
         }
@@ -71,6 +72,7 @@ public partial class SettingsView
         settings.MaximumCombinedReplaySeconds = seconds;
         if (seconds == previous || settings.TrySave())
         {
+            if (seconds != previous) Recording.ReplayAutoConsolidation.Current.Reset();
             OverlapLimitBox.Text = seconds.ToString(CultureInfo.CurrentCulture);
             OverlapLimitHint.Text = "Clip length limit saved.";
             return;

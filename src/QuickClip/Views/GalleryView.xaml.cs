@@ -171,6 +171,7 @@ public partial class GalleryView : UserControl
         ProjectPane.EditRequested += path => ExplicitOpenRequested?.Invoke(path);
         ProjectPane.ProjectChanged += QueueReload;
         Recorder.Instance.ClipSaved += OnClipSaved;
+        Recording.ReplayAutoConsolidation.Current.Combined += OnAutomaticReplayCombined;
         ClipDeletion.Current.Changed += OnDeletionChanged;
         IsVisibleChanged += (_, _) =>
         {
@@ -219,6 +220,7 @@ public partial class GalleryView : UserControl
         _thumbnailRequests.Clear();
         _hoverPreview.Stop();
         Recorder.Instance.ClipSaved -= OnClipSaved;
+        Recording.ReplayAutoConsolidation.Current.Combined -= OnAutomaticReplayCombined;
         ClipDeletion.Current.Changed -= OnDeletionChanged;
         StopWatchingFolders();
         _reloadTimer.Stop();

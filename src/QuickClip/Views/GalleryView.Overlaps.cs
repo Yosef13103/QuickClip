@@ -9,6 +9,31 @@ namespace QuickClip.Views;
 public partial class GalleryView
 {
     internal Func<IReadOnlyList<string>, Task<bool>>? PrepareReplayCombinationAsync { get; set; }
+    internal string? ProjectPreviewPath => ProjectPane.CurrentClipPath;
+
+    internal Task<bool> FlushAutomaticReplayAnnotationsAsync(Func<string?, bool> matches) =>
+        matches(_rename?.Target.Path) || matches(GalleryDetailsEditor.AnnotationTarget?.Path)
+            ? FlushAnnotationsAsync() : Task.FromResult(true);
+
+    internal bool ReleaseAutomaticReplayPreviews(Func<string?, bool> matches)
+    {
+        bool project = matches(ProjectPane.CurrentClipPath);
+        if (project && !ProjectPane.CanCloseForReplayCombination) return false;
+        bool hover = matches(_hoverPreview.CurrentClipPath);
+        if (hover) StopHoverPreview();
+        if (project) CloseProject();
+        if (project || hover) ShowReplayCombinationNotice("Closed the clip preview to combine overlapping saves.");
+        return true;
+    }
+
+    internal void ShowReplayCombinationNotice(string message) => ShowStatus(message);
+
+    private void OnAutomaticReplayCombined(string path) => Dispatcher.BeginInvoke(() =>
+    {
+        if (_released) return;
+        QueueScopedReload(path);
+        ShowReplayCombinationNotice("Clips combined. Use Undo combine to restore the originals.");
+    });
 
     private void UpdateOverlapButtons()
     {

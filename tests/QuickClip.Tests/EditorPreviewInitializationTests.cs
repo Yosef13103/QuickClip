@@ -108,6 +108,44 @@ public sealed class EditorPreviewInitializationTests
     }
 
     [Fact]
+    public async Task Automatic_combination_flushes_the_editor_draft_and_waits_for_native_release()
+    {
+        using var fixture = new SharedPlaybackFixture();
+        var shared = await fixture.CreateAsync("automatic");
+        var clip = MediaSource.Capture(shared.Clip);
+        await OnDispatcher(async () =>
+        {
+            var editor = new EditorView { PreviewPlayerFactory = (_, _) => SharedReplayPlaybackSafetyTests.Headless() };
+            var window = CreateWindow(editor);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                editor.BeginGalleryPreview();
+                window.Show();
+                Assert.True(await editor.PreparePreviewAsync(shared.Clip, timeout.Token));
+                editor.EndGalleryPreview(present: true);
+                Assert.Null(MediaOwnership.Current.TryReserveVisibility([clip]));
+                var end = (TextBox)editor.FindName("OutBox");
+                end.Text = "0:01.000";
+                end.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                    System.Windows.Input.Keyboard.PrimaryDevice, Environment.TickCount, end, null)
+                    { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
+                Assert.True(await editor.FlushForReplayCombinationAsync());
+                var draft = await QuickClip.Library.PersonalLibrary.Current.ReadEditDraftAsync(clip.Path, clip.Stamp);
+                Assert.Equal(1, draft?.State?.End);
+                editor.SuspendPagePreview();
+                using var visibility = await ReplayOverlapService.ReserveVisibilityAsync([clip], true, timeout.Token);
+                Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(shared.Source));
+            }
+            finally
+            {
+                try { Assert.True(await editor.CloseAsync()); }
+                finally { window.Close(); }
+            }
+        });
+    }
+
+    [Fact]
     public async Task Direct_pooled_MKV_blocks_Editor_Save_Over_Delete_and_stale_Undo()
     {
         using var fixture = new SharedPlaybackFixture();
@@ -178,6 +216,7 @@ public sealed class EditorPreviewInitializationTests
                 Assert.True(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
                 Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(b.Source));
                 Assert.Equal("a", view.ClipTitle);
+                Assert.Equal(a.Clip, view.CurrentClipPath);
                 view.Unload();
                 Assert.Equal(Visibility.Hidden, video.Visibility);
                 await SharedReplayPlaybackSafetyTests.UntilAsync(() => !SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
@@ -223,6 +262,8 @@ public sealed class EditorPreviewInitializationTests
                 ((Button)view.FindName("PlayButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await SharedReplayPlaybackSafetyTests.UntilAsync(() => SharedReplayPlaybackSafetyTests.IsLocked(b.Source) &&
                     !SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                Assert.Equal(project.Clips[1], view.CurrentClipPath);
+                Assert.True(view.CanCloseForReplayCombination);
 
                 hoverWindow.Show();
                 var cancelled = hover.StartAsync(poster, item, requireHover: false);
@@ -231,6 +272,7 @@ public sealed class EditorPreviewInitializationTests
                 Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
                 await hover.StartAsync(poster, item, requireHover: false);
                 Assert.True(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                Assert.Equal(a.Clip, hover.CurrentClipPath);
                 hover.Stop();
                 hoverWindow.Close();
                 Assert.False(hover.IsActive);

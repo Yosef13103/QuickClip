@@ -28,6 +28,9 @@ internal sealed partial class Recorder
     private readonly ReplaySaveGate _saveGate = new();
     private readonly ReplayMarkers _replayMarkers = new();
     private Guid _replaySession;
+    private Guid _automaticSaveInFlight;
+    private bool _automaticSessionEnded;
+    private TaskCompletionSource? _automaticSaveSettled;
     private long _replayGeneration;
     private SharedReplayStore.StartupBoundary? _replayStartup;
     private int _replayBufferSeconds;
@@ -285,6 +288,15 @@ internal sealed partial class Recorder
         }
         StateChanged?.Invoke(State);
     });
+
+    internal Task FinishAutomaticReplaysAsync()
+    {
+        Task save;
+        lock (_gate)
+            save = _automaticSaveInFlight == Guid.Empty ? Task.CompletedTask :
+                (_automaticSaveSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        return ReplayAutoConsolidation.Current.FinishAsync(save);
+    }
 
     internal Task SetManualDesktopAsync(string? confirmedDisplay, int consentRevision = -1, bool onlyIfActive = false)
     {
@@ -569,6 +581,13 @@ internal sealed partial class Recorder
         _discordActive = false;
         if (stopNative) CaptureEngine.Stop();
         _runningEndpointPlan = [];
+        if (AppProfile.IsPersonal)
+        {
+            if (_replaySession != Guid.Empty && _automaticSaveInFlight == _replaySession)
+                _automaticSessionEnded = true;
+            else
+                ReplayAutoConsolidation.Current.End(_replaySession);
+        }
         _replaySession = Guid.Empty;
         _replayStartup = null;
         _activeVideoOptions = null;
@@ -729,6 +748,11 @@ internal sealed partial class Recorder
         using var activity = QuickClip.Shell.BackgroundActivity.Begin("Saving clip");
         string? staged = null;
         bool complete = false;
+        Guid automaticSession = Guid.Empty;
+        long automaticVersion = 0;
+        ReplayOverlapMode overlapMode = ReplayOverlapMode.Separate;
+        int overlapLimit = 0;
+        string? overlapRoot = null;
         try
         {
             var s = AppSettings.Current;
@@ -764,6 +788,14 @@ internal sealed partial class Recorder
                 seconds = requestedSeconds ?? _replayBufferSeconds;
                 position = active;
                 sessionId = _replaySession;
+                if (AppProfile.IsPersonal)
+                {
+                    automaticSession = _automaticSaveInFlight = sessionId;
+                    automaticVersion = ReplayAutoConsolidation.Current.Version;
+                    overlapMode = s.EnableLibraryIndex ? s.OverlapMode : ReplayOverlapMode.Separate;
+                    overlapLimit = s.MaximumCombinedReplaySeconds;
+                    overlapRoot = s.ClipsFolder;
+                }
                 if (_replayStartup is { } boundary &&
                     (boundary.Session != sessionId || boundary.Epoch != active.Source))
                     _replayStartup = null;
@@ -892,7 +924,7 @@ internal sealed partial class Recorder
                         GameContext = gameContext, GameContextId = gameId,
                         VideoOutput = new(firstSlice.Width, firstSlice.Height, null),
                     };
-                    ClipDetailsStore.TryWrite(shared.Path, new ClipDetails(
+                    var details = new ClipDetails(
                         manifest.CapturedAt, folder)
                     {
                         GameId = gameId,
@@ -903,7 +935,8 @@ internal sealed partial class Recorder
                         Bookmarks = savedMarkers.Select(mark =>
                             new ClipBookmark(mark.Offset.TotalSeconds, mark.Marker.Label ?? "Marker")
                             { SessionId = mark.Marker.SessionId }).ToArray(),
-                    });
+                    };
+                    ClipDetailsStore.TryWrite(shared.Path, details);
                     lock (_gate)
                         if (SourceAuthorized() && CaptureEngine.GetReplayPosition() is { } active)
                             _replayMarkers.AddSavedClip(position, active,
@@ -918,6 +951,7 @@ internal sealed partial class Recorder
                     catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Clip saved notification failed", ex); }
                     try { ReplaySaved?.Invoke(sharedReceipt); }
                     catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Replay receipt notification failed", ex); }
+                    QueueAutomaticReplay(shared, details);
                     return (sharedClip, sharedReceipt);
                 }
                 catch (Exception ex) when (!complete &&
@@ -1042,6 +1076,8 @@ internal sealed partial class Recorder
             catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Clip saved notification failed", ex); }
             try { ReplaySaved?.Invoke(receipt); }
             catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Replay receipt notification failed", ex); }
+            if (automaticSession != Guid.Empty)
+                ReplayAutoConsolidation.Current.Break(automaticSession, automaticVersion);
             return (clip, receipt);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1059,7 +1095,42 @@ internal sealed partial class Recorder
         }
         finally
         {
+            if (automaticSession != Guid.Empty)
+            {
+                // A session can stop just after the final file was published.
+                // Order its end behind that save, including the standalone fallback.
+                lock (_gate)
+                {
+                    if (_automaticSessionEnded) ReplayAutoConsolidation.Current.End(automaticSession);
+                    _automaticSaveInFlight = Guid.Empty;
+                    _automaticSessionEnded = false;
+                    _automaticSaveSettled?.TrySetResult();
+                    _automaticSaveSettled = null;
+                }
+            }
             try { if (!complete && staged != null) File.Delete(staged); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+
+        void QueueAutomaticReplay(SharedReplayStore.Result shared, ClipDetails details)
+        {
+            if (overlapMode == ReplayOverlapMode.Separate || cancellationToken.IsCancellationRequested)
+            {
+                ReplayAutoConsolidation.Current.Break(automaticSession, automaticVersion);
+                return;
+            }
+            try
+            {
+                // Snapshot this exact occupant before the save worker can hand
+                // off another hotkey. Defer all indexing and packet I/O.
+                var media = MediaSource.Capture(shared.Path);
+                ReplayAutoConsolidation.Current.Saved(new(media, shared.Manifest, details,
+                    overlapMode, overlapLimit, overlapRoot!, cancellationToken),
+                    automaticVersion);
+            }
+            catch (Exception ex) when (Library.LibraryFiles.IsAccessError(ex) || ex is ExportException or ArgumentException)
+            {
+                ReplayAutoConsolidation.Current.Break(automaticSession, automaticVersion);
+            }
         }
     }
 

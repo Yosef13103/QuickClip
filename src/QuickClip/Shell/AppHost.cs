@@ -77,6 +77,8 @@ internal sealed class AppHost : IDisposable
         var recorder = Recorder.Instance;
         _replayEnabled = AppSettings.Current.RecordingEnabled;
         recorder.ReplaySaved += OnReplaySaved;
+        ReplayAutoConsolidation.Current.ReleaseViewersAsync = ReleaseReplayViewersAsync;
+        ReplayAutoConsolidation.Current.Combined += OnAutomaticReplayCombined;
         recorder.SaveFailed += OnSaveFailed;
         recorder.StateChanged += OnRecorderState;
         _ = recorder.ApplySettingsAsync();
@@ -161,6 +163,19 @@ internal sealed class AppHost : IDisposable
         if (settings.ClipOverlay is { Enabled: true, HideSavedBannerFromCapture: false } overlay)
             _ = ShowOverlayAsync(overlay.Banner() with { Seconds = Math.Max(3, overlay.Seconds) }, title, !warning, null, message);
     }
+
+    private Task<bool> ReleaseReplayViewersAsync(IReadOnlyList<Media.MediaSource> clips, CancellationToken token) =>
+        _dispatcher.InvokeAsync(() => Application.Current.MainWindow is MainWindow window
+            ? window.ReleaseAutomaticReplayViewersAsync(clips, token)
+            : Task.FromResult(true), DispatcherPriority.Background, token).Task.Unwrap();
+
+    private void OnAutomaticReplayCombined(string _) => _dispatcher.BeginInvoke(() =>
+    {
+        var settings = AppSettings.Current;
+        if (_window != null && settings.ClipNotificationsEnabled && settings.ClipWindowsNotification &&
+            settings.ClipEvents.Saved)
+            Notify("Clips combined", "Use Undo combine in Gallery to restore the originals.");
+    });
 
     private void OnReplaySaved(ReplaySaveReceipt receipt) => _dispatcher.BeginInvoke(() =>
     {
@@ -647,6 +662,8 @@ internal sealed class AppHost : IDisposable
         _shareCleanupTimer?.Stop();
         _captureAlertTimer?.Stop();
         Recorder.Instance.ReplaySaved -= OnReplaySaved;
+        ReplayAutoConsolidation.Current.ReleaseViewersAsync = null;
+        ReplayAutoConsolidation.Current.Combined -= OnAutomaticReplayCombined;
         Recorder.Instance.SaveFailed -= OnSaveFailed;
         Recorder.Instance.StateChanged -= OnRecorderState;
         _recordingIndicator.Dispose();

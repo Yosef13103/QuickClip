@@ -126,6 +126,23 @@ public sealed class WaveBContinuityFixture : IAsyncLifetime
         return errors;
     }
 
+    internal async Task AssertPackedContinuityAsync(string path, string uninterrupted)
+    {
+        var actual = await DecodeAsync(path);
+        var expected = await DecodeAsync(uninterrupted);
+        var errors = new List<string>();
+        CompareVideo(actual.Video, Union, 0, errors);
+        Assert.True(errors.Count == 0, string.Join(Environment.NewLine, errors));
+        Assert.Equal(expected.Video, actual.Video);
+        Assert.Equal(expected.AudioCodecs, actual.AudioCodecs);
+        for (int track = 0; track < TrackNames.Length; track++)
+        {
+            Assert.NotEmpty(expected.Audio[track]);
+            Assert.True(expected.Audio[track].AsSpan().SequenceEqual(actual.Audio[track]),
+                $"{TrackNames[track]} PCM differs from the uninterrupted packet range.");
+        }
+    }
+
     private void CompareVideo(byte[] actual, Interval interval, double tolerance, List<string> errors)
     {
         int count = interval.Duration * FramesPerSecond;

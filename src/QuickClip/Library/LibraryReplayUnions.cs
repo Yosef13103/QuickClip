@@ -8,6 +8,46 @@ namespace QuickClip.Library;
 
 internal sealed partial class LibraryIndex
 {
+    internal async Task<Dictionary<string, GalleryRow>> ReadReplayRowsAsync(IEnumerable<string> paths,
+        CancellationToken token) =>
+        (await ReadGalleryAsync(null, null, token, replayPaths: paths.Select(LibraryFiles.PathKey).ToArray())
+            .ConfigureAwait(false)).ToDictionary(row => row.Path, SavedRecordingFolders.Paths);
+
+    internal Task<bool> IndexRecordedReplayAsync(Guid rootId, ReplayAutoConsolidation.Save save, CancellationToken token) =>
+        Run(token, cancellation =>
+        {
+            var media = save.Media;
+            using var handle = media.OpenVerified();
+            var manifest = SharedReplayManifest.Read(LibraryFiles.StablePath(handle));
+            if (manifest.IsCombined || manifest.Id != save.Manifest.Id || media.Stamp.Identity == null) return false;
+            using var db = _database.Open();
+            using var tx = db.BeginTransaction(deferred: false);
+            var root = ReadRoots(db, tx).Single(r => r.Id == rootId);
+            if (!LibraryFiles.Within(media.Path, root.Directory) ||
+                LibraryFiles.InspectPath(root.Directory, directory: true) != ClipAvailability.Available ||
+                LibraryFiles.IsExcluded(root.Directory, media.Path, root.ExcludedDirectories)) return false;
+            string key = LibraryFiles.PathKey(media.Path);
+            using var command = Command(db, tx, """
+                SELECT path_key,created_ticks,modified_ticks,bytes,file_id,availability FROM clips
+                WHERE root_id=$root AND (path_key=$path OR (file_id=$identity AND created_ticks=$created));
+                """, ("$root", Id(rootId)), ("$path", key),
+                ("$identity", media.Stamp.Identity), ("$created", media.Stamp.Created));
+            using (var reader = command.ExecuteReader())
+                if (reader.Read())
+                    return reader.GetValue(0) is string path && path == key &&
+                        new FileStamp(reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), ReadText(reader, 4)) == media.Stamp &&
+                        reader.GetInt32(5) == (int)ClipAvailability.Available && !reader.Read();
+
+            ApplyObservation(db, tx, root, key, new(media.Path, media.Stamp,
+                new(manifest.Duration, manifest.CapturedAt), new(LegacyMetadataStatus.Imported, save.Details)), null);
+            Execute(db, tx, """
+                UPDATE roots SET availability=0,scan_revision=scan_revision+1 WHERE id=$root;
+                """, ("$root", Id(rootId)));
+            cancellation.ThrowIfCancellationRequested();
+            tx.Commit();
+            return true;
+        });
+
     private static List<string> ReadAvailableReplayUnions(SqliteConnection db, SqliteTransaction tx, CancellationToken token)
     {
         using var cmd = Command(db, tx, """
@@ -38,7 +78,8 @@ internal sealed partial class LibraryIndex
         new(row.GetInt64(column + 1), row.GetInt64(column + 2), row.GetInt64(column + 3), row.GetString(column + 4)));
 
     internal Task<Guid> PublishReplayUnionAsync(ReplayOverlap.Group selection, SharedReplayManifest manifest,
-        MediaSource result, MediaSource playback, CancellationToken token, Action? beforeCommit = null) =>
+        MediaSource result, MediaSource playback, CancellationToken token, Action? beforeCommit = null,
+        ReplayOverlapService.Published? previous = null, Action<Action>? commit = null) =>
         Run(token, cancellation =>
         {
             if (!manifest.IsCombined || !SharedReplayManifest.IsCombinedPath(result.Path) ||
@@ -57,6 +98,25 @@ internal sealed partial class LibraryIndex
             using var db = _database.Open();
             using var tx = db.BeginTransaction(deferred: false);
             var first = selection.Clips[0];
+            string? predecessor = previous == null ? null : Id(previous.Id);
+            if (previous != null &&
+                (Convert.ToInt64(Scalar(db, tx, """
+                    SELECT count(*) FROM replay_unions u JOIN clips c ON c.id=u.clip_id
+                    WHERE u.clip_id=$id AND u.active=1 AND c.hidden=0 AND c.availability=0
+                        AND c.path=u.result_path AND u.result_path=$path AND c.file_id=$identity
+                        AND c.created_ticks=$created AND c.modified_ticks=$modified AND c.bytes=$bytes
+                        AND NOT EXISTS(SELECT 1 FROM edit_drafts d WHERE d.file_id=c.file_id
+                            AND d.created_ticks=c.created_ticks AND d.modified_ticks=c.modified_ticks AND d.bytes=c.bytes);
+                    """, ("$id", predecessor), ("$path", previous.Media.Path), ("$identity", previous.Media.Stamp.Identity),
+                    ("$created", previous.Media.Stamp.Created), ("$modified", previous.Media.Stamp.Modified),
+                    ("$bytes", previous.Media.Stamp.Bytes))) != 1 ||
+                Convert.ToInt64(Scalar(db, tx, """
+                    SELECT count(*) FROM replay_union_members
+                    WHERE union_id=$id AND clip_id IN (SELECT value FROM json_each($members));
+                    """, ("$id", predecessor), ("$members", System.Text.Json.JsonSerializer.Serialize(
+                        selection.Clips.Select(clip => Id(clip.Row.Details.IndexId ?? Guid.Empty))))))
+                    != selection.Clips.Length - 1))
+                throw new LibraryConflictException("The previous combined replay changed.");
             string? rootId = null;
             foreach (var clip in selection.Clips)
             {
@@ -68,11 +128,11 @@ internal sealed partial class LibraryIndex
                         AND c.modified_ticks=$modified AND c.bytes=$bytes AND c.revision=$revision
                         AND c.hidden=0 AND c.availability=0 AND r.availability=0
                         AND NOT EXISTS(SELECT 1 FROM replay_union_members m JOIN replay_unions u ON u.clip_id=m.union_id
-                            WHERE m.clip_id=c.id AND u.active=1 AND m.file_id=c.file_id
+                            WHERE m.clip_id=c.id AND u.active=1 AND u.clip_id IS NOT $previous AND m.file_id=c.file_id
                                 AND m.created_ticks=c.created_ticks AND m.modified_ticks=c.modified_ticks AND m.bytes=c.bytes);
                     """, ("$id", Id(clip.Row.Details.IndexId ?? Guid.Empty)), ("$path", LibraryFiles.PathKey(clip.Media.Path)),
                     ("$identity", stamp.Identity), ("$created", stamp.Created), ("$modified", stamp.Modified),
-                    ("$bytes", stamp.Bytes), ("$revision", clip.Row.Details.IndexRevision)) as string;
+                    ("$bytes", stamp.Bytes), ("$revision", clip.Row.Details.IndexRevision), ("$previous", predecessor)) as string;
                 if (root == null) throw new LibraryConflictException("A selected clip changed. Find overlapping clips again.");
                 rootId ??= root;
             }
@@ -130,11 +190,33 @@ internal sealed partial class LibraryIndex
                     ("$modified", stamp.Modified), ("$bytes", stamp.Bytes), ("$shift", shift),
                     ("$length", (clip.Manifest.LastUs - clip.Manifest.FirstUs) * 10), ("$game", details.GameId));
             }
+            if (previous != null)
+            {
+                // Flatten the union to the verified original manifests so one
+                // Undo can restore all of them, with their original draft IDs.
+                Execute(db, tx, """
+                    UPDATE replay_unions SET active=0 WHERE clip_id=$previous;
+                    UPDATE clips SET title=(SELECT title FROM clips WHERE id=$previous),
+                        title_key=(SELECT title_key FROM clips WHERE id=$previous),
+                        favorite=max(favorite,(SELECT favorite FROM clips WHERE id=$previous))
+                    WHERE id=$id;
+                    INSERT OR IGNORE INTO clip_tags(clip_id,tag_id)
+                    SELECT $id,ct.tag_id FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id
+                    WHERE ct.clip_id=$previous AND (t.game_id='' OR t.game_id=$game);
+                    INSERT INTO bookmarks(id,clip_id,offset_ticks,label,origin,session_id,captured_ticks,captured_offset)
+                    SELECT lower(hex(randomblob(16))),$id,b.offset_ticks+$shift,b.label,b.origin,b.session_id,b.captured_ticks,b.captured_offset
+                    FROM bookmarks b WHERE b.clip_id=$previous AND NOT EXISTS(
+                        SELECT 1 FROM bookmarks e WHERE e.clip_id=$id AND e.offset_ticks=b.offset_ticks+$shift
+                            AND e.label IS b.label AND e.session_id IS b.session_id);
+                    """, ("$id", id), ("$previous", predecessor), ("$game", details.GameId),
+                    ("$shift", (previous.FirstUs - manifest.FirstUs) * 10));
+            }
             // Fence scans that began before the catalog-only publication.
             Execute(db, tx, "UPDATE roots SET scan_revision=scan_revision+1 WHERE id=$id;", ("$id", rootId));
             beforeCommit?.Invoke();
             cancellation.ThrowIfCancellationRequested();
-            tx.Commit();
+            if (commit == null) tx.Commit();
+            else commit(tx.Commit);
             return Guid.ParseExact(id, "N");
         });
 

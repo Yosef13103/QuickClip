@@ -9,6 +9,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using QuickClip.Gallery;
 using QuickClip.Library;
+using QuickClip.Media;
 using QuickClip.Views;
 
 namespace QuickClip;
@@ -17,6 +18,7 @@ public partial class MainWindow
 {
     private CancellationTokenSource? _galleryOpening;
     private Task? _galleryOpenTask;
+    private string? _galleryOpeningPath;
     private EditorView? _galleryStagedEditor;
     private GalleryOpenVisual? _galleryOpenVisual;
 
@@ -35,12 +37,67 @@ public partial class MainWindow
         return await Gallery.FlushAnnotationsAsync();
     }
 
+    internal async Task<bool> ReleaseAutomaticReplayViewersAsync(IReadOnlyList<MediaSource> clips, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_closing || System.Windows.Interop.ComponentDispatcher.IsThreadModal) return false;
+        var affectedPaths = clips.Select(clip => clip.Path).ToHashSet(SavedRecordingFolders.Paths);
+        string?[] openPaths = [_galleryOpeningPath, _editor?.CurrentFile, _player?.CurrentClipPath, Gallery.ProjectPreviewPath];
+        var possibleAliases = openPaths.OfType<string>().Where(path =>
+            !affectedPaths.Contains(path) && Recording.SharedReplayManifest.IsManifest(path)).Distinct(SavedRecordingFolders.Paths).ToArray();
+        if (possibleAliases.Length != 0)
+        {
+            var confirmed = await Task.Run(() => possibleAliases.Where(HasSameIdentity).ToArray(), token).WaitAsync(token);
+            affectedPaths.UnionWith(confirmed);
+            if (_closing || System.Windows.Interop.ComponentDispatcher.IsThreadModal) return false;
+        }
+        if (Matches(_galleryOpeningPath))
+        {
+            CancelGalleryOpen();
+            if (_galleryOpenTask is { } opening) await opening.WaitAsync(token);
+        }
+        long request = _pageRequest;
+        var editor = _editor;
+        string? editorPath = editor?.CurrentFile;
+        bool editorAffected = Matches(editorPath);
+        if (editorAffected && !await editor!.FlushForReplayCombinationAsync().WaitAsync(token)) return false;
+        if (!await Gallery.FlushAutomaticReplayAnnotationsAsync(Matches).WaitAsync(token)) return false;
+        token.ThrowIfCancellationRequested();
+        if (_closing || request != _pageRequest || editorAffected && editor!.CurrentFile != editorPath ||
+            !Gallery.ReleaseAutomaticReplayPreviews(Matches)) return false;
+
+        bool playerAffected = _player?.Visibility == Visibility.Visible && Matches(_player.CurrentClipPath);
+        if (editorAffected || playerAffected)
+        {
+            bool navigate = editorAffected && editor!.Visibility == Visibility.Visible || playerAffected;
+            if (navigate) Gallery.ShowReplayCombinationNotice("Closed the clip preview to combine overlapping saves.");
+            if (editorAffected) editor!.SuspendPagePreview();
+            if (navigate) ShowPage(Gallery);
+        }
+        return true;
+
+        bool Matches(string? path) => path != null && affectedPaths.Contains(path);
+
+        bool HasSameIdentity(string path)
+        {
+            // Projects can play a hard link to the same manifest.
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var stamp = MediaSource.Capture(path).Stamp;
+                return stamp.Identity != null && clips.Any(clip => clip.Stamp == stamp);
+            }
+            catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { return false; }
+        }
+    }
+
     private void CancelGalleryOpen()
     {
         _galleryOpenVisual?.Dispose();
         _galleryOpenVisual = null;
         Gallery.SuppressHoverPreview = false;
         _galleryOpening?.Cancel();
+        _galleryOpeningPath = null;
     }
 
     private Task OpenGalleryCardAsync(string path, FrameworkElement? card)
@@ -56,6 +113,7 @@ public partial class MainWindow
 #endif
         var opening = new CancellationTokenSource(timeout);
         _galleryOpening = opening;
+        _galleryOpeningPath = path;
         Gallery.SuppressHoverPreview = true;
         Gallery.StopHoverPreview();
         var poster = card?.DataContext is ClipItem { Thumbnail: not null } item && EditorSource.MatchesLoadedPreview(item.Path, path)
@@ -181,6 +239,7 @@ public partial class MainWindow
                 if (ReferenceEquals(_galleryOpening, opening))
                 {
                     _galleryOpening = null;
+                    _galleryOpeningPath = null;
                     Gallery.SuppressHoverPreview = false;
                 }
             }

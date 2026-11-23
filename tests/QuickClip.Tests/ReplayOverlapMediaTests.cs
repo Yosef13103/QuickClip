@@ -200,12 +200,12 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         return (master, audio ? 8_966_666 : 299_900_000);
     }
 
-    private static (long First, long Last) Snapshot(string master, string path, long first, long last)
+    internal static (long First, long Last) Snapshot(string master, string path, long first, long last, long epoch = 17)
     {
         CaptureEngine.Initialize();
         var error = new char[1024];
         Assert.True(qc_test_write_replay_slice(master, path, SharedReplayStore.ProofPath(path), first, last,
-            17, out long start, out long end, error, error.Length) != 0, new string(error).TrimEnd('\0'));
+            epoch, out long start, out long end, error, error.Length) != 0, new string(error).TrimEnd('\0'));
         return (start, end);
     }
 

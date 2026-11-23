@@ -11,12 +11,13 @@ internal sealed partial class LibraryIndex
     private sealed record BookmarkRow(string Id, long Ticks, string? Label, string? Session);
 
     internal Task<List<GalleryRow>> ReadGalleryAsync(Guid? root, string? path, CancellationToken token = default,
-        string? exactTag = null) =>
+        string? exactTag = null, string[]? replayPaths = null) =>
         Run(token, cancellation =>
         {
             using var connection = _database.Open();
             using var transaction = connection.BeginTransaction(deferred: true);
-            var activeUnions = path == null ? ReadAvailableReplayUnions(connection, transaction, cancellation) : [];
+            var activeUnions = path == null && replayPaths == null
+                ? ReadAvailableReplayUnions(connection, transaction, cancellation) : [];
             using var command = Command(connection, transaction, """
                 WITH visible_unions AS (SELECT value AS id FROM json_each($unions))
                 SELECT c.id,c.path,c.bytes,c.modified_ticks,c.created_ticks,c.captured_ticks,c.captured_offset,c.game,
@@ -35,7 +36,8 @@ internal sealed partial class LibraryIndex
                 LEFT JOIN collections d ON d.id=cc.collection_id
                 WHERE r.availability=0 AND c.availability=0
                     AND ($root IS NULL OR c.root_id=$root) AND ($path IS NULL OR c.path_key=$path)
-                    AND ($path IS NOT NULL OR (
+                    AND ($replayPaths IS NULL OR c.path_key IN (SELECT value FROM json_each($replayPaths)))
+                    AND ($path IS NOT NULL OR $replayPaths IS NOT NULL OR (
                         NOT EXISTS(SELECT 1 FROM replay_unions u WHERE u.clip_id=c.id
                             AND NOT EXISTS(SELECT 1 FROM visible_unions v WHERE v.id=u.clip_id))
                         AND NOT EXISTS(SELECT 1 FROM replay_union_members m JOIN visible_unions v ON m.union_id=v.id
@@ -46,7 +48,8 @@ internal sealed partial class LibraryIndex
                 ORDER BY c.captured_ticks DESC,c.id;
                 """, ("$root", root?.ToString("N")), ("$path", path == null ? null : LibraryFiles.PathKey(path)),
                 ("$tag", exactTag == null ? null : LibraryFiles.TextKey(exactTag)),
-                ("$unions", JsonSerializer.Serialize(activeUnions)));
+                ("$unions", JsonSerializer.Serialize(activeUnions)),
+                ("$replayPaths", replayPaths == null ? null : JsonSerializer.Serialize(replayPaths)));
             using var reader = command.ExecuteReader();
             var rows = new List<GalleryRow>();
             while (reader.Read())

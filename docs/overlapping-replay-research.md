@@ -10,7 +10,13 @@ When the selected clips share one verified source, their union references it dir
 
 Gallery schema 8 commits the result and its suppression of the selected original cards together. **Undo combine** restores the originals under their existing IDs. If the published result becomes unavailable, Gallery shows the available originals again. Files published before an interrupted catalog commit stay outside Gallery. The source pool retains originals, combined media, and orphaned output for the existing conservative retention policy. Undo a combined result before extending the selection with additional originals.
 
-Automatic modes remain future work. Physical Windows capture, owner playback and visual acceptance, and matched latency measurements are pending. The earlier destructive Shell and Project review remains blocked.
+## Automatic recording modes
+
+**Separate clips** is the default. **Extend previous** can replace the previous Gallery result after each successful save. **Combine on session end** waits for the recorder to end the session and combines eligible groups once. Automatic bounds come from Recording settings and default to 600 seconds within a 30–3600 second range. Every successful save gets its normal feedback before background verification. A successful combination gets a separate silent notice.
+
+Automatic candidates carry the exact saved manifest identity and stay in memory for the recording session. When an affected preview is open, QuickClip saves its draft, navigates away, and waits for the verified native read lease to release. Existing originals and their drafts stay recoverable through **Undo combine**. An edit draft on an earlier combined result prevents extending that result because it has its own timeline. A confirmed QuickClip deletion invalidates outstanding candidates before the delete job starts. A missing or moved original breaks the group at the next save. Pending groups from an interrupted process stay separate, and previously committed results and Undo remain in the catalog.
+
+Physical Windows capture, owner playback and visual acceptance, and matched latency measurements are pending. The earlier destructive Shell and Project review remains blocked.
 
 ## Original research contract
 

@@ -327,6 +327,7 @@ public partial class App : Application
         ClipSharing.IgnorePendingClipboardCopies();
         await Media.MediaJobs.Current.StopAsync();
         await Recorder.Instance.StopAsync();
+        if (AppProfile.IsPersonal) await Recorder.Instance.FinishAutomaticReplaysAsync();
         Host?.Dispose();
         AppSettings.Current.Save();
         ShellClipboard.KeepAfterExit();
