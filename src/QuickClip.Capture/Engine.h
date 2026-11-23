@@ -128,12 +128,14 @@ namespace qc
             bool key;
             int64_t sequence;
             int64_t source;
+            std::shared_ptr<const DiscordFrameLayout> discordLayout;
         };
 
         explicit PacketRing(int64_t windowUs) : windowUs_(windowUs) {}
         ~PacketRing() { Clear(); }
 
-        void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0);
+        void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0,
+            std::shared_ptr<const DiscordFrameLayout> discordLayout = {});
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
@@ -193,6 +195,7 @@ namespace qc
         bool HasVideoOutput() const;
         static bool TestAuthorizedVideoInvalidation(bool stall);
         static bool TestStoppedReplayOwnership();
+        static bool TestDiscordReplayLayout(const std::wstring& inputPath, const std::wstring& outputPath);
         /// Records `window` (a game's) instead of the monitor, at this size and bitrate; null goes back to the monitor.
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
         bool UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main);

@@ -1,10 +1,10 @@
 #include "GroupCapture.h"
 #include "DiscordDwmHost.h"
+#include "DiscordPlaceholder.h"
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
-#include <wincodec.h>
 #include <wrl/client.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -23,8 +23,6 @@ extern "C" {
 #include <memory>
 #include <stdexcept>
 #include <string>
-
-#pragma comment(lib, "windowscodecs.lib")
 
 using Microsoft::WRL::ComPtr;
 namespace wg = winrt::Windows::Graphics;
@@ -71,6 +69,7 @@ AVBufferRef* Surface(void* opaque, size_t)
 
 struct Source {
     QcGameWindow identity{};
+    uint64_t slotId = 0;
     HANDLE process = nullptr;
     std::unique_ptr<DiscordDwmHost> mirror;
     wc::GraphicsCaptureItem item{nullptr};
@@ -103,6 +102,15 @@ struct Source {
     {
         CloseCapture();
         if (process) CloseHandle(process);
+    }
+    void Hide(int64_t now)
+    {
+        if (wasDrawable) {
+            frame.Invalidate(now);
+            CloseCapture();
+            retryAt = 0;
+        }
+        wasDrawable = false;
     }
     bool Valid() const { return DiscordOwnerCurrent(identity, process) && DiscordWindowEligible(identity.handle); }
     int64_t Pixels() const
@@ -148,8 +156,9 @@ struct GroupCapture::Impl {
     winrt::com_ptr<IGraphicsCaptureItemInterop> interop;
     AVBufferRef* frames = nullptr;
     int width = 0, height = 0;
-    bool cloakedSources = false, wideCanvas = false;
-    int mainWidth = 60, mainSlot = -1;
+    bool cloakedSources = false, allowWide = false;
+    int mainWidth = DiscordMainWidthDefault, mainSlot = -1;
+    uint64_t lastSlotId = 0;
     int placeholderWidth = 0, placeholderHeight = 0;
     ComPtr<ID3D11ShaderResourceView> placeholder;
     std::array<std::pair<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorOutputView>>, MaxOutputSurfaces> outputs{};
@@ -175,9 +184,13 @@ struct GroupCapture::Impl {
         winrtDevice = inspect.as<wd::IDirect3DDevice>();
         interop = winrt::get_activation_factory<wc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         width=w; height=h;
-        wideCanvas = options.allowWide && w > 2 * h;
+        allowWide = options.allowWide;
         mainWidth = options.mainWidth;
-        if (options.imagePath.empty() || !LoadPlaceholderImage(options.imagePath))
+        if (auto image = ReadDiscordPlaceholder(options.imagePath); !image.bgra.empty()) {
+            try { UploadPlaceholder(image.bgra.data(), image.width, image.height); }
+            catch (const winrt::hresult_error&) {}
+        }
+        if (!placeholder)
             MakePlaceholderMessage(options.message);
         static const char shader[] = R"(
 Texture2D<float4> img : register(t0);
@@ -250,48 +263,6 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         placeholderHeight = h;
     }
 
-    bool LoadPlaceholderImage(const std::wstring& path)
-    {
-        // Only a user-supplied local file, and only one bounded decoded frame.
-        if (path.size() < 4 || path[1] != L':' || path[2] != L'\\') return false;
-        const auto drive = GetDriveTypeW(path.substr(0, 3).c_str());
-        if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) return false;
-        struct ImageFile {
-            HANDLE handle;
-            ~ImageFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-        } file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (file.handle == INVALID_HANDLE_VALUE || GetFileType(file.handle) != FILE_TYPE_DISK ||
-            !GetFileInformationByHandle(file.handle, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-            info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > 32 * 1024 * 1024) return false;
-        std::vector<BYTE> encoded(info.nFileSizeLow);
-        DWORD read = 0;
-        if (!ReadFile(file.handle, encoded.data(), info.nFileSizeLow, &read, nullptr) || read != info.nFileSizeLow)
-            return false;
-
-        ComPtr<IWICImagingFactory> factory;
-        ComPtr<IWICStream> stream;
-        ComPtr<IWICBitmapDecoder> decoder;
-        ComPtr<IWICBitmapFrameDecode> image;
-        ComPtr<IWICFormatConverter> bgra;
-        UINT w = 0, h = 0;
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
-            FAILED(factory->CreateStream(&stream)) ||
-            FAILED(stream->InitializeFromMemory(encoded.data(), read)) ||
-            FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-            FAILED(decoder->GetFrame(0, &image)) || FAILED(image->GetSize(&w, &h)) ||
-            !w || !h || w > 2048 || h > 2048 ||
-            FAILED(factory->CreateFormatConverter(&bgra)) ||
-            FAILED(bgra->Initialize(image.Get(), GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
-            return false;
-        std::vector<BYTE> pixels(w * h * 4);
-        if (FAILED(bgra->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()))) return false;
-        UploadPlaceholder(pixels.data(), static_cast<int>(w), static_cast<int>(h));
-        return true;
-    }
-
     void MakePlaceholderMessage(const std::wstring& message)
     {
         constexpr int w = 768, h = 160;
@@ -337,9 +308,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
 
     static bool FitsBudget(wg::SizeInt32 size, int64_t budget)
     {
-        return size.Width > 0 && size.Height > 0 &&
-            size.Width <= DiscordMaxDimension && size.Height <= DiscordMaxDimension &&
-            static_cast<int64_t>(size.Width) * size.Height <= budget;
+        return DiscordSourceFitsBudget(size.Width, size.Height, budget);
     }
 
     void OpenSource(Source& s, int64_t budget, int64_t startupGrant)
@@ -389,6 +358,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             } else {
                 auto source = std::make_unique<Source>();
                 source->identity = target;
+                source->slotId = ++lastSlotId;
                 source->process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target.process);
                 next.push_back(std::move(source));
             }
@@ -456,12 +426,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             const bool current = s.Valid();
             if (current) ++valid;
             if (!current || !DiscordWindowDrawable(s.identity.handle)) {
-                if (s.wasDrawable) {
-                    s.frame.Invalidate(now);
-                    s.CloseCapture();
-                    s.retryAt = 0;
-                }
-                s.wasDrawable = false;
+                s.Hide(now);
             } else {
                 s.wasDrawable = true;
                 try {
@@ -475,19 +440,27 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
                     s.frame.Invalidate(now);
                     s.retryAt = now + CaptureRetryDelay;
                 }
-                if (s.pool && !s.closed->load() && s.frame.Drawable(now) &&
-                    s.Valid() && DiscordWindowDrawable(s.identity.handle))
+                if (s.pool && !s.closed->load() && s.frame.Drawable(now))
                     mask |= 1 << i;
             }
             used += s.Pixels() - previousPixels;
         }
         Verify(valid != 0, "Discord windows closed or revoked");
+        // Opening or resizing another source can take time. Recheck every
+        // candidate just before planning the frame and discard newly hidden sources.
+        const auto renderNow = Qpc100ns();
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (!(mask & (1 << i))) continue;
+            auto& source = *sources[i];
+            if (!source.Valid() || !DiscordWindowDrawable(source.identity.handle)) source.Hide(renderNow);
+            if (!source.frame.Drawable(renderNow) || !source.view || source.closed->load())
+                mask &= ~(1 << i);
+        }
         return mask;
     }
 
-    void Draw(DiscordRect tile, int w, int h, ID3D11ShaderResourceView* view)
+    void Draw(DiscordViewport fit, ID3D11ShaderResourceView* view)
     {
-        const auto fit = FitDiscordSource(tile, w, h);
         const D3D11_VIEWPORT viewport{fit.x, fit.y, fit.width, fit.height, 0, 1};
         context->RSSetViewports(1, &viewport);
         context->PSSetShaderResources(0, 1, &view);
@@ -508,16 +481,19 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         throw std::runtime_error("Discord output surface budget exhausted");
     }
 
-    void Render(AVFrame* frame, QcDiscordLayout& layout, int64_t startupGrant)
+    void Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant)
     {
         const int mask = ReadSources(Qpc100ns(), startupGrant);
-        const auto plan = PlanDiscordLayout(width, height, wideCanvas, mainWidth, mainSlot, mask);
-        layout.drawableMask = mask;
-        layout.drawableCount = plan.count;
-        layout.mainDrawable = plan.main;
-        layout.wide = plan.wide;
-        layout.width = width;
-        layout.height = height;
+        const auto plan = PlanDiscordLayout(width, height, allowWide, mainWidth, mainSlot, mask);
+        layout.status.drawableMask = plan.displayedMask;
+        layout.status.drawableCount = plan.count;
+        layout.status.mainDrawable = plan.main;
+        layout.status.wide = plan.wide;
+        layout.status.width = width;
+        layout.status.height = height;
+        layout.type = plan.type;
+        layout.crop = {static_cast<float>(plan.area.left), static_cast<float>(plan.area.top),
+            static_cast<float>(plan.area.right - plan.area.left), static_cast<float>(plan.area.bottom - plan.area.top)};
         const float black[4] = {0, 0, 0, 1};
         context->ClearRenderTargetView(canvasView.Get(), black);
         context->OMSetRenderTargets(1, canvasView.GetAddressOf(), nullptr);
@@ -525,11 +501,17 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         context->VSSetShader(vertex.Get(), nullptr, 0);
         context->PSSetShader(pixel.Get(), nullptr, 0);
         context->PSSetSamplers(0, 1, sampler.GetAddressOf());
-        if (!mask) Draw(plan.area, placeholderWidth, placeholderHeight, placeholder.Get());
+        if (!plan.displayedMask) Draw(FitDiscordSource(plan.area, placeholderWidth, placeholderHeight), placeholder.Get());
         for (size_t i = 0; i < sources.size(); ++i) {
-            if (mask & (1 << i)) {
-                const auto& source = *sources[i];
-                Draw(plan.tiles[i], source.size.Width, source.size.Height, source.view.Get());
+            const auto& source = *sources[i];
+            auto& slot = layout.slots[i];
+            slot = {source.slotId, source.size.Width, source.size.Height, static_cast<int>(i) == mainSlot,
+                (mask & (1 << i)) != 0, (plan.displayedMask & (1 << i)) != 0};
+            if (slot.displayed) {
+                slot.tile = plan.tiles[i];
+                slot.fitted = FitDiscordSource(slot.tile, slot.width, slot.height);
+                Draw(slot.fitted, source.view.Get());
+                if (plan.type == DiscordLayoutType::Main) layout.crop = slot.fitted;
             }
         }
         ID3D11ShaderResourceView* empty = nullptr;
@@ -564,7 +546,7 @@ bool GroupCapture::Update(const std::vector<QcGameWindow>& targets,HWND main,std
     catch(const std::exception& ex) { error=ex.what(); }
     return false;
 }
-bool GroupCapture::Render(AVFrame* frame,QcDiscordLayout& layout,std::string& error,int64_t startupGrant)
+bool GroupCapture::Render(AVFrame* frame,DiscordFrameLayout& layout,std::string& error,int64_t startupGrant)
 {
     try { impl_->Render(frame,layout,startupGrant);return true; }
     catch(const winrt::hresult_error&) { error="Companion GPU frame processing failed"; }

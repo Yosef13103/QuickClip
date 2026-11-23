@@ -26,6 +26,17 @@ internal sealed class DiscordGroupPolicy
             ? new(DiscordGroupStatus.Eligible, verified,
                 previous.Main is { } main && verified.Contains(main) ? main : null) : null;
     }
+
+    internal static DiscordGroupDecision ApplySelection(DiscordGroupDecision group, DiscordCompositionOptions options)
+    {
+        if (group.Status != DiscordGroupStatus.Eligible ||
+            options is { DiscordIncludeMainWindow: true, DiscordIncludePopouts: true }) return group;
+        var selected = group.Targets.Where(owner => owner == group.Main
+            ? options.DiscordIncludeMainWindow : options.DiscordIncludePopouts).ToArray();
+        if (selected.Length == group.Targets.Count) return group;
+        return selected.Length == 0 ? new(DiscordGroupStatus.Waiting, []) :
+            new(DiscordGroupStatus.Eligible, selected, options.DiscordIncludeMainWindow ? group.Main : null);
+    }
     private readonly List<WindowOwner> _order = [];
     private WindowOwner? _main;
     private bool _activeCall;
@@ -152,6 +163,7 @@ internal sealed class DiscordEvidence(TimeProvider clock)
         DiscordCompositionOptions? options = null)
     {
         var previous = Decision;
+        options ??= DiscordCompositionOptions.Default;
         var next = previous;
         if (completion is { } probe && (_lastSampleAt is not long last || probe.SubmittedAt > last))
         {
@@ -181,14 +193,18 @@ internal sealed class DiscordEvidence(TimeProvider clock)
         }
         else if (previous.Status == DiscordGroupStatus.Eligible)
         {
-            if (IsCurrent(_verifiedAt) && previous.Targets.All(stillCurrent) && IsCurrent(_verifiedAt)) return;
+            if (IsCurrent(_verifiedAt) && previous.Targets.All(stillCurrent) && IsCurrent(_verifiedAt))
+            {
+                Decision = DiscordGroupPolicy.ApplySelection(previous, options);
+                return;
+            }
             next = new(DiscordGroupStatus.Unknown, []);
         }
 
         // A failed probe can only shrink the current group. Its deadline stays
         // tied to the last eligible sample, even when the same result is read again.
         if (capturing && _verifiedAt is long verifiedAt && IsCurrent(verifiedAt) &&
-            DiscordGroupPolicy.HoldVerifiedSurvivors(previous, next.Status,
+            DiscordGroupPolicy.HoldVerifiedSurvivors(DiscordGroupPolicy.ApplySelection(previous, options), next.Status,
                 clock.GetElapsedTime(verifiedAt), stillCurrent) is { } held && IsCurrent(verifiedAt))
         {
             Decision = held;

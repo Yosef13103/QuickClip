@@ -925,13 +925,13 @@
                     <StackPanel x:Name="DiscordLayoutPanel" IsEnabled="False" Margin="0,9,0,8">
                         <TextBlock Text="Windows and layout" FontWeight="SemiBold" />
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                   Text="Current capture can include the main window and pop-outs. These preferences take effect after compositor integration." />
+                                   Text="Canvas, main window width, and placeholder preferences apply at the start of a recording session." />
                         <CheckBox x:Name="DiscordMainWindowCheck" Content="Capture main window"
                                   Style="{StaticResource SwitchCheckBox}" Margin="0,8,0,3" Click="DiscordLayout_Changed" />
                         <CheckBox x:Name="DiscordPopoutsCheck" Content="Capture pop-outs"
                                   Style="{StaticResource SwitchCheckBox}" Margin="0,4,0,3" Click="DiscordLayout_Changed" />
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                   Text="Up to four windows total. When the main window is minimized, available pop-outs take its place." />
+                                   Text="Up to three pop-outs stack on the right beside Discord. When the main window is hidden, up to four pop-outs fill the layout." />
                         <TextBlock Text="Maximum layout aspect ratio" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DiscordLayoutAspectCombo" SelectedValuePath="Tag" SelectionChanged="DiscordLayout_Changed"
                                   AutomationProperties.Name="Maximum Discord layout aspect ratio">
@@ -942,12 +942,12 @@
                         <DockPanel Margin="0,0,0,4">
                             <TextBlock x:Name="DiscordMainWidthValue" DockPanel.Dock="Right" MinWidth="36"
                                        Margin="8,0,0,0" VerticalAlignment="Center" />
-                            <Slider x:Name="DiscordMainWidthSlider" Minimum="40" Maximum="80" TickFrequency="1"
+                            <Slider x:Name="DiscordMainWidthSlider" Minimum="60" Maximum="85" TickFrequency="1"
                                     IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" ValueChanged="DiscordLayoutEdited"
                                     AutomationProperties.Name="Main Discord window width percent" />
                         </DockPanel>
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                   Text="With both sources present, this sets the main window's share of the layout. Fit preserves each window's shape and pads any extra space." />
+                                   Text="Default 75%. This sets the main window's share of a mixed layout. Each window keeps its shape, with black bars where needed." />
 
                         <TextBlock Text="When no eligible windows are available" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DiscordPlaceholderModeCombo" SelectedValuePath="Tag" SelectionChanged="DiscordLayout_Changed"

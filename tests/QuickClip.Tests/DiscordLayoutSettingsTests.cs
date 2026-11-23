@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Runtime.InteropServices;
+using QuickClip.Recording;
 using QuickClip.Recording.Companion;
 using QuickClip.Views;
 using Xunit.Abstractions;
@@ -31,7 +32,7 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
         {
             Assert.True(settings.DiscordIncludeMainWindow);
             Assert.True(settings.DiscordIncludePopouts);
-            Assert.Equal(60, settings.DiscordMainWindowWidthPercent);
+            Assert.Equal(75, settings.DiscordMainWindowWidthPercent);
             Assert.Equal("21:9", settings.DiscordMaxLayoutAspectRatio);
             Assert.Equal("Message", settings.DiscordPlaceholderMode);
             Assert.Equal("Discord is minimized", settings.DiscordPlaceholderText);
@@ -40,11 +41,11 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(-1, 40)]
-    [InlineData(40, 40)]
+    [InlineData(-1, 60)]
+    [InlineData(60, 60)]
     [InlineData(61, 61)]
-    [InlineData(80, 80)]
-    [InlineData(101, 80)]
+    [InlineData(85, 85)]
+    [InlineData(101, 85)]
     public void Width_is_clamped_on_load_and_assignment(int input, int expected)
     {
         Assert.Equal(expected, AppSettings.Parse($$"""{"DiscordMainWindowWidthPercent":{{input}}}""").DiscordMainWindowWidthPercent);
@@ -104,6 +105,9 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
     [Fact]
     public Task Image_validation_accepts_supported_stills_and_bounds_decode() => OnSta(() =>
     {
+        if (Environment.GetEnvironmentVariable("QUICKCLIP_CI") == "1") Assert.True(CaptureEngine.IsAvailable);
+        bool nativeAvailable = CaptureEngine.IsAvailable;
+        if (nativeAvailable) CaptureEngine.Initialize();
         var scratch = Directory.CreateTempSubdirectory("quickclip-discord-image-");
         try
         {
@@ -133,10 +137,25 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
             Assert.Equal(8, DiscordPlaceholderImage.TryLoad(jpeg)?.PixelWidth);
 
             foreach (string invalid in new[] { png, corrupt, tooWide, tooTall, tooLarge, disguised })
+            {
                 Assert.Null(DiscordPlaceholderImage.TryLoad(invalid));
+                if (nativeAvailable)
+                    Assert.Equal(0, qc_test_discord_placeholder(invalid, out _, out _));
+            }
+
+            if (nativeAvailable)
+            {
+                Assert.Equal(1, qc_test_discord_placeholder(moved, out int width, out int height));
+                Assert.Equal((12, 8), (width, height));
+                Assert.Equal(1, qc_test_discord_placeholder(jpeg, out width, out height));
+                Assert.Equal((8, 12), (width, height));
+            }
         }
         finally { scratch.Delete(recursive: true); }
     });
+
+    [DllImport("QuickClipCapture.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int qc_test_discord_placeholder(string path, out int width, out int height);
 
     [Fact]
     public Task WebP_uses_the_available_windows_decoder_or_falls_back() => OnSta(() =>

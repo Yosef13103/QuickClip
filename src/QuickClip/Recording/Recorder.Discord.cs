@@ -17,9 +17,6 @@ internal sealed partial class Recorder
     private int _discordRetryDelaySeconds;
     private int _discordGate = -1;
 
-    // Settings integration supplies this value when its schema lands.
-    private static DiscordCompositionOptions ResolveDiscordComposition(AppSettings settings) => DiscordCompositionOptions.Default;
-
     // Transition-only diagnostic codes (never window titles, PIDs or call data):
     // 1 = game/desktop priority, 2 = awaiting fresh probe,
     // 3 = awaiting call evidence, 4 = window/policy ineligible,
@@ -192,7 +189,9 @@ internal sealed partial class Recorder
             });
         }
 
-        var composition = ResolveDiscordComposition(settings);
+        // Source selection can revoke windows in an active session. Layout
+        // geometry and placeholder settings are snapshotted by the compositor.
+        var composition = DiscordCompositionOptions.FromSettings(settings);
         _discordEvidence.Reconcile(completion, mode, _discordManualRequested, _discordActive,
             GameDetector.IsCurrent, composition);
         var decision = _discordEvidence.Decision;
@@ -269,6 +268,8 @@ internal sealed partial class Recorder
         settings.RecordingEnabled && settings.DiscordCaptureEnabled && _discordActive &&
         settings.DiscordCaptureMode == _discordMode &&
         (_discordMode != DiscordCaptureMode.Manual || _discordManualRequested) &&
+        DiscordGroupPolicy.ApplySelection(_discordEvidence.Decision, DiscordCompositionOptions.FromSettings(settings)) ==
+            _discordEvidence.Decision &&
         _discordEvidence.MaySave(saveEvidence, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
 
 }

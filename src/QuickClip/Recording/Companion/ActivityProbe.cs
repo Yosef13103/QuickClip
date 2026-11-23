@@ -26,6 +26,24 @@ internal static class ActivityProbe
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, [Out] char[] name, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out WindowBounds value, int size);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hwnd, out WindowBounds bounds);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowBounds
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    internal static (int Width, int Height)? DrawableDimensions(WindowOwner owner, bool mirror)
+    {
+        if (!IsDrawable(owner)) return null;
+        bool read = mirror ? GetWindowRect(owner.Handle, out var bounds) :
+            DwmGetWindowAttribute(owner.Handle, 9, out bounds, Marshal.SizeOf<WindowBounds>()) == 0;
+        return read && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top && IsDrawable(owner)
+            ? (bounds.Right - bounds.Left, bounds.Bottom - bounds.Top) : null;
+    }
 
     // Install-path recognition only, not publisher attestation or permission.
     private static Dictionary<uint, long> Processes(string name)

@@ -69,15 +69,16 @@ internal sealed class AppSettings
     public Recording.Companion.DiscordCaptureMode DiscordCaptureMode { get; set; } =
         Recording.Companion.DiscordCaptureMode.DuringCalls;
 
-    internal const int DiscordMainWidthMinimum = 40;
-    internal const int DiscordMainWidthMaximum = 80;
+    internal const int DiscordMainWidthMinimum = 60;
+    internal const int DiscordMainWidthMaximum = 85;
+    internal const int DiscordMainWidthDefault = 75;
     internal const string DiscordDefaultLayoutAspectRatio = "21:9";
     internal const string DiscordStandardLayoutAspectRatio = "16:9";
     internal const string DiscordMessagePlaceholder = "Message";
     internal const string DiscordImagePlaceholder = "CustomImage";
     internal const string DiscordDefaultPlaceholderText = "Discord is minimized";
 
-    private int _discordMainWindowWidthPercent = 60;
+    private int _discordMainWindowWidthPercent = DiscordMainWidthDefault;
     private string _discordMaxLayoutAspectRatio = DiscordDefaultLayoutAspectRatio;
     private string _discordPlaceholderMode = DiscordMessagePlaceholder;
     private string _discordPlaceholderText = DiscordDefaultPlaceholderText;

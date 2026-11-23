@@ -467,7 +467,9 @@ internal sealed partial class Recorder
             bool cloakedMirror = companion != null && s.DiscordCloakedMirror &&
                 Environment.OSVersion.Version.Build < 20348;
             var (sourceWidth, sourceHeight) = companion == null ? (monitor!.Width, monitor.Height)
-                : (discordComposition ?? Companion.DiscordCompositionOptions.Default).InitialCanvas(companion, Companion.ActivityProbe.IsDrawable);
+                : (discordComposition ?? Companion.DiscordCompositionOptions.Default).InitialCanvas(companion,
+                    videoOptions.Resolution, Companion.ActivityProbe.IsDrawable,
+                    owner => Companion.ActivityProbe.DrawableDimensions(owner, cloakedMirror));
             if (companion != null) aspect = "";
             var area = RecordingPresets.Area(sourceWidth, sourceHeight, aspect);
             bool cropped = aspect != "" && (area.Width != sourceWidth || area.Height != sourceHeight);

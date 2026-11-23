@@ -1,5 +1,7 @@
 // C API used by the QuickClip app (see QuickClip/Recording/CaptureEngine.cs).
 #include "Engine.h"
+#include "DiscordPlaceholder.h"
+#include <objbase.h>
 #include <algorithm>
 #include <cmath>
 #include <future>
@@ -379,7 +381,8 @@ extern "C"
             config->outWidth < 64 || config->outWidth > qc::DiscordMaxDimension ||
             config->outHeight < 64 || config->outHeight > qc::DiscordMaxDimension ||
             config->outWidth * config->outHeight > qc::DiscordCanvasPixelBudget ||
-            (!discord->allowWide && config->outWidth > config->outHeight * 2) ||
+            config->outWidth > (discord->allowWide ? qc::DiscordMaximumWidth(config->outHeight) :
+                qc::DiscordStandardWidth(config->outHeight)) ||
             (config->outWidth & 7) || (config->outHeight & 1))
         {
             CopyError("Invalid companion capture configuration.", error, errorLength);
@@ -744,6 +747,23 @@ extern "C"
     __declspec(dllexport) int qc_test_stopped_replay_ownership()
     {
         return qc::Engine::TestStoppedReplayOwnership();
+    }
+
+    __declspec(dllexport) int qc_test_discord_replay_layout(const wchar_t* input, const wchar_t* output)
+    {
+        try { return input && output && qc::Engine::TestDiscordReplayLayout(input, output) ? 1 : 0; }
+        catch (...) { return 0; }
+    }
+
+    __declspec(dllexport) int qc_test_discord_placeholder(const wchar_t* path, int* width, int* height)
+    {
+        if (!path || !width || !height) return 0;
+        const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const auto pixels = qc::ReadDiscordPlaceholder(path);
+        if (SUCCEEDED(com)) CoUninitialize();
+        *width = pixels.width;
+        *height = pixels.height;
+        return !pixels.bgra.empty();
     }
 
     // Hardware-free test of the exact range snapshot path used by shared MKV

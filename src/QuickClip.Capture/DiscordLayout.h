@@ -8,15 +8,42 @@ inline constexpr int DiscordMaxPopouts = 4;
 inline constexpr int DiscordMaxSources = DiscordMaxPopouts + 1;
 inline constexpr int DiscordMaxDimension = 4096;
 inline constexpr int64_t DiscordSourcePixelBudget = 16000000;
-inline constexpr int DiscordCanvasPixelBudget = 2520 * 1080;
+inline constexpr int DiscordCanvasPixelBudget = 2560 * 1080;
+inline constexpr int DiscordMainWidthMinimum = 60;
+inline constexpr int DiscordMainWidthMaximum = 85;
+inline constexpr int DiscordMainWidthDefault = 75;
 inline constexpr int64_t DiscordFrameLifetime = 2 * 10000000LL; // WGC time is in 100 ns ticks.
 
-struct DiscordRect { int left, top, right, bottom; };
-struct DiscordViewport { float x, y, width, height; };
+inline constexpr int DiscordStandardWidth(int height) { return (height * 16 + 71) / 72 * 8; }
+inline constexpr int DiscordMaximumWidth(int height) { return height * 2560 / (1080 * 8) * 8; }
+
+inline bool DiscordSourceFitsBudget(int width, int height, int64_t pixelBudget)
+{
+    return width > 0 && height > 0 && width <= DiscordMaxDimension && height <= DiscordMaxDimension &&
+        static_cast<int64_t>(width) * height <= pixelBudget;
+}
+
+struct DiscordRect {
+    int left, top, right, bottom;
+    bool operator==(const DiscordRect& other) const
+    {
+        return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+    }
+};
+struct DiscordViewport {
+    float x, y, width, height;
+    bool operator==(const DiscordViewport& other) const
+    {
+        return x == other.x && y == other.y && width == other.width && height == other.height;
+    }
+};
+enum class DiscordLayoutType { Placeholder, Main, Popouts, Mixed };
 struct DiscordLayout {
     std::array<DiscordRect, DiscordMaxSources> tiles{};
     int count = 0;
+    int displayedMask = 0;
     bool main = false, wide = false;
+    DiscordLayoutType type = DiscordLayoutType::Placeholder;
     DiscordRect area{};
 };
 
@@ -27,7 +54,7 @@ inline DiscordRect DiscordCell(DiscordRect r, int column, int columns, int row, 
         r.left + w * (column + 1) / columns, r.top + h * (row + 1) / rows};
 }
 
-inline DiscordLayout PlanDiscordLayout(int width, int height, bool wideCanvas, int mainWidth, int mainSlot, int mask)
+inline DiscordLayout PlanDiscordLayout(int width, int height, bool allowWide, int mainWidth, int mainSlot, int mask)
 {
     DiscordLayout plan;
     std::array<int, DiscordMaxPopouts> popouts{};
@@ -37,43 +64,56 @@ inline DiscordLayout PlanDiscordLayout(int width, int height, bool wideCanvas, i
         if (slot == mainSlot) plan.main = true;
         else if (n < DiscordMaxPopouts) popouts[n++] = slot;
     }
+    const bool mixed = plan.main && n != 0;
+    if (mixed) n = std::min(n, 3);
     plan.count = n + plan.main;
-    plan.wide = wideCanvas && plan.main && n != 0;
-    const int areaWidth = wideCanvas && !plan.wide ? std::min(width, height * 16 / 9) : width;
-    plan.area = {(width - areaWidth) / 2, 0, (width - areaWidth) / 2 + areaWidth, height};
+    plan.type = mixed ? DiscordLayoutType::Mixed : plan.main ? DiscordLayoutType::Main :
+        n ? DiscordLayoutType::Popouts : DiscordLayoutType::Placeholder;
+    plan.wide = width > DiscordStandardWidth(height);
+    const int areaWidth = plan.main ? width : std::min(width, height * 16 / 9);
+    const int areaHeight = mixed && allowWide ? std::min(height, width * 1080 / 2560) : height;
+    const int x = (width - areaWidth) / 2, y = (height - areaHeight) / 2;
+    plan.area = {x, y, x + areaWidth, y + areaHeight};
     const auto area = plan.area;
+    if (plan.main) plan.displayedMask |= 1 << mainSlot;
+    for (int i = 0; i < n; ++i) plan.displayedMask |= 1 << popouts[i];
     if (plan.main) {
         plan.tiles[mainSlot] = area;
         if (n == 0) return plan;
-        const int w = areaWidth * std::clamp(mainWidth, 40, 80) / 100;
-        const int left = area.left + (n == 1 ? 0 : (areaWidth - w) / 2);
-        const int right = left + w;
-        plan.tiles[mainSlot] = {left, 0, right, height};
-        const int leftCount = n / 2, rightCount = n - leftCount;
-        for (int i = 0; i < leftCount; ++i)
-            plan.tiles[popouts[i]] = DiscordCell({area.left, 0, left, height}, 0, 1, i, leftCount);
-        for (int i = 0; i < rightCount; ++i)
-            plan.tiles[popouts[leftCount + i]] = DiscordCell({right, 0, area.right, height}, 0, 1, i, rightCount);
+        const int w = areaWidth * std::clamp(mainWidth, DiscordMainWidthMinimum, DiscordMainWidthMaximum) / 100;
+        const int right = area.left + w;
+        plan.tiles[mainSlot] = {area.left, area.top, right, area.bottom};
+        for (int i = 0; i < n; ++i) {
+            const auto row = DiscordCell({right, area.top, area.right, area.bottom}, 0, 1, i, n);
+            const int tileWidth = std::min(row.right - row.left, (row.bottom - row.top) * 16 / 9);
+            const int tileHeight = (tileWidth * 9 + 8) / 16;
+            const int left = row.left + (row.right - row.left - tileWidth) / 2;
+            const int top = row.top + (row.bottom - row.top - tileHeight) / 2;
+            plan.tiles[popouts[i]] = {left, top, left + tileWidth, top + tileHeight};
+        }
     } else if (n == 1) {
         plan.tiles[popouts[0]] = area;
+    } else if (n == 3) {
+        const int split = area.left + areaWidth * 2 / 3;
+        plan.tiles[popouts[0]] = {area.left, area.top, split, area.bottom};
+        for (int i = 1; i < n; ++i)
+            plan.tiles[popouts[i]] = DiscordCell({split, area.top, area.right, area.bottom}, 0, 1, i - 1, 2);
     } else {
-        for (int i = 0; i < n; ++i) {
-            if (n == 3)
-                plan.tiles[popouts[i]] = DiscordCell(area, i == 0 ? 0 : 1, 2, i == 0 ? 0 : i - 1, i == 0 ? 1 : 2);
-            else
-                plan.tiles[popouts[i]] = DiscordCell(area, i % 2, 2, i / 2, n == 4 ? 2 : 1);
-        }
+        for (int i = 0; i < n; ++i)
+            plan.tiles[popouts[i]] = DiscordCell(area, i % 2, 2, i / 2, n == 4 ? 2 : 1);
     }
     return plan;
 }
 
 inline DiscordViewport FitDiscordSource(DiscordRect tile, int sourceWidth, int sourceHeight)
 {
-    const float w = static_cast<float>(tile.right - tile.left);
-    const float h = static_cast<float>(tile.bottom - tile.top);
-    const float scale = std::min(w / sourceWidth, h / sourceHeight);
-    const float fittedWidth = sourceWidth * scale, fittedHeight = sourceHeight * scale;
-    return {tile.left + (w - fittedWidth) / 2, tile.top + (h - fittedHeight) / 2, fittedWidth, fittedHeight};
+    const double w = tile.right - tile.left, h = tile.bottom - tile.top;
+    const bool widthLimited = w * sourceHeight <= h * sourceWidth;
+    const double fittedWidth = widthLimited ? w : h * sourceWidth / sourceHeight;
+    const double fittedHeight = widthLimited ? w * sourceHeight / sourceWidth : h;
+    return {static_cast<float>(tile.left + (w - fittedWidth) / 2),
+        static_cast<float>(tile.top + (h - fittedHeight) / 2),
+        static_cast<float>(fittedWidth), static_cast<float>(fittedHeight)};
 }
 
 class DiscordFrameState {

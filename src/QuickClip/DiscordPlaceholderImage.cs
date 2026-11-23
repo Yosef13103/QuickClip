@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using QuickClip.Discovery;
+using QuickClip.Library;
 
 namespace QuickClip;
 
@@ -23,7 +24,8 @@ internal static class DiscordPlaceholderImage
 
         try
         {
-            if (new DriveInfo(Path.GetPathRoot(local)!).DriveType == DriveType.Network) return null;
+            if (new DriveInfo(Path.GetPathRoot(local)!).DriveType is not (DriveType.Fixed or DriveType.Removable) ||
+                LibraryFiles.InspectPath(local, directory: false) != ClipAvailability.Available) return null;
             using var file = File.OpenRead(local);
             long length = file.Length;
             if (length is < 1 or > MaxFileBytes) return null;

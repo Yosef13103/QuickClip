@@ -202,6 +202,8 @@ internal static class ExportBuilder
         // an edit list to hide the extra; Windows' player and Discord ignore that and play the sound that much late.
         if (r.Start > 0.0005) args.AddRange(["-copypriorss:a", "0"]);
         args.AddRange(["-map_metadata", "0", "-map_chapters", "-1"]);
+        // Source-frame layout timestamps cannot be copied into a transformed export.
+        args.AddRange(["-metadata", "QUICKCLIP_DISCORD_LAYOUT="]);
         if (r.CaptureTime is { } captured)
             args.AddRange(["-metadata", "creation_time=" + captured.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)]);
         if (r.ClipTitle is { } title) args.AddRange(["-metadata", $"title={title}"]);
