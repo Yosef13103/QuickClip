@@ -96,6 +96,8 @@ public partial class GalleryView : UserControl
 
     /// <summary>The user wants to edit a file.</summary>
     public event Action<string>? OpenRequested;
+    // Explicitly selected local files and project sources need not belong to a Gallery root.
+    public event Action<string>? ExplicitOpenRequested;
     internal event Action<string, FrameworkElement>? CardOpenRequested;
 
     /// <summary>The user wants to watch a clip; the folder's other clips come along for previous/next.</summary>
@@ -165,7 +167,7 @@ public partial class GalleryView : UserControl
             StatusText.Visibility = Visibility.Collapsed;
         }, Dispatcher) { IsEnabled = false };
 
-        ProjectPane.EditRequested += path => OpenRequested?.Invoke(path);
+        ProjectPane.EditRequested += path => ExplicitOpenRequested?.Invoke(path);
         ProjectPane.ProjectChanged += QueueReload;
         Recorder.Instance.ClipSaved += OnClipSaved;
         ClipDeletion.Current.Changed += OnDeletionChanged;
@@ -1396,7 +1398,7 @@ public partial class GalleryView : UserControl
             Filter = $"Media files|{exts}|All files|*.*",
             InitialDirectory = AppSettings.Current.LastFolder,
         };
-        if (dlg.ShowDialog(Window.GetWindow(this)) == true) OpenRequested?.Invoke(dlg.FileName);
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true) ExplicitOpenRequested?.Invoke(dlg.FileName);
     }
 
     // ---- selection -----------------------------------------------------------------------------
