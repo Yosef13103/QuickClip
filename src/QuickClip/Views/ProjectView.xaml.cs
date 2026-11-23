@@ -618,5 +618,6 @@ public partial class ProjectView : UserControl
         CommitOrder();
     }
     internal void ExportForRender() => Export_Click(this, new RoutedEventArgs());
+    internal bool ExportingForRender => MediaJobs.Current.Snapshot().Any(job => job.Id == _lastExportJob && job.Active);
 #endif
 }

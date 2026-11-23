@@ -545,7 +545,7 @@ public partial class EditorView : UserControl
 
         // mpv creates (and may recreate) its child window asynchronously; keep it disabled so clicks reach us.
         _childWindowTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background,
-            (_, _) => Video.DisableChildWindows(), Dispatcher);
+            (_, _) => Video.DisableChildWindows(), Dispatcher) { IsEnabled = false };
         _audioSyncTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(300), DispatcherPriority.Background,
             (_, _) => SyncPreviewAudio(), Dispatcher) { IsEnabled = false };
         // A moved sound is placed again for the preview once it has stayed put for a moment.
@@ -570,7 +570,7 @@ public partial class EditorView : UserControl
             }
             else
             {
-                await RefreshSourceAsync();
+                if (!_pagePreviewSuspended) await RefreshSourceAsync();
                 QueueNativePreviewRepaint();
             }
         };
@@ -601,7 +601,8 @@ public partial class EditorView : UserControl
         {
             await Video.Created;
             if (_closed || _player != null) return;
-            _player = new MpvPlayer(Video.Hwnd);
+            _player = new MpvPlayer(Video.Hwnd, _pagePreviewSuspended
+                ? new Dictionary<string, string> { ["force-window"] = "no" } : null);
             _previewAudio = new PreviewAudio(_player);
             _player.PropertyChanged += OnMpvProperty;
             _player.EventReceived += OnMpvEvent;
@@ -616,7 +617,6 @@ public partial class EditorView : UserControl
             return;
         }
         finally { _initializingPreview = false; }
-        _childWindowTimer.Start();
         AttachSourceEvents();
         // VideoHost.Created only completes when the host is first presented.
         // Once libmpv is initialized with that real HWND, hide the idle native
@@ -663,10 +663,12 @@ public partial class EditorView : UserControl
         DetachSourceEvents();
         SaveSettings();
         _waveCts?.Cancel();
+        _keyframeCts?.Cancel();
         _soundCts?.Cancel();
         _childWindowTimer.Stop();
         _audioSyncTimer.Stop();
         _soundPreviewTimer.Stop();
+        HidePreviewProgress();
 
         // mpv tears down its child window during shutdown, which needs this thread to keep pumping.
         var player = _player;
@@ -798,7 +800,7 @@ public partial class EditorView : UserControl
             _openingSource = opening;
             var token = opening.Token;
             _probingSource = true;
-            ShowPreviewLoading();
+            if (ShouldLoadNativePreview) ShowPreviewLoading();
             var previousTitle = FileNameText.Text;
             var previousWindowTitle = FileTitle;
             FileTitle = null;
@@ -947,8 +949,9 @@ public partial class EditorView : UserControl
             SetUpEditDraft(storedDraft);
             OfferRecovery(recovery);
 
-            if (_player != null)
+            if (_player != null && ShouldLoadNativePreview)
             {
+                ReactivateNativePreview();
                 _player.Command("stop");
                 _player.SetList("audio-files", []);
                 SetPreviewStart();
@@ -1129,6 +1132,7 @@ public partial class EditorView : UserControl
     private void OnSoundMoved(AudioTrack track)
     {
         UpdateSummary();
+        if (_pagePreviewSuspended) return;
         _soundPreviewTimer.Stop();
         _soundPreviewTimer.Start();
     }
@@ -1137,7 +1141,7 @@ public partial class EditorView : UserControl
     private async void RenderSoundPreviews()
     {
         _soundPreviewTimer.Stop();
-        if (_media == null) return;
+        if (_media == null || _pagePreviewSuspended) return;
         var pending = _tracks.Where(t => t.IsSound && (t.PreviewFile == null || t.PreviewOffset != t.Offset)).ToList();
         if (pending.Count == 0) return;
         _soundCts?.Cancel();
@@ -1170,7 +1174,7 @@ public partial class EditorView : UserControl
                 t.PreviewFile = file;
                 t.PreviewOffset = offset;
             }
-            ReloadPreview();
+            if (!_pagePreviewSuspended) ReloadPreview();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -1178,21 +1182,26 @@ public partial class EditorView : UserControl
             Log.Failure(DiagnosticCategory.Editor, "Placing a sound for the preview failed", ex);
             StatusText.Text = "A sound couldn't be prepared for the preview. Exporting may still work.";
         }
+        finally
+        {
+            if (_soundCts == cts) _soundCts = null;
+            cts.Dispose();
+        }
     }
 
     /// <summary>Loads the clip again, where it was, with the added sounds' placed copies as extra tracks.</summary>
     private void ReloadPreview()
     {
-        if (_player == null || _media == null || !SourceReady) return;
+        if (_player == null || _media == null || !SourceReady || !ShouldLoadNativePreview) return;
+        ReactivateNativePreview();
         _previewReady = false;
         PlayButton.IsEnabled = false;
         ShowPreviewLoading();
         var sounds = _tracks.Where(t => t.IsSound && t.PreviewFile != null).Select(t => t.PreviewFile!);
-        double position = _timeline.Position;
         _player.Command("stop"); // the new track setup only fits the reloaded file
         _player.SetList("audio-files", sounds);
         ConfigurePreviewAudio();
-        _player.SetProperty("start", position > 0.001 ? Fmt.Num(position, "0.######") : "none");
+        SetPreviewStart();
         _player.SetProperty("pause", _paused);
         _eof = false;
         LoadNativePreview(_media.Path);
@@ -1256,7 +1265,7 @@ public partial class EditorView : UserControl
 
     private void ApplyPreviewVolumes()
     {
-        if (_previewAudio == null) return;
+        if (_previewAudio == null || _pagePreviewSuspended) return;
         _previewAudio.SetLive(_previewTracks.Count, i => PreviewVolume(_previewTracks[i]));
         _audioSyncTimer.Stop();
         _audioSyncTimer.Start();
@@ -1297,7 +1306,8 @@ public partial class EditorView : UserControl
         if (name == "time-pos")
         {
             // Coalesce: at most one pending UI update for the (frequent) position changes.
-            _mpvTimePos = value is double d ? d : 0;
+            if (value is not double position) return;
+            _mpvTimePos = position;
             if (Interlocked.Exchange(ref _timePosQueued, 1) == 0)
                 Dispatcher.BeginInvoke(FlushTimePos, DispatcherPriority.Input);
             return;
@@ -1318,7 +1328,7 @@ public partial class EditorView : UserControl
 
     private void HandleMpvProperty(string name, object? value)
     {
-        if (_closed) return;
+        if (_closed || _pagePreviewSuspended && name != "idle-active") return;
         switch (name)
         {
             case "pause":
@@ -1331,7 +1341,7 @@ public partial class EditorView : UserControl
                 bool wasEof = _eof;
                 _eof = value is true;
                 // Loop a selection that runs to the end of the file (mpv's A-B loop can't cross EOF).
-                if (_eof && !wasEof && _appliedLoop.HasValue && _media != null && _timeline.Out >= _timeline.Duration - 0.05)
+                if (_previewReady && _eof && !wasEof && _appliedLoop.HasValue && _media != null && _timeline.Out >= _timeline.Duration - 0.05)
                 {
                     Seek(_timeline.In);
                     _player?.SetProperty("pause", false);
@@ -2281,6 +2291,7 @@ public partial class EditorView : UserControl
             if (MissingSourceOverlay.Visibility == Visibility.Visible) ClearMissingSourceButton.IsEnabled = true;
             UpdateUiState();
             await OpenPendingFileAsync();
+            if (Visibility == Visibility.Visible) await ResumePagePreviewAsync();
         }
     }
 
@@ -2350,13 +2361,14 @@ public partial class EditorView : UserControl
 
     private async Task UndoAsync()
     {
-        if (_undo is not { } undo || _exportCts != null || _loading) return;
+        if (_undo is not { } undo || _exportCts != null || _loading || _replacingSource) return;
         string clip = undo.Clip, dir = Path.GetDirectoryName(clip)!;
         string name = Path.GetFileNameWithoutExtension(clip), ext = Path.GetExtension(clip);
         string? parked = null;
         UndoButton.IsEnabled = false;
         RevealButton.Visibility = Visibility.Collapsed;
         StatusText.Text = "Putting the original back…";
+        _replacingSource = true;
         try
         {
             using var ownership = MediaOwnership.Current.TryMutate(clip) ??
@@ -2395,8 +2407,10 @@ public partial class EditorView : UserControl
         }
         finally
         {
+            _replacingSource = false;
             UndoButton.IsEnabled = true;
             UndoButton.Visibility = _undo != null ? Visibility.Visible : Visibility.Collapsed;
+            if (Visibility == Visibility.Visible) await ResumePagePreviewAsync();
         }
     }
 
