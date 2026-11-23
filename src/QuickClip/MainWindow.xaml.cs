@@ -276,7 +276,12 @@ public partial class MainWindow : Window
 
     private void ShowPage(UIElement page)
     {
-        if (page != _editor) _editor?.ExitFullscreen();
+        if (page != _editor && _editor is { } editor)
+        {
+            editor.ExitFullscreen();
+            if (editor.Visibility == Visibility.Visible && editor != _galleryStagedEditor)
+                editor.SuspendPagePreview();
+        }
         if (page != _player && _player != null)
         {
             SetFullScreen(false);
@@ -289,6 +294,7 @@ public partial class MainWindow : Window
         if (page == _editor)
         {
             _editor.RefreshTheme();
+            _ = _editor.ResumePagePreviewAsync();
             _ = _editor.RefreshMetadataOnReturnAsync();
             Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
         }

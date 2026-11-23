@@ -10,7 +10,10 @@ public partial class EditorView
 {
     private FileStamp? _sourceStamp;
     private EditorSourceState _sourceState;
-    private bool _sourceSuspended, _recheckingSource, _replacingSource;
+    private bool _sourceSuspended, _replacingSource;
+    private int _sourceReleaseVersion;
+    private Task? _sourceRefresh;
+    private bool _pagePreviewSuspended;
     private bool _previewReady, _probingSource;
     private long _previewEntry;
     private DispatcherTimer? _previewProgressTimer;
@@ -63,7 +66,11 @@ public partial class EditorView
         // loadfile enqueues opening the media. The playlist entry is available even while
         // demuxing; its ID distinguishes successive loads of the same filename.
         if (_player?.Command("loadfile", path, "replace") == true &&
-            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry)) return;
+            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry))
+        {
+            _childWindowTimer.Start();
+            return;
+        }
         HidePreviewProgress();
         EmptySourceHint.Text = "Preview not available for this file";
         _preparedPreview?.TrySetResult(false);
@@ -108,6 +115,28 @@ public partial class EditorView
     private bool _sourceEventsAttached;
     private Window? _sourceWindow;
     private bool SourceReady => _sourceState == EditorSourceState.Ready && !_sourceSuspended;
+    private bool ShouldLoadNativePreview => Visibility == Visibility.Visible;
+
+    internal void SuspendPagePreview()
+    {
+        if (_closed || _pagePreviewSuspended) return;
+        _pagePreviewSuspended = true;
+        // Stop releases the demuxer and decoder. Turning off the forced window also
+        // releases gpu-next's idle surface while keeping the context and HWND reusable.
+        _soundPreviewTimer.Stop();
+        _player?.SetProperty("force-window", false);
+        StopNativePreview();
+        PlayButton.Content = PlayGlyph;
+    }
+
+    internal Task ResumePagePreviewAsync() => _pagePreviewSuspended ? RefreshSourceAsync() : Task.CompletedTask;
+
+    private void ReactivateNativePreview()
+    {
+        if (!_pagePreviewSuspended) return;
+        _pagePreviewSuspended = false;
+        _player?.SetProperty("force-window", true);
+    }
 
     private void AttachSourceEvents()
     {
@@ -145,11 +174,16 @@ public partial class EditorView
         if (_closed || _deletingMedia || _replacingSource || CurrentFile is not { } path ||
             !EditorSource.Matches(path, paths)) return;
         _sourceSuspended = true;
+        ++_sourceReleaseVersion;
         StopSourcePreview();
         UpdateUiState();
     }
 
-    private void OnSourceDeletionChanged() => Dispatcher.BeginInvoke(() => _ = RefreshSourceAsync());
+    private void OnSourceDeletionChanged() => Dispatcher.BeginInvoke(async () =>
+    {
+        if (_sourceRefresh is { IsCompleted: false } pending) await pending;
+        await RefreshSourceAsync();
+    });
     private async void OnSourceWindowActivated(object? sender, EventArgs e)
     {
         if (IsVisible) await RefreshSourceAsync();
@@ -200,6 +234,12 @@ public partial class EditorView
         _keyframeCts?.Cancel();
         _soundCts?.Cancel();
         _soundPreviewTimer.Stop();
+        StopNativePreview(keepLoading);
+    }
+
+    private void StopNativePreview(bool keepLoading = false)
+    {
+        _childWindowTimer.Stop();
         _audioSyncTimer.Stop();
         _paused = true;
         _previewReady = false;
@@ -277,7 +317,7 @@ public partial class EditorView
     private async void ClearUnavailableSource_Click(object sender, RoutedEventArgs e)
     {
         if (!AppProfile.IsPersonal || SourceReady || _media == null || _closed || _loading ||
-            _deletingMedia || _exportCts != null || _recheckingSource || MetadataEditor.IsSaving)
+            _deletingMedia || _exportCts != null || _sourceRefresh is { IsCompleted: false } || MetadataEditor.IsSaving)
             return;
         if (!await TryLeaveClipAsync()) return;
 
@@ -373,49 +413,62 @@ public partial class EditorView
         }, token);
     }
 
-    private async Task RefreshSourceAsync()
+    private Task RefreshSourceAsync() => _sourceRefresh is { IsCompleted: false } pending
+        ? pending : _sourceRefresh = CheckSourceAsync();
+
+    private async Task CheckSourceAsync()
     {
-        if (_closed || _loading || _deletingMedia || _replacingSource || _recheckingSource ||
+        if (_closed || _loading || _deletingMedia || _replacingSource || _sourceSuspended && ClipDeletion.Current.Busy ||
             CurrentFile is not { } path) return;
         var stamp = _sourceStamp;
         bool wasUnavailable = _sourceState != EditorSourceState.Ready;
         var media = _media;
-        _recheckingSource = true;
+        int releaseVersion = _sourceReleaseVersion;
+        bool CheckStillApplies() => !_closed && !_loading && !_deletingMedia && !_replacingSource &&
+            ReferenceEquals(media, _media) && _sourceStamp == stamp && _sourceReleaseVersion == releaseVersion;
         RetryMissingSourceButton.IsEnabled = false;
         try
         {
             var state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
-            if (_closed || _loading || !ReferenceEquals(media, _media) || _sourceStamp != stamp) return;
+            if (!CheckStillApplies()) return;
             if (state != EditorSourceState.Ready)
             {
                 SetSourceState(state);
                 return;
             }
-            if (!wasUnavailable && !_sourceSuspended) return;
+            bool sourceRecovery = wasUnavailable || _sourceSuspended;
+            if (!sourceRecovery && !_pagePreviewSuspended) return;
             if (wasUnavailable)
             {
                 await MediaInfo.ProbeAsync(path);
                 state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
             }
-            if (_closed || _loading || !ReferenceEquals(media, _media) || _sourceStamp != stamp) return;
-            SetSourceState(state);
+            if (!CheckStillApplies()) return;
+            if (sourceRecovery) SetSourceState(state);
             if (state != EditorSourceState.Ready) return;
-            ReloadPreview();
-            StartWaveforms();
-            if (media != null) _ = LoadKeyframesAsync(media);
+            if (ShouldLoadNativePreview)
+            {
+                bool resuming = _pagePreviewSuspended;
+                ReloadPreview();
+                if (resuming) RenderSoundPreviews();
+            }
+            if (sourceRecovery)
+            {
+                StartWaveforms();
+                if (media != null) _ = LoadKeyframesAsync(media);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
         {
-            if (!_closed && ReferenceEquals(media, _media))
+            if (CheckStillApplies())
             {
                 var state = await Task.Run(() => EditorSource.Check(path, stamp, out _));
-                if (!_closed && !_loading && ReferenceEquals(media, _media) && _sourceStamp == stamp)
+                if (CheckStillApplies())
                     SetSourceState(state == EditorSourceState.Ready ? EditorSourceState.Unreadable : state);
             }
         }
         finally
         {
-            _recheckingSource = false;
             RetryMissingSourceButton.IsEnabled = true;
         }
     }
