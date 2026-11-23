@@ -69,7 +69,7 @@ public partial class EditorView : UserControl
     private bool _scrubbing;
     private bool _loading;
     private bool _uiReady;
-    private bool _initializingPreview;
+    internal Func<IntPtr, IReadOnlyDictionary<string, string>?, MpvPlayer>? PreviewPlayerFactory { get; set; }
     private bool _refreshingEncoders;
     private string? _pickedEncoder;                  // the encoder chosen in the list, or null to keep the original's codec
     private bool _closed;
@@ -601,14 +601,37 @@ public partial class EditorView : UserControl
             QueueNativePreviewRepaint();
             return;
         }
-        if (!EditorSource.CanInitializePreview(_closed, _initializingPreview, _player != null)) return;
-        _initializingPreview = true;
+        if (!_galleryPreviewStaged && _previewInitialization?.Task.IsCompleted != false)
+            await EnsurePreviewInitializedAsync();
+    }
+
+    private Task<bool> EnsurePreviewInitializedAsync()
+    {
+        if (_closed) return Task.FromResult(false);
+        if (_previewInitialization is { Task.IsCompleted: false } current)
+            return current.Task;
+        if (_player != null) return Task.FromResult(true);
+
+        var attempt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _previewInitialization = attempt;
+        _ = InitializePreviewAsync(attempt);
+        return attempt.Task;
+    }
+
+    private async Task InitializePreviewAsync(TaskCompletionSource<bool> attempt)
+    {
         try
         {
             await Video.Created;
-            if (_closed || _player != null) return;
-            _player = new MpvPlayer(Video.Hwnd, _pagePreviewSuspended
-                ? new Dictionary<string, string> { ["force-window"] = "no" } : null);
+            if (_closed)
+            {
+                attempt.TrySetResult(false);
+                return;
+            }
+            IReadOnlyDictionary<string, string>? options = _pagePreviewSuspended
+                ? new Dictionary<string, string> { ["force-window"] = "no" } : null;
+            _player = PreviewPlayerFactory is { } create
+                ? create(Video.Hwnd, options) : new MpvPlayer(Video.Hwnd, options);
             _previewAudio = new PreviewAudio(_player);
             _player.PropertyChanged += OnMpvProperty;
             _player.EventReceived += OnMpvEvent;
@@ -616,13 +639,12 @@ public partial class EditorView : UserControl
         }
         catch (Exception ex)
         {
-            _previewInitialization.TrySetResult(false);
+            attempt.TrySetResult(false);
             Log.Failure(DiagnosticCategory.Editor, "mpv init failed", ex);
             if (!_closed && !_galleryPreviewStaged)
                 ModalDialog.Show(OwnerWindow, "The video preview could not be started:\n\n" + ex.Message, "QuickClip", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        finally { _initializingPreview = false; }
         AttachSourceEvents();
         // VideoHost.Created only completes when the host is first presented.
         // Once libmpv is initialized with that real HWND, hide the idle native
@@ -634,7 +656,7 @@ public partial class EditorView : UserControl
         // Personal clips start with looping off; looping is an explicit per-editor choice.
         LoopToggle.IsChecked = AppProfile.IsPersonal ? false : _settings.Loop;
         _uiReady = true;
-        _previewInitialization.TrySetResult(true);
+        attempt.TrySetResult(true);
 
         if (_pendingFile != null)
         {
@@ -663,6 +685,7 @@ public partial class EditorView : UserControl
         if (!await TryLeaveClipAsync(closing: true)) return false;
         _draftTimer.Stop();
         _closed = true;
+        _previewInitialization?.TrySetResult(false);
         ReleaseFullscreenOverlay();
         _fullscreenControlsTimer.Stop();
         Loaded -= OnLoaded;

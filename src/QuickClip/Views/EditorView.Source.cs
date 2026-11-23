@@ -18,7 +18,7 @@ public partial class EditorView
     private long _previewEntry;
     private DispatcherTimer? _previewProgressTimer;
 
-    private readonly TaskCompletionSource<bool> _previewInitialization = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource<bool>? _previewInitialization;
     private TaskCompletionSource<bool>? _preparedPreview;
     private bool _galleryPreviewStaged;
     private (OverwriteUndo Undo, FileStamp Stamp)? _galleryUndo;
@@ -56,7 +56,8 @@ public partial class EditorView
 
     internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token)
     {
-        if (!await _previewInitialization.Task.WaitAsync(token)) return false;
+        token.ThrowIfCancellationRequested();
+        if (!await EnsurePreviewInitializedAsync().WaitAsync(token)) return false;
         var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _preparedPreview = ready;
         try

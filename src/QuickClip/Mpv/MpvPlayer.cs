@@ -27,11 +27,42 @@ internal sealed class MpvPlayer : IDisposable
     /// <param name="wid">Window to render into, or zero for no embedding.</param>
     /// <param name="overrides">Options applied after the defaults (used by tests for headless playback).</param>
     public MpvPlayer(IntPtr wid, IReadOnlyDictionary<string, string>? overrides = null)
+        : this(wid, overrides, mpv_initialize, mpv_terminate_destroy) { }
+
+    internal MpvPlayer(IntPtr wid, IReadOnlyDictionary<string, string>? overrides,
+        Func<IntPtr, int> initialize, Action<IntPtr> destroyFailedContext)
     {
         _ctx = mpv_create();
         if (_ctx == IntPtr.Zero)
             throw new InvalidOperationException("mpv_create failed.");
 
+        try
+        {
+            _letterboxColor = Configure(wid, overrides);
+            Check(initialize(_ctx), "mpv_initialize");
+
+            Observe("time-pos", MpvFormat.Double);
+            Observe("duration", MpvFormat.Double);
+            Observe("pause", MpvFormat.Flag);
+            Observe("eof-reached", MpvFormat.Flag);
+            Observe("idle-active", MpvFormat.Flag);
+            Observe("osd-dimensions", MpvFormat.None);
+            Observe("video-out-params", MpvFormat.None);
+
+            _eventThread = new Thread(EventLoop) { IsBackground = true, Name = "mpv events" };
+            _eventThread.Start();
+        }
+        catch
+        {
+            var failedContext = _ctx;
+            _ctx = IntPtr.Zero;
+            destroyFailedContext(failedContext);
+            throw;
+        }
+    }
+
+    private string Configure(IntPtr wid, IReadOnlyDictionary<string, string>? overrides)
+    {
         // mpv wants the HWND as an unsigned 32-bit value.
         if (wid != IntPtr.Zero)
             SetOption("wid", ((uint)wid.ToInt64()).ToString(CultureInfo.InvariantCulture));
@@ -57,8 +88,8 @@ internal sealed class MpvPlayer : IDisposable
         // mpv gpu-next owns the native letterbox surface, not WPF.
         // Use the palette's surface color without touching video pixels or exports.
         SetOption("border-background", "color");
-        _letterboxColor = ThemeLetterboxColor(AppSettings.Current);
-        SetOption("background-color", _letterboxColor);
+        var letterboxColor = ThemeLetterboxColor(AppSettings.Current);
+        SetOption("background-color", letterboxColor);
         SetOption("demuxer-max-back-bytes", "200MiB");
         // The volume mixer shows the audio stream under these (by default "<file> - mpv").
         SetOption("audio-client-name", "QuickClip");
@@ -67,18 +98,7 @@ internal sealed class MpvPlayer : IDisposable
             foreach (var (name, value) in overrides)
                 SetOption(name, value);
 
-        Check(mpv_initialize(_ctx), "mpv_initialize");
-
-        Observe("time-pos", MpvFormat.Double);
-        Observe("duration", MpvFormat.Double);
-        Observe("pause", MpvFormat.Flag);
-        Observe("eof-reached", MpvFormat.Flag);
-        Observe("idle-active", MpvFormat.Flag);
-        Observe("osd-dimensions", MpvFormat.None);
-        Observe("video-out-params", MpvFormat.None);
-
-        _eventThread = new Thread(EventLoop) { IsBackground = true, Name = "mpv events" };
-        _eventThread.Start();
+        return letterboxColor;
     }
 
     internal static string ThemeLetterboxColor(AppSettings settings)

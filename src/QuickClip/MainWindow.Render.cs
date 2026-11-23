@@ -35,6 +35,22 @@ public partial class MainWindow
         Log.Event(DiagnosticCategory.Editor, "Draft smoke waiting for Gallery");
         await WaitForAsync(() => Gallery.DraftCardForRender(editorFile) != null, "Gallery did not load the fixture.");
         Log.Event(DiagnosticCategory.Editor, "Draft smoke opening Editor");
+        if (phase == "init-retry")
+        {
+            var editorUnderTest = EditorPage;
+            editorUnderTest.PreviewPlayerFactory = (_, _) => throw new InvalidOperationException("Injected initial mpv creation failure.");
+            try { await OpenGalleryCardAsync(editorFile, null); }
+            finally { editorUnderTest.PreviewPlayerFactory = null; }
+            if (!Gallery.IsVisible || editorUnderTest.PreviewVisibleForRender ||
+                _galleryOpenVisual?.RetryForRender is not { IsVisible: true } retry)
+                throw new InvalidOperationException("Initial mpv failure did not leave Gallery visible with Retry available.");
+            retry.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await _galleryOpenTask!;
+            if (!editorUnderTest.PreviewReadyForRender || !editorUnderTest.IsVisible || editorUnderTest.CurrentFile != editorFile)
+                throw new InvalidOperationException("Gallery Retry did not recover after initial mpv failure.");
+            File.WriteAllText(Path.Combine(dir, "editor-draft-init-retry.txt"), "Passed");
+            return;
+        }
         if (phase == "presentation")
         {
             await WaitForAsync(() => Gallery.DraftCardForRender(editorFile)?.Thumbnail != null,
