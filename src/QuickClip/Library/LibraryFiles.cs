@@ -106,6 +106,50 @@ internal static class LibraryFiles
         throw new IOException("The media file is unreadable or is a reparse point.");
     }
 
+    /// <summary>Volume-GUID path bound to an already opened file identity, independent of SUBST drive mappings.</summary>
+    internal static string StablePath(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || handle.IsClosed) throw new IOException("The verified file handle is unavailable.");
+        var buffer = new StringBuilder(512);
+        uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 1); // VOLUME_NAME_GUID
+        if (length >= buffer.Capacity)
+        {
+            buffer.EnsureCapacity(checked((int)length + 1));
+            length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 1);
+        }
+        if (length == 0 || length >= buffer.Capacity)
+            throw new IOException("Unable to resolve an identity-stable volume path.");
+        return buffer.ToString();
+    }
+
+    /// <summary>Pin a checked physical directory against rename or redirection during publication/playback.</summary>
+    internal static SafeFileHandle OpenSafeDirectory(string directory)
+    {
+        if (InspectPath(directory, directory: true) != ClipAvailability.Available)
+            throw new IOException("The media directory is unavailable or linked through a reparse point.");
+        const uint FileReadAttributes = 0x80;
+        const uint OpenReparsePointAndBackup = 0x02200000;
+        var handle = CreateFileW(directory, FileReadAttributes, 1, IntPtr.Zero, 3,
+            OpenReparsePointAndBackup, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            throw new IOException("Unable to pin the media directory.");
+        }
+        try
+        {
+            var attributes = File.GetAttributes(handle);
+            if ((attributes & FileAttributes.Directory) == 0 || IsUnavailable(attributes))
+                throw new IOException("Media directory changed during validation.");
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
     public static FileStamp ReadStamp(SafeFileHandle handle)
     {
         var id = NativeIdentity(handle);
@@ -122,9 +166,13 @@ internal static class LibraryFiles
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeFileId { public ulong Volume, Low, High; }
 
-    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
         uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer,
+        uint capacity, uint flags);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -182,8 +182,9 @@ internal sealed record SharedReplayManifest(
         CancellationToken token = default)
     {
         var sources = ResolveSources(path, settings);
-        string input = FormatMpvEdl(sources.Select(source => source.Path).ToArray());
-        return (input, MediaSource.HoldVerifiedReads(sources, token));
+        var verified = MediaSource.HoldVerifiedPaths(sources, token);
+        try { return (FormatMpvEdl(verified.Paths), verified.Reads); }
+        catch { verified.Reads.Dispose(); throw; }
     }
 
     private string FormatMpvEdl(string[] paths)
