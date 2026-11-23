@@ -346,7 +346,8 @@
       },
       "evidence": [
         "Interactive stock release and pinned candidate orchestration with separate controlled/preferred series; owner physical measurement pending. See docs/wave2-performance-protocol.md.",
-        "PR #80 adds process sampler and three-way baseline protocol; original e9bccdc, stable 6de4ad6, combined branch pending measurements."
+        "PR #80 adds process sampler and three-way baseline protocol; original e9bccdc, stable 6de4ad6, combined branch pending measurements.",
+        "Offline HEVC NVENC P2 bitrate A/B completed on a generated reference. The lower target reduced size and lowered PSNR and SSIM. See .local/benchmarks/obs-quickclip-20261123/REPORT.md. Live capture and replay acceptance remain pending."
       ],
       "blocker": null,
       "next_action": null
