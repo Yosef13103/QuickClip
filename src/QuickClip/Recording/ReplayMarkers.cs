@@ -28,6 +28,7 @@ public sealed record ReplaySaveReceipt(string Path, string Game, Guid SessionId,
             ? "Entire display (Desktop Duplication)" : "Entire display (Windows Graphics Capture)"
         : spansEpochs ? "Mixed or unverified sources" : "Unverified source";
     public ReplayVideoOutput? VideoOutput { get; init; }
+    internal bool ShortenedAtSessionStart { get; init; }
     public bool SpansCaptureEpochs => FirstSourceId != LastSourceId;
     public bool? IsShorterThanRequested => ActualVideoDuration is TimeSpan duration ? duration < TimeSpan.FromSeconds(RequestedSeconds) : null;
 }

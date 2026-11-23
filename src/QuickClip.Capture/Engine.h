@@ -129,7 +129,8 @@ namespace qc
         void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0);
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
-            QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t boundedFrameUs = 0);
+            QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
+            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr);
         void Position(QcReplayPosition& position);
         void Stats(int64_t& bytes, double& seconds);
         void Clear();
@@ -167,7 +168,8 @@ namespace qc
             const std::vector<DWORD>& chat, const std::vector<DWORD>& music, const std::vector<DWORD>& desktopSubtract);
         bool Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t requestUs = -1,
-            QcReplayVideo* savedVideo = nullptr);
+            QcReplayVideo* savedVideo = nullptr, int64_t requestedFromUs = -1,
+            bool* shortenedAtSessionStart = nullptr);
         void GetReplayPosition(QcReplayPosition& position);
         void GetStats(QcStats& stats);
         int GetEndpointStatus(QcEndpointStatus* statuses, int capacity) const;

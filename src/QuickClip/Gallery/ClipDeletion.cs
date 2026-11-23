@@ -32,7 +32,8 @@ internal sealed class ClipDeletion
             var ownership = new Dictionary<string, IDisposable>(StringComparer.OrdinalIgnoreCase);
             foreach (string path in batch)
             {
-                if (ClipLibrary.IsMomentsPath(path) || !File.Exists(path)) continue;
+                if (ClipLibrary.IsMomentsPath(path) || ClipLibrary.IsSourcePoolPath(path) ||
+                    !File.Exists(path)) continue;
                 try
                 {
                     if (MediaOwnership.Current.TryMutate(path) is { } lease) ownership.Add(path, lease);

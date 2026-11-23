@@ -1212,16 +1212,32 @@ public partial class GalleryView : UserControl
             Math.Abs(at.Y - start.Y) < SystemParameters.MinimumVerticalDragDistance) return;
         _dragStart = null;
         _dragged = true;
-        // As files, so they can be dropped on a project here or in Explorer, Discord and so on.
         var paths = ClipsFor(item);
-        DragDrop.DoDragDrop((DependencyObject)sender, new DataObject(DataFormats.FileDrop, paths.ToArray()), DragDropEffects.Copy);
+        // Internal project drops retain lossless logical .qclip references.
+        // Never advertise a JSON manifest as a video file to Explorer/Discord.
+        // Creating an external playable file needs explicit Share/Copy/Export;
+        // doing it automatically here would block the mouse for a full encode.
+        var data = new DataObject();
+        data.SetData("QuickClipLogicalClips", paths.ToArray());
+        if (paths.All(path => !SharedReplayManifest.IsManifest(path)))
+            data.SetData(DataFormats.FileDrop, paths.ToArray());
+        else
+            ShowStatus("Shared recordings can be dragged into QuickClip projects. For other apps, use Share or Copy to folder to get a playable video.");
+        DragDrop.DoDragDrop((DependencyObject)sender, data, DragDropEffects.Copy);
     }
 
-    /// <summary>The video files being dragged, or none if it isn't video files.</summary>
-    private static List<string> DraggedClips(DragEventArgs e) =>
-        e.Data.GetData(DataFormats.FileDrop) is string[] files
-            ? files.Where(f => File.Exists(f) && ShellIntegration.Extensions.Contains(Path.GetExtension(f).ToLowerInvariant())).ToList()
+    /// <summary>Native project drag can reference shared logical clips;
+    /// external file drops still require standalone playable media.</summary>
+    private static List<string> DraggedClips(DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent("QuickClipLogicalClips") &&
+            e.Data.GetData("QuickClipLogicalClips") is string[] native)
+            return native.Where(f => File.Exists(f) && ClipLibrary.IsClipFile(f)).ToList();
+        return e.Data.GetData(DataFormats.FileDrop) is string[] files
+            ? files.Where(f => File.Exists(f) &&
+                ShellIntegration.Extensions.Contains(Path.GetExtension(f).ToLowerInvariant())).ToList()
             : [];
+    }
 
     private void Project_DragOver(object sender, DragEventArgs e)
     {

@@ -36,6 +36,10 @@ internal sealed record ClipDetails(DateTimeOffset CapturedAt, string Game, strin
     public Guid? RecordedCollectionId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Guid? RecordingSessionId { get; init; }
+    // Only the original publish receipt supplies this; identity-bound local
+    // metadata keeps Gallery from launching ffprobe for every saved MKV.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public double? RecordedDurationSeconds { get; init; }
     internal QuickClip.Library.LibraryCollection? Collection { get; init; }
     internal QuickClip.Library.LibraryTagDefinition[] TagDefinitions { get; init; } = [];
     // A shared immutable empty value preserves legacy record equality on sidecar round trips.
@@ -58,6 +62,8 @@ internal sealed record ClipDetails(DateTimeOffset CapturedAt, string Game, strin
 
     internal ClipDetails Normalize() => this with
     {
+        RecordedDurationSeconds = RecordedDurationSeconds is > 0 and <= 86_400 and var duration &&
+            double.IsFinite(duration) ? duration : null,
         Tags = (Tags ?? []).OfType<string>().Select(tag => tag.Trim()).Where(IsValidTag)
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxTags).ToArray(),
         InitialAudioMix = InitialAudioMix?.OfType<ClipAudioMixLevel>()
@@ -76,6 +82,9 @@ internal sealed record ClipDetails(DateTimeOffset CapturedAt, string Game, strin
 
     internal ClipDetails ForExport(double start, double end) => this with
     {
+        // The output container determines the new duration. Never carry an
+        // original clip's cached duration into transformed media.
+        RecordedDurationSeconds = null,
         Bookmarks = Bookmarks.Where(mark => mark.Seconds >= start && mark.Seconds < end)
             .Select(mark => mark with { Seconds = mark.Seconds - start }).ToArray(),
     };

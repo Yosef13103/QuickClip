@@ -301,6 +301,23 @@ internal static partial class CaptureEngine
             anchors, anchors.Length, out video, error, error.Length) != 0 ? null : new string(error).TrimEnd('\0');
     }
 
+    /// <summary>Save the minimal decodable MKV source covering a session-relative
+    /// interval. The returned first keyframe may predate fromUs: trim only the
+    /// logical manifest interval, never assume frame-aligned file boundaries.</summary>
+    internal static string? SaveReplayRange(string path, long fromUs, long toUs,
+        string title, ReplayPosition position, out ReplaySpan span, out ReplayVideo video,
+        out bool shortenedAtSessionStart)
+    {
+        if (position.Session == 0 || fromUs < 0 || toUs <= fromUs ||
+            toUs > position.EventUs || Path.GetExtension(path) != ".mkv")
+            throw new ArgumentOutOfRangeException(nameof(fromUs), "Invalid shared source interval.");
+        var error = new char[1024];
+        int status = qc_save_replay_range_with_video(path, fromUs, toUs, title, position.Session,
+            out span, out video, error, error.Length);
+        shortenedAtSessionStart = status == 2;
+        return status != 0 ? null : new string(error).TrimEnd('\0');
+    }
+
     public static Stats GetStats()
     {
         qc_get_stats(out var stats);
@@ -357,6 +374,9 @@ internal static partial class CaptureEngine
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save(string path, int seconds, string title, [Out] char[] error, int errorLength);
     [DllImport(Dll)] private static extern int qc_get_stats(out Stats stats);
     [DllImport(Dll)] private static extern int qc_get_replay_position(out ReplayPosition position);
+    [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_range_with_video(
+        string path, long fromUs, long toUs, string title, long session,
+        out ReplaySpan span, out ReplayVideo video, [Out] char[] error, int errorLength);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_with_video(string path, int seconds, string title,
         long session, long requestUs, out ReplaySpan span, [In, Out] ReplayAnchor[] anchors, int count, out ReplayVideo video,
         [Out] char[] error, int errorLength);

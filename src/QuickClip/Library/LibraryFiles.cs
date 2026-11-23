@@ -13,7 +13,7 @@ internal static class LibraryFiles
 {
     private static readonly HashSet<string> ExcludedNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        ProjectLibrary.FolderName, "Cache", "thumbs", "$Recycle.Bin", "System Volume Information"
+        ProjectLibrary.FolderName, Recording.SharedReplayManifest.PoolFolder, "Cache", "thumbs", "$Recycle.Bin", "System Volume Information"
     };
     private const FileAttributes UnavailableAttributes = FileAttributes.ReparsePoint | FileAttributes.Offline;
     private const FileAttributes SkipAttributes = FileAttributes.Hidden | FileAttributes.System;

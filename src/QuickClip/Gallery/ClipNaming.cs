@@ -11,7 +11,11 @@ internal static partial class ClipNaming
     public static string Stem(string? template, string game, DateTimeOffset capture, string? title)
     {
         template = (template ?? DefaultTemplate).Trim();
-        if (template.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) template = template[..^4];
+        if (template.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+            template.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
+            template = template[..^4];
+        else if (template.EndsWith(".qclip", StringComparison.OrdinalIgnoreCase))
+            template = template[..^6];
         if (string.IsNullOrWhiteSpace(template) || Tokens().Replace(template, "").IndexOfAny(['{', '}']) >= 0)
             throw new ArgumentException("Use {game}, {yyyy-MM-dd}, {HH-mm-ss}, and {custom_title} as tokens.");
 
@@ -62,12 +66,17 @@ internal static partial class ClipNaming
         }
     }
 
-    public static string Publish(string staged, string directory, string stem, string extension)
+    public static string Publish(string staged, string directory, string stem, string extension,
+        Func<bool>? mayPublish = null)
     {
         for (int i = 1; ; i++)
         {
             string destination = Candidate(directory, stem, extension, i);
-            if (Path.Exists(destination)) continue;
+            bool occupied = Path.Exists(destination);
+            // A collision must not carry authorization over to the next name.
+            if (mayPublish?.Invoke() == false)
+                throw new IOException("The recording source changed before the replay could be saved.");
+            if (occupied) continue;
             try
             {
                 File.Move(staged, destination);

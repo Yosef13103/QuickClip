@@ -575,6 +575,38 @@ extern "C"
         return 0;
     }
 
+    // Captures the smallest decodable source containing [fromUs,toUs].
+    // The preceding keyframe may live earlier than fromUs. Callers must use
+    // reported firstUs, never assume packet-accurate trim or source permissions.
+    // Status 2 is success with a late start proven by the initial video packet.
+    __declspec(dllexport) int qc_save_replay_range_with_video(
+        const wchar_t* path, int64_t fromUs, int64_t toUs, const wchar_t* title, int64_t session,
+        QcReplaySpan* span, QcReplayVideo* savedVideo, wchar_t* error, int errorLength)
+    {
+        if (savedVideo) *savedVideo = {};
+        if (!path || !span || fromUs < 0 || toUs <= fromUs || toUs - fromUs > 3'600'000'000LL)
+        {
+            CopyError("Invalid source segment range.", error, errorLength);
+            return 0;
+        }
+        std::shared_lock guard(g_engineLock);
+        QcReplayPosition position{};
+        if (g_engine) g_engine->GetReplayPosition(position);
+        if (!g_engine || position.session != session || g_engine->VideoSourceLost() || toUs > position.eventUs)
+        {
+            CopyError("The source segment is no longer authorized or available.", error, errorLength);
+            return 0;
+        }
+        std::string message;
+        int seconds = static_cast<int>((toUs - fromUs + 999'999) / 1'000'000);
+        bool shortenedAtSessionStart = false;
+        if (g_engine->Save(path, seconds, title ? title : L"", message, span, nullptr, 0, toUs,
+                           savedVideo, fromUs, &shortenedAtSessionStart))
+            return shortenedAtSessionStart ? 2 : 1;
+        CopyError(message, error, errorLength);
+        return 0;
+    }
+
     __declspec(dllexport) int qc_save_replay(const wchar_t* path, int seconds, const wchar_t* title, int64_t session,
         int64_t requestUs, QcReplaySpan* span, QcReplayAnchor* anchors, int count, wchar_t* error, int errorLength)
     {
@@ -615,5 +647,38 @@ extern "C"
             av_packet_free(&entry.packet);
         }
         return !packets.empty();
+    }
+
+    // Hardware-free test of the exact range snapshot path used by shared MKV
+    // source writes. Captures only synthetic video/audio packet headers.
+    __declspec(dllexport) int qc_test_replay_ring_range(
+        const QcTestReplayFrame* frames, int frameCount, int bufferSeconds,
+        int64_t fromUs, int64_t toUs, QcReplaySpan* span, int* streamCounts)
+    {
+        if (!frames || frameCount < 1 || frameCount > 1024 || bufferSeconds < 1 ||
+            fromUs < 0 || toUs <= fromUs || !span || !streamCounts) return 0;
+        qc::PacketRing ring(static_cast<int64_t>(bufferSeconds) * 1'000'000);
+        for (int i = 0; i < frameCount; ++i)
+        {
+            const auto& frame = frames[i];
+            if (frame.clearBefore) ring.Clear();
+            for (int stream = 0; stream < 4; ++stream)
+            {
+                AVPacket* packet = av_packet_alloc();
+                if (!packet) return 0;
+                ring.Push(packet, stream, frame.timeUs,
+                          stream == 0 && frame.key != 0, frame.source);
+            }
+        }
+        std::fill_n(streamCounts, 4, 0);
+        int64_t first = 0;
+        bool shortenedAtSessionStart = false;
+        auto packets = ring.Snapshot(fromUs, toUs, first, span, nullptr, 0, 0, &shortenedAtSessionStart);
+        for (auto& entry : packets)
+        {
+            ++streamCounts[entry.stream];
+            av_packet_free(&entry.packet);
+        }
+        return packets.empty() ? 0 : shortenedAtSessionStart ? 2 : 1;
     }
 }

@@ -1180,6 +1180,11 @@
                         <TextBlock x:Name="RecordingFreeSpace" Style="{StaticResource Hint}" VerticalAlignment="Center" />
                     </DockPanel>
                     <ContentControl x:Name="LibraryDriveUsage" ContentTemplate="{StaticResource DriveUsageTemplate}" />
+                    <StackPanel x:Name="SharedSourceStorage" Margin="0,14,0,0" Visibility="Collapsed">
+                        <TextBlock Text="Shared recording storage" FontWeight="SemiBold" />
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                   Text="Overlapping clips share original MKV files. Deleting a clip keeps its sources. Export a standalone video before copying a clip outside its recording folder for use after a destination change. Shared source cleanup is unavailable." />
+                    </StackPanel>
                     <StackPanel x:Name="LibraryOptions" Margin="0,16,0,0">
                         <TextBlock Text="Additional Gallery sources" FontWeight="SemiBold" />
                         <TextBlock Text="These folders stay visible in Gallery. New recordings go to the location above." Style="{StaticResource Hint}" />

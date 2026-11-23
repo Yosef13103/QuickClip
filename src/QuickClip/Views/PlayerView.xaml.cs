@@ -270,7 +270,17 @@ public partial class PlayerView : UserControl
         _player.Command("stop");
         _audio.ConfigurePlayback(info);
         _player.SetProperty("pause", false);
-        _player.CommandAsync("loadfile", clip.Path, "replace");
+        try
+        {
+            _player.CommandAsync("loadfile",
+                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current.ClipsFolder), "replace");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   ExportException or System.Text.Json.JsonException)
+        {
+            Log.Failure(DiagnosticCategory.Editor, "Cannot read shared clip sources", ex);
+            ShowMessage("A shared clip source is missing, changed or unavailable.");
+        }
         ShowPosition(0);
     }
 

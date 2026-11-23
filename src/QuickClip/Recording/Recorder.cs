@@ -29,6 +29,7 @@ internal sealed partial class Recorder
     private readonly ReplayMarkers _replayMarkers = new();
     private Guid _replaySession;
     private long _replayGeneration;
+    private SharedReplayStore.StartupBoundary? _replayStartup;
     private int _replayBufferSeconds;
     private RecordingVideoOptions? _activeVideoOptions;
     private ImmutableArray<EndpointTrack> _runningEndpointPlan = [];
@@ -162,7 +163,9 @@ internal sealed partial class Recorder
                 Guid session = _replaySession;
                 if (AppProfile.IsPersonal && _poll != null)
                 {
-                    if (IsRunning) CaptureEngine.RestartVideo();
+                    if (IsRunning && !_discordActive) CaptureEngine.RestartVideo();
+                    // A companion restart needs a fresh window observation.
+                    ResetDiscordObservation(stop: true);
                     ReconcilePersonal();
                 }
                 else if (IsRunning && _replaySession == session)
@@ -480,6 +483,7 @@ internal sealed partial class Recorder
             bool splitChat = RecordingPresets.SplitChat(s), splitMusic = RecordingPresets.SplitMusic(s);
             AudioTracks = endpoints?.Count ?? (1 + (splitChat ? 1 : 0) + (splitMusic ? 1 : 0) + (separateMics ? mics.Count : Math.Min(mics.Count, 1)));
 
+            if (companion != null && !_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt)) return;
             Error = CaptureEngine.Start(monitor?.DeviceName ?? "", aspect, captureFps,
                 companion != null || scaled ? w : 0, companion != null || scaled ? h : 0, encoder, VideoKbps,
                 RecordingPresets.AudioKbps, videoOptions.ReplaySeconds, s.CaptureCursor, splitChat, splitMusic, mics, separateMics, endpoints,
@@ -557,10 +561,16 @@ internal sealed partial class Recorder
         Interlocked.Increment(ref _replayGeneration);
         bool stopNative = IsRunning;
         IsRunning = false;
+        if (_discordActive)
+        {
+            _discordEvidence.Revoke();
+            _discordLeaseTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
         _discordActive = false;
         if (stopNative) CaptureEngine.Stop();
         _runningEndpointPlan = [];
         _replaySession = Guid.Empty;
+        _replayStartup = null;
         _activeVideoOptions = null;
         _replayMarkers.Clear();
         (_sessionGame, _sessionGameId, _sessionDisplay, _desktopSource) = (null, null, null, null);
@@ -726,6 +736,7 @@ internal sealed partial class Recorder
             CaptureEngine.ReplayPosition position;
             ReplayMarkers.Candidate[] candidates;
             Guid sessionId;
+            SharedReplayStore.StartupBoundary? startup;
             int gameLookback;
             ReplayDesktopSource? desktopSource;
             string? gameContext;
@@ -734,10 +745,15 @@ internal sealed partial class Recorder
             bool gameTriggered;
             EndpointTrack[] savedEndpointPlan;
             EndpointTrack[] savedEndpointPreferences;
+            bool discordCapture;
+            long? discordEvidence;
             lock (_gate)
             {
+                discordCapture = _discordActive;
+                // Probe renewal can keep capture running, but it cannot extend this save.
+                discordEvidence = discordCapture ? _discordEvidence.VerifiedAt : null;
                 if (!IsRunning || generation != _replayGeneration ||
-                    (AppProfile.IsPersonal && !(_discordActive ? MaySaveDiscord(s) :
+                    (AppProfile.IsPersonal && !(discordCapture ? MaySaveDiscord(AppSettings.Current, discordEvidence) :
                     MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested))) ||
                     CaptureEngine.GetReplayPosition() is not { } active)
                     throw new IOException("The recording session has ended.");
@@ -745,6 +761,10 @@ internal sealed partial class Recorder
                 seconds = requestedSeconds ?? _replayBufferSeconds;
                 position = active;
                 sessionId = _replaySession;
+                if (_replayStartup is { } boundary &&
+                    (boundary.Session != sessionId || boundary.Epoch != active.Source))
+                    _replayStartup = null;
+                startup = _replayStartup;
                 desktopSource = _desktopSource;
                 candidates = _replayMarkers.Snapshot(position, sessionId);
                 gameLookback = requestedSeconds.HasValue ? Math.Min(seconds, _replayBufferSeconds) : seconds;
@@ -773,10 +793,151 @@ internal sealed partial class Recorder
             Directory.CreateDirectory(dir);
             DateTimeOffset requestedAt = DateTimeOffset.Now;
             if (AppProfile.IsPersonal) _ = ClipNaming.Stem(s.ClipFilenameTemplate, folder, requestedAt, null);
-            string stagingPath = staged = ClipNaming.ReserveStagingPath(dir, ".mp4");
+
+            // Personal shared-storage path. No video/audio re-encoding here:
+            // only the previously unpersisted part of the rolling packet ring
+            // is muxed into an immutable MKV. User-facing saves are tiny logical
+            // manifests; Upstream and legacy recordings stay normal media files.
+            bool useSharedReplay = AppProfile.IsPersonal && sessionId != Guid.Empty &&
+                position.Source > 0 && position.FrameUs > 0;
+            bool SourceAuthorized()
+            {
+                lock (_gate)
+                {
+                    var settings = AppSettings.Current;
+                    if (!IsRunning || generation != _replayGeneration ||
+                        _replaySession != sessionId || _discordActive != discordCapture ||
+                        CaptureEngine.GetReplayPosition() is not { } current ||
+                        current.Session != position.Session || current.Source != position.Source)
+                        return false;
+                    return discordCapture ? MaySaveDiscord(settings, discordEvidence) :
+                        MaySaveFromDisplay(settings, _lifecycle.Mode, _captureDisplayIdentity,
+                            ManualDesktopRequested) && !CaptureEngine.VideoSourceLost();
+                }
+            }
+
+            if (useSharedReplay)
+            {
+                long epoch = position.Source;
+                long toUs = position.FrameUs;
+                long fromUs = Math.Max(0, toUs - seconds * 1_000_000L);
+                DateTimeOffset firstTime = requestedAt -
+                    ReplayMarkers.Time(Math.Max(0, position.EventUs - fromUs));
+                ReplaySaveReceipt WriteRange(string partial,
+                    SharedTimelinePlanner.Range range)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string? saveError = CaptureEngine.SaveReplayRange(partial,
+                        range.FirstUs, range.LastUs, mediaTitle, position,
+                        out var savedSpan, out var savedVideo, out bool shortenedAtSessionStart);
+                    if (saveError != null) throw new IOException(saveError);
+                    TimeSpan? actualSegment = savedSpan.DurationUs > 0
+                        ? ReplayMarkers.Time(savedSpan.DurationUs) : null;
+                    return new(partial, folder, sessionId, seconds, actualSegment,
+                        ReplayMarkers.Time(savedSpan.AvailableUs),
+                        ReplayMarkers.Time(savedSpan.FirstUs),
+                        ReplayMarkers.Time(savedSpan.LastUs),
+                        savedSpan.FirstSource, savedSpan.LastSource,
+                        firstTime, [])
+                    {
+                        DesktopSource = desktopSource, GameContext = gameContext,
+                        GameContextId = gameId,
+                        ShortenedAtSessionStart = shortenedAtSessionStart,
+                        VideoOutput = savedVideo.Width > 0 && savedVideo.Height > 0
+                            ? new(savedVideo.Width, savedVideo.Height,
+                                savedVideo.FpsDenominator > 0
+                                    ? (double)savedVideo.FpsNumerator / savedVideo.FpsDenominator
+                                    : null) : null,
+                    };
+                }
+
+                try
+                {
+                    long sharedStarted = Stopwatch.GetTimestamp();
+                    var shared = new SharedReplayStore(s.ClipsFolder,
+                        ReplaySegmentCatalog.Current).Save(
+                        sessionId, epoch, fromUs, toUs, dir,
+                        ClipNaming.Stem(s.ClipFilenameTemplate, folder, firstTime, null),
+                        firstTime, folder, WriteRange, SourceAuthorized, _gate, cancellationToken, startup);
+                    complete = true;
+                    if (shared.ProvenStartup is { } proven)
+                    {
+                        lock (_gate)
+                            if (SourceAuthorized()) _replayStartup = proven;
+                    }
+                    var manifest = shared.Manifest;
+                    // Rebase saved/bookmarked frames against the logical first
+                    // source timestamp, never against slow MKV publication time.
+                    var savedMarkers = candidates
+                        .Where(candidate => candidate.Marker.SourceId == epoch &&
+                            candidate.Marker.AnchorTime >= ReplayMarkers.Time(manifest.FirstUs) &&
+                            candidate.Marker.AnchorTime < ReplayMarkers.Time(manifest.LastUs))
+                        .Select(candidate => new SavedReplayMarker(candidate.Marker,
+                            candidate.Marker.AnchorTime - ReplayMarkers.Time(manifest.FirstUs))).ToArray();
+                    var firstSlice = manifest.Slices[0];
+                    TimeSpan sharedDuration = ReplayMarkers.Time(manifest.LastUs - manifest.FirstUs);
+                    var sharedReceipt = new ReplaySaveReceipt(shared.Path, folder, sessionId,
+                        seconds, sharedDuration, sharedDuration,
+                        ReplayMarkers.Time(manifest.FirstUs),
+                        ReplayMarkers.Time(manifest.LastUs),
+                        epoch, epoch, manifest.CapturedAt, savedMarkers)
+                    {
+                        DesktopSource = desktopSource,
+                        GameContext = gameContext, GameContextId = gameId,
+                        VideoOutput = new(firstSlice.Width, firstSlice.Height, null),
+                    };
+                    ClipDetailsStore.TryWrite(shared.Path, new ClipDetails(
+                        manifest.CapturedAt, folder)
+                    {
+                        GameId = gameId,
+                        RecordedCollectionId = collectionId,
+                        RecordingSessionId = sessionId,
+                        RecordedDurationSeconds = manifest.Duration,
+                        InitialAudioMix = initialAudioMix,
+                        Bookmarks = savedMarkers.Select(mark =>
+                            new ClipBookmark(mark.Offset.TotalSeconds, mark.Marker.Label ?? "Marker")
+                            { SessionId = mark.Marker.SessionId }).ToArray(),
+                    });
+                    lock (_gate)
+                        if (SourceAuthorized() && CaptureEngine.GetReplayPosition() is { } active)
+                            _replayMarkers.AddSavedClip(position, active,
+                                sessionId, folder, mediaTitle);
+                    if (s.RecordingDiagnostics && generation == _replayGeneration && IsRunning)
+                        Volatile.Write(ref _lastSaveTiming, FormattableString.Invariant(
+                            $"Shared replay save: {shared.NewSources} new source(s), {Fmt.Size(shared.NewBytes)} written, {Stopwatch.GetElapsedTime(sharedStarted).TotalMilliseconds:F0} ms."));
+                    var sharedClip = new SavedClip(shared.Path, folder,
+                        requestedSeconds.HasValue ? (int)Math.Floor(manifest.Duration) : seconds);
+                    Log.Event(DiagnosticCategory.Capture, "Shared replay saved");
+                    try { ClipSaved?.Invoke(sharedClip); }
+                    catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Clip saved notification failed", ex); }
+                    try { ReplaySaved?.Invoke(sharedReceipt); }
+                    catch (Exception ex) { Log.Failure(DiagnosticCategory.Capture, "Replay receipt notification failed", ex); }
+                    return (sharedClip, sharedReceipt);
+                }
+                catch (Microsoft.Data.Sqlite.SqliteException ex) when (!complete)
+                {
+                    // The source index is an optimization, not permission to
+                    // discard otherwise valid saved footage. Fail back to the
+                    // pre-existing standalone MKV muxer; only database errors
+                    // trigger this path. Lost authorization or missing video
+                    // always fail closed instead.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!SourceAuthorized())
+                        throw new IOException("The recording source changed before the replay could be saved.", ex);
+                    Log.Essential(DiagnosticCategory.Library,
+                        "Shared source catalog unavailable; using standalone MKV save", ex);
+                }
+            }
+
+            // Preserve the original encoded Personal replay as Matroska; MP4 is
+            // a deliberate export/share format, not a capture-time transcode.
+            string extension = ReplayOriginalFormat.Extension(AppProfile.IsPersonal);
+            string stagingPath = staged = ClipNaming.ReserveStagingPath(dir, extension);
             CaptureEngine.ReplaySpan span = default;
             CaptureEngine.ReplayVideo video = default;
             cancellationToken.ThrowIfCancellationRequested();
+            if (AppProfile.IsPersonal && !SourceAuthorized())
+                throw new IOException("The recording session has ended.");
             long nativeStarted = requestedAtTick.HasValue ? Stopwatch.GetTimestamp() : 0;
             string? error = CaptureEngine.SaveReplay(stagingPath, seconds, mediaTitle, position,
                 requestedSeconds.HasValue, anchors, out span, out video);
@@ -801,22 +962,31 @@ internal sealed partial class Recorder
                 SaveFailed?.Invoke(error);
                 return null;
             }
-            DateTimeOffset? capturedAt = Mp4Info.Read(stagingPath).CaptureTime?.ToLocalTime();
-            DateTimeOffset capture = capturedAt ?? requestedAt;
+            // The native save receipt already contains the encoded timing.
+            // Do not launch FFprobe for every Personal MKV save during gameplay.
+            // The original request clock (not completion time) anchors capture.
+            DateTimeOffset capture = AppProfile.IsPersonal
+                ? requestedAt - ReplayMarkers.Time(Math.Max(0, position.EventUs - span.FirstUs))
+                : requestedAt;
+            DateTimeOffset? capturedAt = AppProfile.IsPersonal
+                ? capture : Mp4Info.Read(stagingPath).CaptureTime?.ToLocalTime();
+            capture = capturedAt ?? capture;
             string stem = AppProfile.IsPersonal ? ClipNaming.Stem(s.ClipFilenameTemplate, folder, capture, null)
                 : $"{folder} {requestedAt:yyyy-MM-dd HH-mm-ss}";
             cancellationToken.ThrowIfCancellationRequested();
             string path;
             lock (_gate)
             {
-                if (AppProfile.IsPersonal && (!IsRunning || _replaySession != sessionId ||
-                    !(_discordActive ? MaySaveDiscord(s) :
-                        MaySaveFromDisplay(s, _lifecycle.Mode, _captureDisplayIdentity, ManualDesktopRequested)) || CaptureEngine.VideoSourceLost()))
-                    throw new IOException("The recording source changed before the replay could be saved.");
-                path = ClipNaming.Publish(stagingPath, dir, stem, ".mp4");
+                path = ClipNaming.Publish(stagingPath, dir, stem, extension, () =>
+                {
+                    bool authorized = !AppProfile.IsPersonal || SourceAuthorized() &&
+                        (!useSharedReplay || span.FirstSource == position.Source && span.LastSource == position.Source);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return authorized;
+                });
             }
             complete = true;
-            TimeSpan? actual = span.DurationUs >= 0 ? ReplayMarkers.Time(span.DurationUs) : null;
+            TimeSpan? actual = span.DurationUs > 0 ? ReplayMarkers.Time(span.DurationUs) : null;
             var receipt = new ReplaySaveReceipt(path, folder, sessionId, seconds, actual, ReplayMarkers.Time(span.AvailableUs),
                 ReplayMarkers.Time(span.FirstUs), ReplayMarkers.Time(span.LastUs), span.FirstSource, span.LastSource,
                 capturedAt, ReplayMarkers.Match(candidates, anchors, actual))
@@ -836,6 +1006,7 @@ internal sealed partial class Recorder
                     GameId = gameId,
                     RecordedCollectionId = collectionId,
                     RecordingSessionId = sessionId == Guid.Empty ? null : sessionId,
+                    RecordedDurationSeconds = actual?.TotalSeconds,
                     InitialAudioMix = initialAudioMix,
                     Bookmarks = receipt.Markers.Select(mark => new ClipBookmark(mark.Offset.TotalSeconds, mark.Marker.Label ?? "Marker")
                     { SessionId = mark.Marker.SessionId }).ToArray(),
@@ -846,6 +1017,17 @@ internal sealed partial class Recorder
                 {
                     if (IsRunning && _replaySession == sessionId && CaptureEngine.GetReplayPosition() is { } active)
                         _replayMarkers.AddSavedClip(position, active, sessionId, folder, mediaTitle);
+                }
+            }
+            if (AppProfile.IsPersonal)
+            {
+                try { ReplaySegmentCatalog.Current.Register(receipt); }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not
+                    StackOverflowException and not OperationCanceledException)
+                {
+                    // This optional index must never turn a successfully published
+                    // recording into a failed save, even on schema or disk errors.
+                    Log.Essential(DiagnosticCategory.Library, "Replay segment indexing deferred", ex);
                 }
             }
             int displaySeconds = requestedSeconds.HasValue ? (int)(actual?.TotalSeconds ?? 0) : seconds;
@@ -862,7 +1044,9 @@ internal sealed partial class Recorder
             complete = false;
             throw;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+            Microsoft.Data.Sqlite.SqliteException or InvalidDataException or
+            System.Text.Json.JsonException or ExportException)
         {
             Log.Essential(DiagnosticCategory.Capture, "Saving a clip failed", ex);
             SaveFailed?.Invoke(complete && File.Exists(staged) ? $"{ex.Message} The recording is still at {staged}." : ex.Message);
