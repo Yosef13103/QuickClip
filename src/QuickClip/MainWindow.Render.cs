@@ -191,17 +191,17 @@ public partial class MainWindow
         }
         if (Environment.GetCommandLineArgs().Contains("--editor-lifecycle-smoke-only"))
         {
-            if (string.IsNullOrWhiteSpace(editorFile))
-                throw new ArgumentException("Supply a scratch video at least four seconds long.");
+            if (!AppProfile.IsPersonal || AppProfile.UsesDefaultDataRoot || string.IsNullOrWhiteSpace(editorFile))
+                throw new ArgumentException("Supply a generated video at least four seconds long and an isolated Personal profile.");
             await OpenInEditorAsync(editorFile);
             var editor = EditorPage;
             for (int i = 0; i < 100 && !editor.PreviewReadyForRender; i++) await Task.Delay(100);
             if (!editor.PreviewReadyForRender || editor.PreviewDurationForRender < 4)
                 throw new InvalidOperationException("The scratch video did not load or is too short.");
-            var player = editor.PreviewPlayerForRender;
+            var player = (Mpv.MpvPlayer)editor.PreviewPlayerForRender!;
             var hwnd = editor.PreviewHwndForRender;
             editor.SetTrimForRender(editor.PreviewDurationForRender - .5);
-            editor.SeekForRender(1);
+            editor.SeekForRender(1.237);
             await Task.Delay(500);
             double trim = editor.TrimEndForRender;
             string? originalTheme = AppSettings.Current.Theme;
@@ -210,32 +210,100 @@ public partial class MainWindow
             {
                 foreach (string theme in new[] { "Light", "Dark", "Slate", "Amoled", "Light" })
                 {
-                    ShowSettings();
+                    double position = editor.PositionForRender;
+                    string? entry = player.GetString("playlist/0/id");
                     AppSettings.Current.Theme = theme;
                     ((App)Application.Current).Themes.Apply(Application.Current, AppSettings.Current);
                     await Dispatcher.InvokeAsync(UpdateLayout, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                     // Exercise the documented repeat-Loaded path even when this
                     // specific Windows configuration does not invalidate the template.
                     editor.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent, editor));
-                    await Task.Delay(150);
-                    ShowPage(editor);
-                    await Task.Delay(500);
+                    if (entry == null || player.GetString("playlist/0/id") != entry || !editor.PreviewReadyForRender)
+                        throw new InvalidOperationException("A theme/template reload replaced the active preview.");
+                    if (!await ShowPageAsync(SettingsPage) || editor.PreviewReadyForRender)
+                        throw new InvalidOperationException("Leaving Editor did not suspend its preview.");
+                    for (int i = 0; i < 100 && player.GetString("current-vo") != null; i++) await Task.Delay(25);
+                    if (player.GetString("idle-active") != "yes" || player.GetString("path") != null ||
+                        player.GetString("current-vo") != null)
+                        throw new InvalidOperationException("Inactive Editor retained the file or video output.");
+                    var restore = System.Diagnostics.Stopwatch.StartNew();
+                    if (!await ShowPageAsync(editor)) throw new InvalidOperationException("Could not return to Editor.");
+                    for (int i = 0; i < 100 && !editor.PreviewReadyForRender; i++) await Task.Delay(25);
+                    long restoreMs = restore.ElapsedMilliseconds;
+                    await Task.Delay(100);
                     if (!ReferenceEquals(player, editor.PreviewPlayerForRender) ||
                         hwnd != editor.PreviewHwndForRender || !editor.PreviewReadyForRender ||
-                        editor.TrimEndForRender != trim || Math.Abs(editor.PositionForRender - 1) > .25)
-                        throw new InvalidOperationException("Theme switch changed preview ownership or editing state: " + theme);
+                        editor.TrimEndForRender != trim || editor.PositionForRender != position ||
+                        player.GetDouble("time-pos") != position || player.GetString("pause") != "yes")
+                        throw new InvalidOperationException($"Return changed preview ownership, trim or playhead: {position:R} to {editor.PositionForRender:R}.");
                     if (!editor.SavePreviewForRender(Path.Combine(dir, $"preview-{theme}.png")))
                         throw new InvalidOperationException("mpv could not produce a preview frame: " + theme);
                     editor.PlayForRender();
                     await Task.Delay(450);
                     editor.PlayForRender();
                     await Task.Delay(150);
-                    if (editor.PositionForRender <= 1.1)
+                    if (editor.PositionForRender <= position + .1)
                         throw new InvalidOperationException("Playback did not advance after theme switch: " + theme);
-                    editor.SeekForRender(1);
+                    editor.SeekForRender(1.237);
                     await Task.Delay(450);
-                    results.AppendLine(theme + ": original player, HWND, trim, seek, decoded frame and playback retained.");
+                    results.AppendLine($"{theme}: resumed in {restoreMs} ms with the same player, HWND, trim and playhead.");
                 }
+
+                // An intervening Editor selection cancels an in-flight navigation save.
+                editor.SetTrimForRender(trim - .25);
+                string? activeEntry = player.GetString("playlist/0/id");
+                var leaving = ShowPageAsync(Gallery);
+                if (!await ShowPageAsync(editor) || await leaving || !editor.PreviewReadyForRender ||
+                    player.GetString("playlist/0/id") != activeEntry)
+                    throw new InvalidOperationException("Superseded navigation unloaded the current preview.");
+
+                if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not open Gallery.");
+                var staged = OpenGalleryCardAsync(editorFile, null);
+                if (_galleryStagedEditor != editor) throw new InvalidOperationException("Gallery did not stage the preview.");
+                CancelGalleryOpen();
+                await staged;
+                if (!Gallery.IsVisible || editor.IsVisible || editor.PreviewReadyForRender)
+                    throw new InvalidOperationException("Cancelling a staged preview changed the visible page or left the preview ready.");
+                await OpenGalleryCardAsync(editorFile, null);
+                if (!editor.IsVisible || !editor.PreviewReadyForRender || editor.TrimEndForRender != trim - .25)
+                    throw new InvalidOperationException("Gallery did not resume the same clip and draft.");
+                results.AppendLine("Superseded navigation and cancelled Gallery staging preserved the editor session.");
+
+                string exported = Path.Combine(dir, "preview-export.mp4");
+                var export = editor.ExportDraftForRender(exported);
+                if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not leave during export.");
+                await export;
+                var exportedMedia = await Media.MediaInfo.ProbeAsync(exported);
+                if (exportedMedia.Video == null || Math.Abs(exportedMedia.Duration - (trim - .25)) > .15)
+                    throw new InvalidOperationException("The trimmed export did not complete across navigation.");
+                await OpenGalleryCardAsync(editorFile, null);
+                if (!editor.IsVisible || !editor.PreviewReadyForRender || editor.TrimEndForRender != trim - .25)
+                    throw new InvalidOperationException("Returning after export did not retain the draft.");
+                results.AppendLine("Trimmed export completed across navigation and the draft resumed.");
+
+                // Move only a copy made in the output directory. No system Recycle Bin or user clips.
+                string copy = Path.Combine(dir, "preview-source.mp4");
+                string parked = Path.Combine(dir, "preview-source.parked");
+                File.Copy(editorFile, copy);
+                await editor.OpenAsync(copy);
+                for (int i = 0; i < 100 && !editor.PreviewReadyForRender; i++) await Task.Delay(25);
+                if (!editor.PreviewReadyForRender || !await ShowPageAsync(Gallery))
+                    throw new InvalidOperationException("The copied fixture was not opened and suspended.");
+                for (int i = 0; i < 100 && player.GetString("idle-active") != "yes"; i++) await Task.Delay(25);
+                File.Move(copy, parked);
+                try
+                {
+                    if (!await ShowPageAsync(editor)) throw new InvalidOperationException("Could not show the missing-source editor.");
+                    await editor.ResumePagePreviewAsync();
+                    if (editor.PreviewReadyForRender || editor.MissingSourceOverlay.Visibility != Visibility.Visible)
+                        throw new InvalidOperationException("Returning to a missing source exposed a stale preview.");
+                }
+                finally { File.Move(parked, copy); }
+                await editor.ResumePagePreviewAsync();
+                for (int i = 0; i < 100 && !editor.PreviewReadyForRender; i++) await Task.Delay(25);
+                if (!editor.PreviewReadyForRender || editor.MissingSourceOverlay.Visibility == Visibility.Visible)
+                    throw new InvalidOperationException("The restored source did not recover.");
+                results.AppendLine("Missing-source overlay and restored-source preview verified.");
                 File.WriteAllText(Path.Combine(dir, "editor-lifecycle.txt"), results.ToString());
             }
             finally
@@ -382,7 +450,7 @@ public partial class MainWindow
             pane.MoveForRender(1, 0);
             report.AppendLine($"after moving the second clip first: {string.Join(", ", ProjectLibrary.Load(project.Folder).Clips.Select(Path.GetFileName))}");
             pane.ExportForRender();
-            for (int i = 0; i < 1200 && pane.Exporting; i++) await Task.Delay(100);
+            for (int i = 0; i < 1200 && pane.ExportingForRender; i++) await Task.Delay(100);
             await Task.Delay(3000);
             SaveVisual(Path.Combine(dir, "montage-editor.png"));
             report.AppendLine($"after export: page={(EditorNav.IsChecked == true ? "editor" : "other")} title={Title}");

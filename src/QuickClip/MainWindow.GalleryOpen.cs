@@ -88,7 +88,11 @@ public partial class MainWindow
                 if (ReferenceEquals(_galleryOpenVisual, visual)) _galleryOpenVisual = null;
                 if (editor != null)
                 {
-                    if (!committed) editor.Visibility = Visibility.Collapsed;
+                    if (!committed)
+                    {
+                        editor.SuspendPagePreview();
+                        editor.Visibility = Visibility.Collapsed;
+                    }
                     editor.RenderTransform = Transform.Identity;
                     editor.IsHitTestVisible = true;
                     _galleryStagedEditor = null;
