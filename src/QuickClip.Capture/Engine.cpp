@@ -39,7 +39,17 @@ namespace qc
         std::lock_guard guard(lock_);
         entries_.push_back({ packet, stream, timeUs, key, stream == 0 ? ++sequence_ : 0, source });
         bytes_ += packet->size;
-        if (stream == 0) newestVideoUs_ = std::max(newestVideoUs_, timeUs);
+        if (stream == 0)
+        {
+            newestVideoUs_ = std::max(newestVideoUs_, timeUs);
+            if (source != latestSource_)
+            {
+                latestSource_ = source;
+                sourceFirstKeyUs_ = -1;
+            }
+            // Keep the epoch boundary even after its first keyframe ages out.
+            if (key && sourceFirstKeyUs_ < 0) sourceFirstKeyUs_ = timeUs;
+        }
         // Keep a little more than the window so a keyframe at or before its start is always there.
         int64_t cutoff = newestVideoUs_ - windowUs_ - 2000000;
         while (!entries_.empty() && entries_.front().timeUs < cutoff)
@@ -50,9 +60,10 @@ namespace qc
         }
     }
 
-    void PacketRing::Position(QcReplayPosition& position)
+    void PacketRing::Position(QcReplayPosition& position, int64_t* sourceStartUs)
     {
         std::lock_guard guard(lock_);
+        if (sourceStartUs) *sourceStartUs = -1;
         // A marker represents the latest already encoded picture. Do not attach a new action to a frozen source.
         if (newestVideoUs_ < 0 || position.eventUs - newestVideoUs_ > 250'000) return;
         for (const auto& e : entries_)
@@ -64,22 +75,32 @@ namespace qc
                 position.sequence = it->sequence;
                 position.frameUs = it->timeUs;
                 position.source = it->source;
+                if (sourceStartUs && it->source == latestSource_) *sourceStartUs = sourceFirstKeyUs_;
                 break;
             }
     }
 
     std::vector<PacketRing::Entry> PacketRing::Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
-        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t boundedFrameUs)
+        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t boundedFrameUs,
+        bool* shortenedAtSessionStart, int64_t requiredSource)
     {
         std::lock_guard guard(lock_);
+        if (requiredSource && (requiredSource != latestSource_ || sourceFirstKeyUs_ < 0)) return {};
         if (boundedFrameUs > 0) fromUs = std::max(fromUs, toUs - windowUs_);
         int64_t firstKey = -1, start = -1, firstKeyInRange = -1, latest = -1;
+        bool firstKeyStartsSession = false;
         for (const auto& e : entries_)
         {
-            if (e.stream != 0 || e.timeUs > toUs) continue;
+            if (e.stream != 0 || e.timeUs > toUs || (requiredSource && e.source != requiredSource)) continue;
             latest = std::max(latest, e.timeUs);
             if (!e.key) continue;
-            if (firstKey < 0 || e.timeUs < firstKey) firstKey = e.timeUs;
+            if (firstKey < 0 || e.timeUs < firstKey)
+            {
+                firstKey = e.timeUs;
+                // Only the initial graph's first video packet proves startup.
+                // Packet sequence keeps increasing across eviction and clears.
+                firstKeyStartsSession = e.sequence == 1 && e.source == 1;
+            }
             if (e.timeUs <= fromUs) start = std::max(start, e.timeUs);
             if (e.timeUs >= fromUs && (firstKeyInRange < 0 || e.timeUs < firstKeyInRange)) firstKeyInRange = e.timeUs;
         }
@@ -87,8 +108,13 @@ namespace qc
         else if (start < 0) start = firstKey;
         std::vector<Entry> result;
         startUs = start;
+        if (shortenedAtSessionStart)
+            *shortenedAtSessionStart = fromUs == 0 && start > 0 && start == firstKey && firstKeyStartsSession;
         if (start < 0 || (boundedFrameUs > 0 && latest < fromUs)) return result;
         if (boundedFrameUs > 0) toUs = std::min(toUs, latest + boundedFrameUs);
+        if (requiredSource && std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+            return entry.stream == 0 && entry.timeUs >= start && entry.timeUs <= toUs && entry.source != requiredSource;
+        })) return {};
         std::map<int64_t, int64_t> offsets;
         for (int i = 0; i < count; ++i) offsets.emplace(anchors[i].sequence, -1);
         if (span) *span = { start, start, latest - firstKey, -1, 0, 0 };
@@ -157,6 +183,8 @@ namespace qc
         entries_.clear();
         bytes_ = 0;
         newestVideoUs_ = -1;
+        latestSource_ = 0;
+        sourceFirstKeyUs_ = -1;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1657,12 +1685,17 @@ namespace qc
         }
     }
 
-    void Engine::GetReplayPosition(QcReplayPosition& position)
+    void Engine::GetReplayPosition(QcReplayPosition& position, int64_t* sourceStartUs)
     {
+        // Match the position to the active encoder, including a handoff whose
+        // new encoder has opened but has yet to emit its first packet.
+        std::unique_lock guard(shared_->videoLock, std::defer_lock);
+        if (sourceStartUs) guard.lock();
         position = {};
         position.session = shared_->replaySession;
         position.eventUs = NowUs() - shared_->t0;
-        shared_->ring.Position(position);
+        shared_->ring.Position(position, sourceStartUs);
+        if (sourceStartUs && position.source != shared_->nextSource) *sourceStartUs = -1;
     }
 
     bool Engine::TestStoppedReplayOwnership()
@@ -1738,7 +1771,8 @@ namespace qc
     }
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
-        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo)
+        QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo,
+        int64_t requestedFromUs, bool* shortenedAtSessionStart, int64_t requiredSource, bool roundStartForward)
     {
         if (VideoSourceLost())
         {
@@ -1750,6 +1784,12 @@ namespace qc
         int64_t endUs = NowUs() - shared_->t0;
         const bool bounded = requestUs >= 0;
         if (bounded) endUs = std::min(endUs, requestUs);
+        if (requestedFromUs >= 0 &&
+            (requestUs < 0 || requestedFromUs >= endUs || endUs - requestedFromUs > 3'600'000'000LL))
+        {
+            error = "Invalid source segment time bounds.";
+            return false;
+        }
         int64_t endSample = endUs * SampleRate / 1000000;
         for (int i = 0; i < 50; i++)
         {
@@ -1764,8 +1804,15 @@ namespace qc
             // A size change clears the ring under the same lock. Snapshot matching stream parameters and packets.
             std::scoped_lock guard(shared_->infoLock, shared_->videoLock);
             video = shared_->video;
-            if (video && !VideoSourceLost()) entries = shared_->ring.Snapshot(endUs - static_cast<int64_t>(seconds) * 1000000, endUs, startUs,
-                span, anchors, count, bounded ? 1'000'000 / shared_->fps : 0);
+            if (video && !VideoSourceLost() && (!requiredSource || requiredSource == shared_->nextSource))
+                entries = shared_->ring.Snapshot(
+                    requestedFromUs >= 0 ? requestedFromUs : endUs - static_cast<int64_t>(seconds) * 1000000,
+                    endUs, startUs, span, anchors, count,
+                    // Segment ranges deliberately include the preceding IDR for
+                    // correct decode/seek of the exact logical slice. Ordinary
+                    // bounded Replay requests still begin at the next keyframe.
+                    bounded && (requestedFromUs < 0 || roundStartForward) ? 1'000'000 / shared_->fps : 0,
+                    shortenedAtSessionStart, requiredSource);
         }
         if (entries.empty())
         {
@@ -1776,8 +1823,15 @@ namespace qc
 
         auto freeEntries = [&] { for (auto& e : entries) av_packet_free(&e.packet); };
         std::string utf8 = Narrow(path);
+        // Personal's original source segments use Matroska, preserving the same
+        // compressed H.264/HEVC/AV1 packets and independently named AAC stems.
+        // The muxer comes from the requested file extension; MKV does not
+        // retroactively make a RAM-only replay crash-resilient.
+        const bool matroska = path.size() >= 4 &&
+            _wcsicmp(path.c_str() + path.size() - 4, L".mkv") == 0;
         AVFormatContext* out = nullptr;
-        int ret = avformat_alloc_output_context2(&out, nullptr, "mp4", utf8.c_str());
+        int ret = avformat_alloc_output_context2(&out, nullptr,
+            matroska ? "matroska" : "mp4", utf8.c_str());
         if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); freeEntries(); return false; }
 
         AVStream* vs = avformat_new_stream(out, nullptr);
@@ -1819,7 +1873,7 @@ namespace qc
 
         ret = avio_open(&out->pb, utf8.c_str(), AVIO_FLAG_WRITE);
         AVDictionary* options = nullptr;
-        av_dict_set(&options, "movflags", "+faststart", 0);
+        if (!matroska) av_dict_set(&options, "movflags", "+faststart", 0);
         if (ret >= 0) ret = avformat_write_header(out, &options);
         av_dict_free(&options);
 
@@ -1853,16 +1907,20 @@ namespace qc
         }
         if (span)
         {
-            // The muxer decides the final sample duration. Read the MP4 track header without probing frames.
+            // The muxer decides final duration; probe the saved container
+            // rather than hard-coding MOV, which cannot read Matroska.
             AVFormatContext* saved = nullptr;
-            if (avformat_open_input(&saved, utf8.c_str(), av_find_input_format("mov"), nullptr) >= 0)
+            if (avformat_open_input(&saved, utf8.c_str(), nullptr, nullptr) >= 0)
             {
                 for (unsigned i = 0; i < saved->nb_streams; ++i)
                 {
                     auto* stream = saved->streams[i];
                     if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
-                    if (stream->duration > 0)
+                    if (stream->duration > 0 && stream->duration != AV_NOPTS_VALUE)
                         span->durationUs = av_rescale_q(stream->duration, stream->time_base, AVRational{ 1, 1'000'000 });
+                    else if (saved->duration > 0 && saved->duration != AV_NOPTS_VALUE)
+                        // Matroska may provide only container duration. AVFormatContext.duration is already in microseconds.
+                        span->durationUs = saved->duration;
                     if (savedVideo)
                         *savedVideo = { stream->codecpar->width, stream->codecpar->height,
                             stream->avg_frame_rate.num, stream->avg_frame_rate.den };

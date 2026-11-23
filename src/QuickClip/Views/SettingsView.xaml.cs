@@ -38,6 +38,7 @@ public partial class SettingsView : UserControl
         SettingsSections.Visibility = AppProfile.IsPersonal ? Visibility.Visible : Visibility.Collapsed;
         SectionsColumn.Width = AppProfile.IsPersonal ? new GridLength(176) : new GridLength(0);
         LibraryOptions.Visibility = AppProfile.IsPersonal ? Visibility.Visible : Visibility.Collapsed;
+        SharedSourceStorage.Visibility = AppProfile.IsPersonal ? Visibility.Visible : Visibility.Collapsed;
         if (AppProfile.IsPersonal)
         {
             SettingsContent.MaxWidth = 920;
@@ -764,7 +765,9 @@ public partial class SettingsView : UserControl
             var capture = new DateTimeOffset(2023, 8, 4, 6, 44, 24, TimeSpan.Zero);
             string named = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, "Last round");
             string unnamed = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, null);
-            FilenamePreview.Text = $"{named}.mp4\n{unnamed}.mp4";
+            string extension = AppProfile.IsPersonal
+                ? SharedReplayManifest.Extension : ReplayOriginalFormat.Extension(false);
+            FilenamePreview.Text = $"{named}{extension}\n{unnamed}{extension}";
         }
         catch (ArgumentException ex) { FilenamePreview.Text = ex.Message; }
     }

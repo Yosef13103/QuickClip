@@ -710,6 +710,7 @@ public partial class EditorView : UserControl
             player.PreviewReadyOrFailed -= OnMpvPreviewReadyOrFailed;
             await Task.Run(player.Dispose);
         }
+        ReleaseSharedPreview();
         foreach (var file in _stalePreviews.Concat(_tracks.Select(t => t.PreviewFile).OfType<string>())) TryDelete(file);
         return true;
     }
@@ -1789,8 +1790,14 @@ public partial class EditorView : UserControl
 
     private void RefreshFormatList()
     {
-        object? current = (FormatCombo.SelectedItem as Choice)?.Value ?? _settings.Format;
         string srcExt = _media != null ? Path.GetExtension(_media.Path).ToLowerInvariant() : "";
+        if (srcExt == Recording.SharedReplayManifest.Extension) srcExt = ".mp4";
+        object? current = (FormatCombo.SelectedItem as Choice)?.Value ?? _settings.Format;
+        // Fresh MKV originals export as an MP4 by default. An explicit
+        // subsequent "Same as source" choice still allows MKV export.
+        if (AppProfile.IsPersonal && srcExt == ".mkv" &&
+            Equals(current, "source") && _settings.Format == "source")
+            current = "mp4";
         var items = new List<Choice> { new(srcExt.Length > 0 ? $"Same as source ({srcExt})" : "Same as source", "source") };
         items.AddRange(Containers.Choices.Select(c => new Choice(c.Label, c.Key)));
         FormatCombo.ItemsSource = items;
@@ -1867,6 +1874,8 @@ public partial class EditorView : UserControl
     {
         bool hasVideo = _media?.Video != null;
         string srcExt = _media != null ? Path.GetExtension(_media.Path) : ".mp4";
+        if (Recording.SharedReplayManifest.IsManifest(_media?.Path ?? ""))
+            srcExt = ".mp4";
         string key = forOverwrite ? "source" : (FormatCombo.SelectedItem as Choice)?.Value as string ?? "source";
         if (key == "source") return Containers.ForExtension(srcExt, hasVideo);
         return Containers.Choices.FirstOrDefault(c => c.Key == key) ?? Containers.Mp4;
@@ -1941,8 +1950,15 @@ public partial class EditorView : UserControl
         CropCheck.IsEnabled = hasVideo && !busy;
         CropPanel.IsEnabled = _crop.Enabled && !busy;
         ExportButton.IsEnabled = _media != null && !busy;
+        bool isMkvOriginal = AppProfile.IsPersonal && _media != null &&
+            Path.GetExtension(_media.Path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
+        RemuxMp4Button.Visibility = Show(isMkvOriginal);
+        RemuxMp4Button.IsEnabled = isMkvOriginal && !busy;
         ShareSelectionButton.IsEnabled = ShareSelectionOptionsButton.IsEnabled = hasVideo && !busy;
-        SaveOverButton.IsEnabled = _media != null && !busy;
+        // A virtual shared source must never be overwritten with encoded bytes
+        // under the .qclip extension. Use Export As New to get an independent MP4.
+        SaveOverButton.IsEnabled = _media != null && !busy &&
+            !Recording.SharedReplayManifest.IsManifest(_media.Path);
         DeleteMediaButton.IsEnabled = _media != null && !busy && !_deletingMedia;
         FavoriteButton.IsEnabled = _media != null && !busy && !_deletingMedia;
         MetadataEditor.IsEnabled = !busy;
@@ -2099,6 +2115,52 @@ public partial class EditorView : UserControl
         return request with { EncoderId = chosenEncoder.Length > 0 ? chosenEncoder : SameCodecEncoder(container) };
     }
 
+    private async void RemuxMp4_Click(object sender, RoutedEventArgs e)
+    {
+        if (_media == null || _exportCts != null || _deletingMedia || !SourceReady) return;
+        string source = _media.Path;
+        if (!Path.GetExtension(source).Equals(".mkv", StringComparison.OrdinalIgnoreCase) ||
+            !VerifySource(source) || !EditorSource.MatchesLoadedPreview(CurrentFile, source)) return;
+        string directory = Path.GetDirectoryName(source)!;
+        try
+        {
+            var dialog = new SaveFileDialog
+            {
+                Title = "Remux original MKV to MP4 (no edits or re-encoding)",
+                InitialDirectory = directory,
+                FileName = Path.GetFileName(ClipNaming.AvailablePath(directory,
+                    Path.GetFileNameWithoutExtension(source), ".mp4")),
+                Filter = "MP4 video|*.mp4", DefaultExt = ".mp4",
+                AddExtension = true, OverwritePrompt = false,
+            };
+            if (dialog.ShowDialog(OwnerWindow) != true) return;
+            if (File.Exists(dialog.FileName))
+                throw new ExportException("The MP4 destination already exists. Choose a new filename; remux never overwrites files.");
+            if (!VerifySource(source)) throw new ExportException("The original clip changed.");
+            var (_, completion) = MediaRemux.Submit(source, dialog.FileName, CurrentClipDetails());
+            StatusText.Text = "Remuxing original MKV without re-encoding. Follow progress in Media jobs.";
+            var result = await completion;
+            if (result.State == MediaJobState.Completed)
+            {
+                _lastExport = result.Output;
+                RevealButton.Visibility = Visibility.Visible;
+                StatusText.Text = "Remuxed " + Path.GetFileName(result.Output) + " to MP4 without re-encoding.";
+            }
+            else if (result.State == MediaJobState.Cancelled) StatusText.Text = "Remux cancelled.";
+            else throw new ExportException(result.Message ?? "Remux failed; the original MKV was preserved.");
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = "Remux cancelled; the original MKV is unchanged.";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        {
+            StatusText.Text = "MP4 remux failed; the source was preserved.";
+            Log.Failure(DiagnosticCategory.Editor, "MP4 remux failed", ex);
+            ModalDialog.Show(OwnerWindow, ex.Message, "Remux MKV to MP4", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private async void ExportNew_Click(object sender, RoutedEventArgs e)
     {
         if (_media == null || _exportCts != null || _deletingMedia) return;
@@ -2156,7 +2218,8 @@ public partial class EditorView : UserControl
 
     private async void SaveOver_Click(object sender, RoutedEventArgs e)
     {
-        if (_media == null || _exportCts != null || _deletingMedia) return;
+        if (_media == null || _exportCts != null || _deletingMedia ||
+            Recording.SharedReplayManifest.IsManifest(_media.Path)) return;
         if (!VerifySource(_media.Path) || !SourceReady) return;
         string original = _media.Path;
         var container = CurrentContainer(forOverwrite: true);

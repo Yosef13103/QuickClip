@@ -19,7 +19,15 @@ internal sealed partial class LibraryIndex
         if (legacyDetailsDirectory != null && !Path.IsPathFullyQualified(legacyDetailsDirectory))
             throw new ArgumentException("Use an absolute metadata directory.", nameof(legacyDetailsDirectory));
         _legacyDetails = legacyDetailsDirectory;
-        _readHeader = readHeader ?? Mp4Info.Read;
+        _readHeader = readHeader ?? ReadDefaultHeader;
+    }
+
+    private static ClipHeader ReadDefaultHeader(string path)
+    {
+        if (!AppProfile.IsPersonal || !Recording.SharedReplayManifest.IsManifest(path))
+            return Mp4Info.Read(path);
+        var manifest = Recording.SharedReplayManifest.Read(path);
+        return new(manifest.Duration, manifest.CapturedAt);
     }
 
     public static LibraryIndex ForCurrentProfile()
@@ -221,7 +229,8 @@ internal sealed partial class LibraryIndex
                             ? null : LegacyLibraryMetadata.Read(_legacyDetails, path, stamp);
                         seen[key] = new(path, stamp, header, legacy);
                     }
-                    catch (Exception ex) when (LibraryFiles.IsAccessError(ex))
+                    catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
+                        ex is InvalidDataException or System.Text.Json.JsonException or NotSupportedException)
                     {
                         unreadable.Add(key);
                         complete = false;

@@ -105,6 +105,27 @@ internal sealed class MediaInfo
 
     public static async Task<MediaInfo> ProbeAsync(string path, CancellationToken ct = default, bool localOnly = false)
     {
+        if (AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path))
+        {
+            var manifest = Recording.SharedReplayManifest.Read(path);
+            string[] files = manifest.ResolveSources(path, AppSettings.Current).Select(source => source.Path).ToArray();
+            if (files.Length == 0) throw new InvalidDataException("Shared clip has no source media.");
+            var physical = await ProbeAsync(files[0], ct, localOnly: true);
+            var virtualMedia = new MediaInfo
+            {
+                Path = path,
+                Duration = manifest.Duration,
+                FormatName = "QuickClip shared timeline",
+                // Conservative source-size estimate for file-size targeting and
+                // disk checks; the tiny manifest itself is not the video's size.
+                Size = files.Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Sum(file => new FileInfo(file).Length),
+                EmbeddedCreationTime = manifest.CapturedAt,
+                Video = physical.Video,
+            };
+            virtualMedia.Audio.AddRange(physical.Audio);
+            return virtualMedia;
+        }
         if (Deps.FFprobe == null) throw new InvalidOperationException("ffprobe.exe was not found.");
         var (code, stdout, stderr) = await Proc.RunAsync(Deps.FFprobe,
             ["-v", "error", "-print_format", "json", "-show_format", "-show_streams",
@@ -207,7 +228,10 @@ internal sealed class MediaInfo
     /// <summary>When the video's keyframes are, from the start of the file, in order: a copy can only start on one.</summary>
     public static async Task<List<double>> KeyframesAsync(MediaInfo media, CancellationToken ct = default)
     {
-        if (Deps.FFprobe == null || media.Video == null) return [];
+        // A virtual .qclip has no physical keyframe table. It is precisely
+        // sliced and normalized by SharedReplayExporter on explicit export.
+        if (Deps.FFprobe == null || media.Video == null ||
+            Recording.SharedReplayManifest.IsManifest(media.Path)) return [];
         var (code, stdout, stderr) = await Proc.RunAsync(Deps.FFprobe,
         [
             "-v", "error", "-select_streams", media.Video.Index.ToString(CultureInfo.InvariantCulture),

@@ -135,8 +135,9 @@ namespace qc
         void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0);
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
-            QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t boundedFrameUs = 0);
-        void Position(QcReplayPosition& position);
+            QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
+            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0);
+        void Position(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void Stats(int64_t& bytes, double& seconds);
         bool TryMemoryStats(QcReplayMemoryStats& stats);
         void Clear();
@@ -147,6 +148,8 @@ namespace qc
         int64_t bytes_ = 0;
         int64_t windowUs_;
         int64_t newestVideoUs_ = -1;
+        int64_t latestSource_ = 0;
+        int64_t sourceFirstKeyUs_ = -1;
         int64_t sequence_ = 0; // keep increasing even when incompatible video clears the ring
     };
 
@@ -174,8 +177,9 @@ namespace qc
             const std::vector<DWORD>& chat, const std::vector<DWORD>& music, const std::vector<DWORD>& desktopSubtract);
         bool Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t requestUs = -1,
-            QcReplayVideo* savedVideo = nullptr);
-        void GetReplayPosition(QcReplayPosition& position);
+            QcReplayVideo* savedVideo = nullptr, int64_t requestedFromUs = -1,
+            bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0, bool roundStartForward = false);
+        void GetReplayPosition(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void GetStats(QcStats& stats);
         bool TryReplayMemoryStats(QcReplayMemoryStats& stats);
         int GetEndpointStatus(QcEndpointStatus* statuses, int capacity) const;

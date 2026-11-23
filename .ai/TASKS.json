@@ -573,7 +573,10 @@
         "Owner explicitly deferred W2-D. Combined integration initiated, not accepted.",
         "Draft #88 continues integrated review. Strict Release Personal 881 passed / 22 skipped; Upstream 74 passed / 14 skipped. Generated-media WPF and opt-in theme/HUD checks passed.",
         "Owner footage failed overlay exclusion (black rectangles). Candidate retires affinity and requires ordinary recorded-overlay consent for legacy affected overlays. Cross-process input, capture, matched benchmarks and the installed updater on this candidate require separate evidence.",
-        "docs/wave2-owner-followup-2.md#final-stabilization-candidate-in-draft-88"
+        "docs/wave2-owner-followup-2.md#final-stabilization-candidate-in-draft-88",
+        "Isolated replay integration from aa1d676 combines shared saves, Discord publication expiry, pinned sources and the Matroska duration fallback. Candidate-specific local results and remaining hardware and rollback gates are in .quickclip-local/agent/evidence/replay-integration/.",
+        "Replay safety follow-up from 383f23e serializes source publication, bounds dense plans with a standalone fallback, verifies original pools across retained Gallery roots, and restricts each save to its current source epoch. Local evidence and pending owner checks are in .quickclip-local/agent/evidence/replay-safety-followup/REPORT.md on the follow-up checkout.",
+        "The isolated Wave B foundation combines the performance and replay-safety changes, with an Editor startup retry and shared playback bound to the verified playlist entry. Candidate validation and remaining gates are recorded in .quickclip-local/agent/evidence/foundation-compose/."
       ],
       "blocker": null,
       "next_action": "Review #88 and run supervised acceptance at the pinned draft head."

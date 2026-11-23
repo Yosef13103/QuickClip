@@ -3,6 +3,7 @@ using System.Windows.Threading;
 using QuickClip.Gallery;
 using QuickClip.Library;
 using QuickClip.Media;
+using QuickClip.Recording;
 
 namespace QuickClip.Views;
 
@@ -16,6 +17,7 @@ public partial class EditorView
     private bool _pagePreviewSuspended;
     private bool _previewReady, _probingSource;
     private long _previewEntry;
+    private (string Input, IDisposable Sources)? _sharedPreview;
     private DispatcherTimer? _previewProgressTimer;
 
     private TaskCompletionSource<bool>? _previewInitialization;
@@ -80,7 +82,16 @@ public partial class EditorView
         var source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
         return source == EditorSourceState.Ready && !token.IsCancellationRequested && Ready() &&
             release == _sourceReleaseVersion && stamp == _sourceStamp &&
-            EditorSource.MatchesPreparedFrame(entry, _previewEntry, _player?.GetString("path"), path);
+            entry == _previewEntry && MatchesNativePreview(entry, path);
+    }
+
+    private bool MatchesNativePreview(long entry, string path)
+    {
+        if (_player is not { } player || !long.TryParse(player.GetString("playlist/0/id"), out long actualEntry))
+            return false;
+        // The playlist retains the verified EDL input even if the demuxer's path differs.
+        return EditorSource.MatchesPreparedFrame(entry, actualEntry,
+            player.GetString(_sharedPreview == null ? "path" : "playlist/0/filename"), path, _sharedPreview?.Input);
     }
 
     private void ShowPreviewLoading()
@@ -108,17 +119,31 @@ public partial class EditorView
 
     private void LoadNativePreview(string path)
     {
+        ReleaseSharedPreview();
         _previewEntry = 0;
+        string unavailable = "Preview not available for this file";
         // loadfile enqueues opening the media. The playlist entry is available even while
         // demuxing; its ID distinguishes successive loads of the same filename.
-        if (_player?.Command("loadfile", path, "replace") == true &&
-            long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry))
+        try
         {
-            _childWindowTimer.Start();
-            return;
+            if (SharedReplayManifest.IsManifest(path))
+                _sharedPreview = SharedReplayManifest.Read(path).OpenMpvEdl(path, AppSettings.Current);
+            string playable = _sharedPreview?.Input ?? path;
+            if (_player?.Command("loadfile", playable, "replace") == true &&
+                long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry) && _previewEntry > 0)
+            {
+                _childWindowTimer.Start();
+                return;
+            }
         }
-        HidePreviewProgress();
-        EmptySourceHint.Text = "Preview not available for this file";
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   System.Text.Json.JsonException or ExportException)
+        {
+            Log.Failure(DiagnosticCategory.Editor, "Shared replay preview unavailable", ex);
+            if (ex is SharedReplayManifest.SourcePoolUnavailableException) unavailable = ex.Message;
+        }
+        StopNativePreview();
+        EmptySourceHint.Text = unavailable;
         _preparedPreview?.TrySetResult(false);
     }
 
@@ -131,23 +156,22 @@ public partial class EditorView
             HidePreviewProgress();
             // The wrapper emits success on the first PLAYBACK_RESTART after FILE_LOADED
             // for this entry. For video, also require an active output configuration.
-            if (error < 0 || _media.Video != null && _player?.GetDouble("video-out-params/w") is not > 0)
+            bool hasVideoOutput = _media.Video == null || _player?.GetDouble("video-out-params/w") is > 0;
+            if (error < 0 || !hasVideoOutput || !MatchesNativePreview(entryId, _media.Path))
             {
-                _previewReady = false;
-                _previewEntry = 0;
-                PlayButton.IsEnabled = false;
-                Video.Visibility = Visibility.Hidden;
+                StopNativePreview();
                 EmptySourceHint.Visibility = Visibility.Visible;
                 EmptySourceHint.Text = "Preview not available for this file";
                 _preparedPreview?.TrySetResult(false);
                 if (error < 0)
                     Log.Event(DiagnosticCategory.Editor, "mpv playback ended with an error", DiagnosticSeverity.Error, error);
-                else
+                else if (!hasVideoOutput)
                     Log.Event(DiagnosticCategory.Editor, "mpv preview has no active video output", DiagnosticSeverity.Error);
+                else
+                    Log.Event(DiagnosticCategory.Editor, "mpv preview does not match the requested clip", DiagnosticSeverity.Error);
                 return;
             }
 
-            if (!EditorSource.MatchesLoadedPreview(_player?.GetString("path"), _media.Path)) return;
             _previewReady = true;
             _preparedPreview?.TrySetResult(true);
             _idle = false;
@@ -313,6 +337,13 @@ public partial class EditorView
         // playback restart verifies that the requested current clip is ready.
         Video.Visibility = Visibility.Hidden;
         _player?.Command("stop");
+        ReleaseSharedPreview();
+    }
+
+    private void ReleaseSharedPreview()
+    {
+        _sharedPreview?.Sources.Dispose();
+        _sharedPreview = null;
     }
 
     private void ClearNativePreview()

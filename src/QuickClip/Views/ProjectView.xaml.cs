@@ -267,7 +267,17 @@ public partial class ProjectView : UserControl
         _player.SetProperty("aid", aid);
         _player.SetProperty("start", offset > 0.01 ? Fmt.Num(offset) : "none");
         _player.SetProperty("pause", !play);
-        _player.CommandAsync("loadfile", clip.Path, "replace");
+        try
+        {
+            _player.CommandAsync("loadfile",
+                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current), "replace");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   System.Text.Json.JsonException)
+        {
+            _player.Command("stop");
+            Log.Failure(DiagnosticCategory.Editor, "Shared montage source unavailable", ex);
+        }
         _mpvTimePos = offset;
         ShowPosition();
         for (int i = 0; i < _clips.Count; i++) _clips[i].IsCurrent = i == index;
@@ -554,26 +564,51 @@ public partial class ProjectView : UserControl
         try
         {
             var sources = clips.Select(clip => clip.Path).Concat(music == null ? [] : new[] { music.Path })
-                .Distinct(StringComparer.OrdinalIgnoreCase).Select(MediaSource.Capture).ToArray();
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .SelectMany(path => MediaProcessing.Sources(path, null))
+                .DistinctBy(source => source.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             string output = Path.Combine(project.ExportsFolder, $"{project.Name} {DateTime.Now:yyyy-MM-dd HH-mm-ss-fff}.mp4");
             var submission = MediaJobs.Current.Submit(new(Path.GetFileName(output), false, sources, output,
                 async (job, ct) =>
                 {
-                    var encoder = Montage.ChooseEncoder(await VideoEncoders.GetAvailableAsync().WaitAsync(ct));
-                    MediaProcessing.RequireSafeDirectory(project.ExportsFolder);
-                    Directory.CreateDirectory(project.ExportsFolder);
-                    MediaProcessing.CheckFreeSpace(project.ExportsFolder, clips.Sum(clip => clip.Size));
-                    return await MediaProcessing.PublishAsync(output, ".mp4", null,
-                        staging => job.EncodeAsync(encoder.Id, async () =>
+                    var temporary = new List<Recording.SharedReplayMaterializer>();
+                    try
+                    {
+                        var normalized = new List<MediaInfo>(clips.Count);
+                        foreach (var clip in clips)
                         {
-                            await Montage.ExportAsync(clips, music, encoder, staging,
-                                new ProgressCallback<double>(p => job.Progress(1, p)), ct);
-                            job.Validating();
-                            var result = await MediaInfo.ProbeAsync(staging, ct, localOnly: true);
-                            if (result.Video == null || Math.Abs(result.Duration - clips.Sum(clip => clip.Duration)) > 0.5)
-                                throw new ExportException("The staged montage did not match the selected clips.");
-                            return true;
-                        }, ct), ct);
+                            ct.ThrowIfCancellationRequested();
+                            if (!Recording.SharedReplayManifest.IsManifest(clip.Path))
+                            {
+                                normalized.Add(clip);
+                                continue;
+                            }
+                            var physical = await Recording.SharedReplayMaterializer.PrepareAsync(
+                                clip.Path, job: null, ct);
+                            temporary.Add(physical);
+                            normalized.Add(await MediaInfo.ProbeAsync(physical.Path, ct, localOnly: true));
+                        }
+                        var encoder = Montage.ChooseEncoder(await VideoEncoders.GetAvailableAsync().WaitAsync(ct));
+                        MediaProcessing.RequireSafeDirectory(project.ExportsFolder);
+                        Directory.CreateDirectory(project.ExportsFolder);
+                        MediaProcessing.CheckFreeSpace(project.ExportsFolder, normalized.Sum(clip => clip.Size));
+                        return await MediaProcessing.PublishAsync(output, ".mp4", null,
+                            staging => job.EncodeAsync(encoder.Id, async () =>
+                            {
+                                await Montage.ExportAsync(normalized, music, encoder, staging,
+                                    new ProgressCallback<double>(p => job.Progress(1, p)), ct);
+                                job.Validating();
+                                var result = await MediaInfo.ProbeAsync(staging, ct, localOnly: true);
+                                if (result.Video == null ||
+                                    Math.Abs(result.Duration - normalized.Sum(clip => clip.Duration)) > 0.5)
+                                    throw new ExportException("The staged montage did not match the selected clips.");
+                                return true;
+                            }, ct), ct);
+                    }
+                    finally
+                    {
+                        foreach (var temp in temporary) temp.Dispose();
+                    }
                 }));
             _lastExportJob = submission.Id;
             var result = await submission.Completion;

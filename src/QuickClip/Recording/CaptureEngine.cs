@@ -296,6 +296,9 @@ internal static partial class CaptureEngine
     internal static ReplayPosition? GetReplayPosition() =>
         qc_get_replay_position(out var position) != 0 ? position : null;
 
+    internal static ReplayPosition? GetReplayEpochPosition(out long sourceStartUs) =>
+        qc_get_replay_epoch_position(out var position, out sourceStartUs) != 0 ? position : null;
+
     internal static string? SaveReplay(string path, int seconds, string title, ReplayPosition position, bool bounded,
         ReplayAnchor[] anchors, out ReplaySpan span) =>
         SaveReplay(path, seconds, title, position, bounded, anchors, out span, out _);
@@ -306,6 +309,24 @@ internal static partial class CaptureEngine
         var error = new char[1024];
         return qc_save_replay_with_video(path, seconds, title, position.Session, bounded ? position.EventUs : -1, out span,
             anchors, anchors.Length, out video, error, error.Length) != 0 ? null : new string(error).TrimEnd('\0');
+    }
+
+    /// <summary>Save the minimal decodable MKV source covering a session-relative
+    /// interval. The returned first keyframe may predate fromUs: trim only the
+    /// logical manifest interval, never assume frame-aligned file boundaries.</summary>
+    internal static string? SaveReplayRange(string path, long fromUs, long toUs,
+        string title, ReplayPosition position, out ReplaySpan span, out ReplayVideo video,
+        out bool shortenedAtSessionStart, ReplayAnchor[]? standaloneAnchors = null)
+    {
+        if (position.Session == 0 || position.Source <= 0 || fromUs < 0 || toUs <= fromUs ||
+            toUs > position.EventUs || Path.GetExtension(path) != ".mkv")
+            throw new ArgumentOutOfRangeException(nameof(fromUs), "Invalid shared source interval.");
+        var error = new char[1024];
+        int status = qc_save_replay_epoch_range_with_video(path, fromUs, toUs, title, position.Session, position.Source,
+            out span, out video, standaloneAnchors, standaloneAnchors?.Length ?? 0,
+            standaloneAnchors == null ? 0 : 1, error, error.Length);
+        shortenedAtSessionStart = status == 2;
+        return status != 0 ? null : new string(error).TrimEnd('\0');
     }
 
     public static Stats GetStats()
@@ -371,6 +392,11 @@ internal static partial class CaptureEngine
     [DllImport(Dll)] private static extern int qc_get_stats(out Stats stats);
     [DllImport(Dll)] private static extern int qc_try_get_replay_memory_stats(out ReplayMemoryStats stats);
     [DllImport(Dll)] private static extern int qc_get_replay_position(out ReplayPosition position);
+    [DllImport(Dll)] private static extern int qc_get_replay_epoch_position(out ReplayPosition position, out long sourceStartUs);
+    [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_epoch_range_with_video(
+        string path, long fromUs, long toUs, string title, long session, long source,
+        out ReplaySpan span, out ReplayVideo video, [In, Out] ReplayAnchor[]? anchors, int count, int roundStartForward,
+        [Out] char[] error, int errorLength);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_with_video(string path, int seconds, string title,
         long session, long requestUs, out ReplaySpan span, [In, Out] ReplayAnchor[] anchors, int count, out ReplayVideo video,
         [Out] char[] error, int errorLength);

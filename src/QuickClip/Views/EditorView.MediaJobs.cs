@@ -153,7 +153,26 @@ public partial class EditorView
             ? EncodersFor(plan.Container).FirstOrDefault(e => !e.Hardware && e.Family == hardware.Family)?.Id : null;
         _ = ExportBuilder.BuildArgs(plan);
         var submission = MediaJobs.Current.Submit(new(Path.GetFileName(destination), false, sources, destination,
-            (job, ct) => ProcessExportAsync(destination, plan, exported, fallback, job, ct)));
+            async (job, ct) =>
+            {
+                if (!Recording.SharedReplayManifest.IsManifest(plan.Media.Path))
+                    return await ProcessExportAsync(destination, plan, exported, fallback, job, ct);
+                // The legacy editor's FFmpeg export assumes one real media file.
+                // Materialize only for this explicit export job, after acquiring
+                // read leases on ALL immutable source MKVs. Never change Gallery
+                // files or permanently duplicate footage.
+                using var flattened = await Recording.SharedReplayMaterializer.PrepareAsync(
+                    plan.Media.Path, job, ct);
+                var info = await MediaInfo.ProbeAsync(flattened.Path, ct, localOnly: true);
+                var adjusted = plan with
+                {
+                    Media = info,
+                    VideoMode = plan.VideoMode == VideoMode.Copy &&
+                        (plan.Start > 0.0005 || plan.End < info.Duration - 0.0005)
+                            ? VideoMode.Encode : plan.VideoMode,
+                };
+                return await ProcessExportAsync(destination, adjusted, exported, fallback, job, ct);
+            }));
         StatusText.Text = "Export queued. Follow it in Media jobs.";
         if (wait && (await submission.Completion).Output is not { })
             throw new ExportException("The queued export did not publish a file.");

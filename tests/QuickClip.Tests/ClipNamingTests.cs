@@ -57,6 +57,45 @@ public sealed class ClipNamingTests
         Assert.Equal("new", File.ReadAllText(result));
     }
 
+    [Theory]
+    [InlineData(".qclip", false)]
+    [InlineData(".qclip", true)]
+    [InlineData(".mkv", false)]
+    [InlineData(".mkv", true)]
+    public void A_collision_inside_the_rename_requires_fresh_authorization_for_either_format(string extension, bool cancel)
+    {
+        using var fixture = new TempFiles();
+        using var cts = new CancellationTokenSource();
+        var gate = new object();
+        string staged = ClipNaming.ReserveStagingPath(fixture.Directory, extension);
+        File.WriteAllText(staged, "staged media");
+        int checks = 0, moves = 0;
+        bool authorized = true;
+        void Publish() => ClipNaming.Publish(staged, fixture.Directory, "Clip", extension, () =>
+        {
+            Assert.True(Monitor.IsEntered(gate));
+            checks++;
+            cts.Token.ThrowIfCancellationRequested();
+            return authorized;
+        }, gate, (_, destination) =>
+        {
+            Assert.True(Monitor.IsEntered(gate));
+            moves++;
+            File.WriteAllText(destination, "concurrent clip");
+            if (cancel) cts.Cancel();
+            else authorized = false;
+            throw new IOException("Injected racing destination collision.", unchecked((int)0x800700B7));
+        });
+
+        if (cancel) Assert.Throws<OperationCanceledException>(Publish);
+        else Assert.Throws<IOException>(Publish);
+        Assert.Equal(2, checks);
+        Assert.Equal(1, moves);
+        Assert.Equal("concurrent clip", File.ReadAllText(Path.Combine(fixture.Directory, "Clip" + extension)));
+        Assert.Equal("staged media", File.ReadAllText(staged));
+        Assert.False(File.Exists(Path.Combine(fixture.Directory, "Clip (2)" + extension)));
+    }
+
     [Fact]
     public void Title_and_classification_are_local_overrides_and_do_not_follow_a_replaced_file()
     {

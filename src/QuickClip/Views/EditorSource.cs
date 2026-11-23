@@ -30,8 +30,10 @@ internal static class EditorSource
         }
     }
 
-    internal static bool MatchesPreparedFrame(long expectedEntry, long actualEntry, string? playerPath, string requestedPath) =>
-        expectedEntry > 0 && expectedEntry == actualEntry && MatchesLoadedPreview(playerPath, requestedPath);
+    internal static bool MatchesPreparedFrame(long expectedEntry, long actualEntry, string? playerPath, string requestedPath,
+        string? sharedInput = null) => expectedEntry > 0 && expectedEntry == actualEntry &&
+        (sharedInput == null ? MatchesLoadedPreview(playerPath, requestedPath) :
+            string.Equals(sharedInput, playerPath, StringComparison.Ordinal));
 
     /// <summary>Only an exposed, active mpv preview can receive a native repaint on restore.</summary>
     internal static bool ShouldRepaintNativePreview(

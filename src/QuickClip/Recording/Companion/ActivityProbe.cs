@@ -8,6 +8,7 @@ internal sealed record ProbeResult(bool Complete, int Processes, int MicrophoneO
     int UdpOwners, int MatchingOwners, int? Windows, string Error, long ProbeMs)
 {
     internal WindowOwner[] Targets { get; init; } = [];
+    internal bool HasCompleteWindows => Complete && Windows == Targets.Length;
 }
 
 internal static class ActivityProbe
@@ -150,7 +151,11 @@ internal static class ActivityProbe
             var after = Processes(edition);
             if (before.Count != after.Count || before.Any(pair => !after.TryGetValue(pair.Key, out long started) || started != pair.Value))
                 return new(false, 0, 0, 0, 0, null, "Discord processes changed during sampling", watch.ElapsedMilliseconds);
-            return new(true, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), windows?.Length, "", watch.ElapsedMilliseconds) { Targets = windows ?? [] };
+            if (windows == null)
+                return new(false, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), null,
+                    "Discord window enumeration incomplete", watch.ElapsedMilliseconds);
+            return new(true, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), windows.Length,
+                "", watch.ElapsedMilliseconds) { Targets = windows };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

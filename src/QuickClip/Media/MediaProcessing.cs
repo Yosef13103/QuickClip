@@ -9,8 +9,14 @@ internal static class MediaProcessing
     internal static MediaSource[] Sources(string path, IReadOnlyList<TrackExport>? tracks)
     {
         string[] sounds = tracks?.Where(track => track.SoundPath != null).Select(track => track.SoundPath!).ToArray() ?? [];
-        return new[] { path }.Concat(sounds).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Select(MediaSource.Capture).ToArray();
+        MediaSource[] shared = AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path)
+            ? Recording.SharedReplayManifest.Read(path).ResolveSources(path, AppSettings.Current)
+            : [];
+        // Own every physical MKV while an export/share is in progress, not just
+        // its tiny manifest. Deleting or replacing a referenced source cannot
+        // race the encoder.
+        return new[] { MediaSource.Capture(path) }.Concat(shared).Concat(sounds.Select(MediaSource.Capture))
+            .DistinctBy(source => source.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     internal static async Task<string> PublishAsync(string destination, string extension, ClipDetails? details,

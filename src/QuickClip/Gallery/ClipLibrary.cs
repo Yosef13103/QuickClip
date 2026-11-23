@@ -151,8 +151,10 @@ internal static class ClipLibrary
     private static readonly string[] Extensions = [".mp4", ".mkv", ".mov", ".webm", ".m4v"];
 
     public static bool IsClipFile(string path) =>
-        Extensions.Contains(System.IO.Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)
-        && !path.Contains(".quickclip-tmp", StringComparison.OrdinalIgnoreCase);
+        (Extensions.Contains(System.IO.Path.GetExtension(path), StringComparer.OrdinalIgnoreCase) ||
+         AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path)) &&
+        !path.Contains(".quickclip-tmp", StringComparison.OrdinalIgnoreCase) &&
+        !IsSourcePoolPath(path);
 
     public static bool IsMomentsPath(string path) => ContainsMomentsDirectory(Path.GetFullPath(path));
     public static bool IsSharedCopyPath(string path) =>
@@ -161,10 +163,16 @@ internal static class ClipLibrary
     private static bool ContainsMomentsDirectory(string path) => path.Split('\\', '/')
         .Any(part => part.TrimEnd(' ', '.').Equals(MomentsArchive, StringComparison.OrdinalIgnoreCase));
 
+    internal static bool IsSourcePoolPath(string path) => path.Split('\\', '/')
+        .Any(part => part.TrimEnd(' ', '.').Equals(Recording.SharedReplayManifest.PoolFolder,
+            StringComparison.OrdinalIgnoreCase));
+
     public static bool IsExcluded(string relative, IEnumerable<string>? exclusions)
     {
         relative = relative.Replace('/', '\\');
-        return ContainsMomentsDirectory(relative) || IsWithin(relative, "QuickClip") ||
+        return ContainsMomentsDirectory(relative) ||
+            IsSourcePoolPath(relative) ||
+            IsWithin(relative, "QuickClip") ||
             (exclusions ?? []).Any(excluded => IsWithin(relative, excluded.Trim().Replace('/', '\\').TrimEnd('\\')));
     }
 
@@ -205,14 +213,27 @@ internal static class ClipLibrary
             try
             {
                 var file = new FileInfo(path);
+                string game = InitialGame(root, path);
+                // Identity-stamped metadata from native Save Clip avoids one
+                // FFprobe process per MKV on large Gallery scans.
+                ClipDetails? cached = null;
+                if (AppProfile.IsPersonal && Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+                {
+                    var details = ClipDetailsStore.Read(file, game, null);
+                    if (details.RecordedDurationSeconds is > 0) cached = details;
+                }
                 var header = previous != null && previous.TryGetValue(path, out var old) &&
                     old.Size == file.Length && old.File.LastWriteTimeUtc == file.LastWriteTimeUtc &&
-                    old.File.CreationTimeUtc == file.CreationTimeUtc ? old.Header : ReadHeader(path);
-                clips.Add(new ClipItem(file, ClipDetailsStore.Read(file, InitialGame(root, path), header.CaptureTime), header));
+                    old.File.CreationTimeUtc == file.CreationTimeUtc ? old.Header :
+                    cached != null ? new ClipHeader(cached.RecordedDurationSeconds, cached.CapturedAt) :
+                    ReadHeader(path);
+                clips.Add(new ClipItem(file, cached ?? ClipDetailsStore.Read(file, game, header.CaptureTime), header));
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                InvalidDataException or System.Text.Json.JsonException or NotSupportedException)
             {
-                // A watcher notification will reconcile a clip moved during enumeration.
+                // A corrupt/unavailable shared manifest cannot abort the entire
+                // Gallery scan or conceal other healthy saved recordings.
             }
         }
         return clips.OrderByDescending(c => c.Details.CapturedAt).ToList();
@@ -220,6 +241,11 @@ internal static class ClipLibrary
 
     private static ClipHeader ReadHeader(string path)
     {
+        if (AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path))
+        {
+            var logical = Recording.SharedReplayManifest.Read(path);
+            return new(logical.Duration, logical.CapturedAt);
+        }
         if (!AppProfile.IsPersonal || Path.GetExtension(path).ToLowerInvariant() is not (".mkv" or ".webm"))
             return Mp4Info.Read(path);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -336,6 +362,15 @@ internal static class ThumbnailCache
         cancellationToken.ThrowIfCancellationRequested();
         width = WidthFor(width);
         string thumb = PathFor(file, width);
+        Recording.SharedReplayManifest? shared = null;
+        string[]? sourcePaths = null;
+        if (AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(file.FullName))
+        {
+            // Validate every referenced source before returning even a cached
+            // thumbnail, so stale previews do not conceal missing shared media.
+            shared = Recording.SharedReplayManifest.Read(file.FullName);
+            sourcePaths = shared.ResolveSources(file.FullName, AppSettings.Current).Select(source => source.Path).ToArray();
+        }
         if (File.Exists(thumb)) return thumb;
         if (Deps.FFmpeg == null) return null;
         await Gate.WaitAsync(cancellationToken);
@@ -349,9 +384,19 @@ internal static class ThumbnailCache
             foreach (double seek in at > 0 ? new[] { at, 0 } : [0])
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                string input = file.FullName;
+                double inputSeek = seek;
+                if (shared != null && sourcePaths != null)
+                {
+                    long atUs = shared.FirstUs + (long)(seek * 1_000_000);
+                    int index = Array.FindIndex(shared.Slices, s => atUs >= s.FirstUs && atUs < s.LastUs);
+                    if (index < 0) index = shared.Slices.Length - 1;
+                    input = sourcePaths[index];
+                    inputSeek = Math.Max(0, (atUs - shared.Slices[index].SourceFirstUs) / 1_000_000d);
+                }
                 using var p = Process.Start(Proc.StartInfo(Deps.FFmpeg,
                 [
-                    "-hide_banner", "-nostdin", "-v", "error", "-ss", Fmt.Num(seek), "-i", file.FullName,
+                    "-hide_banner", "-nostdin", "-v", "error", "-ss", Fmt.Num(inputSeek), "-i", input,
                     "-frames:v", "1", "-vf", $"scale='min({width},iw)':-2:flags=lanczos", "-q:v", "3", "-y", staging,
                 ]));
                 if (p == null) return null;

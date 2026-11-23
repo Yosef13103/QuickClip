@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using QuickClip.Recording;
+using QuickClip.Media;
 using QuickClip.Shell;
 
 namespace QuickClip.Gallery;
@@ -167,8 +168,21 @@ internal static class ProjectLibrary
         for (int i = 0; i < files.Count; i++)
         {
             string source = files[i];
-            string target = UniquePath(Path.Combine(folder, Path.GetFileNameWithoutExtension(source)), Path.GetExtension(source));
-            await Task.Run(() => File.Copy(source, target));
+            bool shared = Recording.SharedReplayManifest.IsManifest(source);
+            string target = UniquePath(Path.Combine(folder, Path.GetFileNameWithoutExtension(source)),
+                shared ? ".mp4" : Path.GetExtension(source));
+            if (shared)
+            {
+                // Never hand an external folder a tiny JSON manifest with
+                // missing private MKV source dependencies. Keep every pooled
+                // MKV read-locked through the entire conversion so explicit
+                // reclaim cannot race an external folder copy.
+                using var lease = MediaOwnership.Current.TryAcquire(
+                    MediaProcessing.Sources(source, null), [target]) ??
+                    throw new ExportException("A shared source is reserved by another operation.");
+                await Recording.SharedReplayExporter.ExportAsync(source, target, null);
+            }
+            else await Task.Run(() => File.Copy(source, target));
             progress?.Report(i + 1);
         }
     }

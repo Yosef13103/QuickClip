@@ -1,19 +1,16 @@
 using System.Diagnostics;
+using QuickClip.Gallery;
 using QuickClip.Recording.Companion;
 
 namespace QuickClip.Recording;
 
 internal sealed partial class Recorder
 {
-    private readonly DiscordGroupPolicy _discordGroup = new();
-    private readonly ActivityClassifier _discordActivity = new();
-    private Task<ProbeResult>? _discordTask;
+    private readonly DiscordEvidence _discordEvidence = new(TimeProvider.System);
+    private Task<(ProbeResult Sample, long CompletedAt)>? _discordTask;
     private long _discordSubmittedAt;
-    private long _discordObservedAt;
-    private long _discordLastEligibleAt;
-    private ProbeResult? _discordObservation;
-    private ActivityState _discordState = ActivityState.Unknown;
-    private DiscordGroupDecision? _discordDecision;
+    private DiscordCaptureMode _discordMode;
+    private Timer? _discordLeaseTimer;
     private bool _discordActive;
     private bool _discordManualRequested;
     private long _discordRetryAfter;
@@ -29,7 +26,7 @@ internal sealed partial class Recorder
         if (_discordGate == gate) return;
         _discordGate = gate;
         Log.Event(DiagnosticCategory.Capture, "Discord capture eligibility changed", code: gate);
-        if (gate == 3 && _discordObservation is { Complete: true } probe)
+        if (gate == 3 && _discordEvidence.Observation is { Complete: true } probe)
         {
             // Counts only. Cross-process Discord call activity can otherwise
             // look identical to an inactive call; never log endpoint IDs/PIDs.
@@ -67,14 +64,17 @@ internal sealed partial class Recorder
                 if (_observedGame != null || ManualDesktopRequested) return "Waiting for game or desktop recording";
                 if (_discordActive) return AppSettings.Current.DiscordCloakedMirror &&
                     Environment.OSVersion.Version.Build < 20348
-                    ? $"Recording {(_discordDecision?.Targets.Count ?? 0)} Discord windows (experimental cloaked mirror)"
-                    : $"Recording {(_discordDecision?.Targets.Count ?? 0)} Discord windows";
-                return _discordDecision?.Status switch
+                    ? $"Recording {_discordEvidence.Decision.Targets.Count} Discord windows (experimental cloaked mirror)"
+                    : $"Recording {_discordEvidence.Decision.Targets.Count} Discord windows";
+                if (AppSettings.Current.DiscordCaptureMode is DiscordCaptureMode.Disabled ||
+                    (AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.Manual && !_discordManualRequested))
+                    return "Waiting for Discord";
+                return _discordEvidence.Decision.Status switch
                 {
                     DiscordGroupStatus.Unknown => "Checking Discord...",
                     DiscordGroupStatus.TooManyWindows => "Too many Discord windows (limit 4)",
-                    DiscordGroupStatus.Waiting when _discordState == ActivityState.Joining => "Joining a call...",
-                    DiscordGroupStatus.Waiting when _discordState == ActivityState.Leaving => "Checking disconnection...",
+                    DiscordGroupStatus.Waiting when _discordEvidence.Activity == ActivityState.Joining => "Joining a call...",
+                    DiscordGroupStatus.Waiting when _discordEvidence.Activity == ActivityState.Leaving => "Checking disconnection...",
                     DiscordGroupStatus.Waiting when AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.DuringCalls =>
                         "Waiting for verified Discord call activity",
                     _ => "Waiting for Discord"
@@ -91,9 +91,6 @@ internal sealed partial class Recorder
             previous = State;
             _discordManualRequested = requested && AppSettings.Current.DiscordCaptureEnabled &&
                 AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.Manual;
-            if (!_discordManualRequested && _discordActive &&
-                AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.Manual)
-                StopGraph();
             ReconcilePersonal();
             next = State;
         }
@@ -103,103 +100,126 @@ internal sealed partial class Recorder
     private void ResetDiscordObservation(bool stop)
     {
         if (stop && _discordActive) StopGraph();
-        _discordActivity.Reset();
-        _discordState = ActivityState.Unknown;
-        _discordObservation = null;
-        _discordDecision = null;
-        _discordTask = null; // a pending task may finish but has no capture authority
-        _discordObservedAt = 0;
-        _discordLastEligibleAt = 0;
+        _discordEvidence.Reset(_discordTask == null ? null : _discordSubmittedAt);
+    }
+
+    private void ScheduleDiscordExpiry()
+    {
+        // The regular poll may arrive after the active evidence deadline.
+        _discordLeaseTimer ??= new Timer(_ => CheckDiscordExpiry());
+        var remaining = _discordEvidence.Remaining;
+        _discordLeaseTimer.Change(remaining > TimeSpan.FromMilliseconds(1) ? remaining :
+            TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
+    }
+
+    private void CheckDiscordExpiry()
+    {
+        RecorderState before, after;
+        lock (_gate)
+        {
+            if (!_discordActive) return;
+            if (_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt))
+            {
+                ScheduleDiscordExpiry();
+                return;
+            }
+
+            before = State;
+            try { ReconcilePersonal(); }
+            catch (Exception ex)
+            {
+                if (_discordActive) StopGraph();
+                Log.Essential(DiagnosticCategory.Capture, "Discord evidence expiry check failed", ex);
+            }
+            after = State;
+        }
+        if (before != after) StateChanged?.Invoke(after);
     }
 
     private void ReconcileDiscord(AppSettings settings, bool higherPriority)
     {
+        var mode = settings.DiscordCaptureMode;
         if (!settings.RecordingEnabled || !settings.DiscordCaptureEnabled ||
-            settings.DiscordCaptureMode == DiscordCaptureMode.Disabled || higherPriority)
+            mode == DiscordCaptureMode.Disabled || higherPriority ||
+            (mode == DiscordCaptureMode.Manual && !_discordManualRequested))
         {
             TraceDiscordGate(higherPriority ? 1 : 4);
             ResetDiscordObservation(stop: true);
             return;
         }
+        if (mode != _discordMode)
+        {
+            ResetDiscordObservation(stop: true);
+            _discordMode = mode;
+        }
 
-        // The expensive COM/UDP probe runs once per poll and never on the UI thread.
-        // Only the consumer under _gate may turn an observation into capture eligibility.
+        // Only one probe runs at a time. A transition can discard its result,
+        // and only the consumer under _gate can turn a result into eligibility.
+        (ProbeResult Sample, long SubmittedAt)? completion = null;
+        long? completedAt = null;
         if (_discordTask is { IsCompleted: true } pending)
         {
             _discordTask = null;
-            ProbeResult sample;
-            try { sample = pending.GetAwaiter().GetResult(); }
-            catch (Exception) { sample = new(false,0,0,0,0,null,"Probe unavailable",0); }
-            bool fresh = Stopwatch.GetElapsedTime(_discordSubmittedAt) <= TimeSpan.FromSeconds(3);
-            if (!fresh) sample = sample with { Complete = false, Targets = [] };
-            _discordObservation = sample;
-            _discordObservedAt = Stopwatch.GetTimestamp();
-            _discordState = _discordActivity.Update(new(sample.Complete, sample.Processes != 0,
-                sample.MatchingOwners != 0,
-                TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency)));
+            try
+            {
+                var result = pending.GetAwaiter().GetResult();
+                completion = (result.Sample, _discordSubmittedAt);
+                completedAt = result.CompletedAt;
+            }
+            catch (Exception)
+            {
+                completion = (new(false, 0, 0, 0, 0, null, "Probe unavailable", 0), _discordSubmittedAt);
+            }
         }
+
+        // A late renewal cannot carry an expired capture session forward.
+        if (_discordActive && !_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt) &&
+            !_discordEvidence.Covers(_discordEvidence.VerifiedAt, completedAt))
+            StopGraph();
+
         if (_discordTask == null)
         {
             _discordSubmittedAt = Stopwatch.GetTimestamp();
-            bool callEvidence = settings.DiscordCaptureMode == DiscordCaptureMode.DuringCalls;
-            _discordTask = Task.Run(() => ActivityProbe.Read("Discord", callEvidence));
+            bool callEvidence = mode == DiscordCaptureMode.DuringCalls;
+            _discordTask = Task.Run(() =>
+            {
+                var sample = ActivityProbe.Read("Discord", callEvidence);
+                return (sample, Stopwatch.GetTimestamp());
+            });
         }
 
-        var observation = _discordObservation;
-        if (observation == null || _discordObservedAt == 0 ||
-            Stopwatch.GetElapsedTime(_discordObservedAt) > TimeSpan.FromSeconds(3))
-        {
-            // Delayed probes cannot authorize new windows. Preserve only live,
-            // previously verified HWNDs for a bounded three-second grace period.
-            var held = _discordActive && _discordLastEligibleAt != 0
-                ? DiscordGroupPolicy.HoldVerifiedSurvivors(_discordDecision,
-                    DiscordGroupStatus.Unknown,
-                    Stopwatch.GetElapsedTime(_discordLastEligibleAt), GameDetector.IsCurrent)
-                : null;
-            if (held is { } safe && CaptureEngine.UpdateCompanionWindows(safe.Targets))
-            {
-                _discordDecision = safe;
-                return;
-            }
-            if (_discordActive) StopGraph();
-            _discordDecision = new(DiscordGroupStatus.Unknown, []);
-            TraceDiscordGate(2);
-            return;
-        }
-        var previous = _discordDecision;
-        var decision = _discordGroup.Decide(settings.RecordingEnabled, settings.DiscordCaptureMode,
-            settings.DiscordCaptureEnabled, higherPriority, _discordManualRequested,
-            _discordState, observation, true, GameDetector.IsCurrent);
-        if (decision.Status == DiscordGroupStatus.Eligible)
-            _discordLastEligibleAt = Stopwatch.GetTimestamp();
-        else if (_discordActive && _discordLastEligibleAt != 0)
-        {
-            // Transient enumeration mismatches are common when Squirrel/Electron
-            // closes a pop-out. Keep the existing native encoder/ring, but remove
-            // invalid HWNDs immediately. Never broaden captured source identity.
-            decision = DiscordGroupPolicy.HoldVerifiedSurvivors(previous, decision.Status,
-                Stopwatch.GetElapsedTime(_discordLastEligibleAt), GameDetector.IsCurrent)
-                ?? decision;
-        }
-        _discordDecision = decision;
+        _discordEvidence.Reconcile(completion, mode, _discordManualRequested, _discordActive, GameDetector.IsCurrent);
+        var decision = _discordEvidence.Decision;
         if (decision.Status != DiscordGroupStatus.Eligible)
         {
-            TraceDiscordGate(decision.Status == DiscordGroupStatus.Waiting &&
-                settings.DiscordCaptureMode == DiscordCaptureMode.DuringCalls ? 3 : 4);
+            TraceDiscordGate(decision.Status switch
+            {
+                DiscordGroupStatus.Unknown => 2,
+                DiscordGroupStatus.Waiting when mode == DiscordCaptureMode.DuringCalls => 3,
+                _ => 4
+            });
             if (_discordActive) StopGraph();
             return;
         }
         if (_discordActive)
         {
             TraceDiscordGate(7);
+            if (!_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt))
+            {
+                StopGraph();
+                return;
+            }
             if (!CaptureEngine.UpdateCompanionWindows(decision.Targets))
             {
                 ScheduleDiscordRetry();
                 StopGraph();
             }
-            else if (CaptureEngine.HasVideoOutput() &&
-                Environment.TickCount64 - _captureStartedAt >= 15_000)
-                ClearDiscordRetry();
+            else
+            {
+                ScheduleDiscordExpiry();
+                if (CaptureEngine.HasVideoOutput() && Environment.TickCount64 - _captureStartedAt >= 15_000)
+                    ClearDiscordRetry();
+            }
             return;
         }
         if (IsRunning || _lifecycle.Mode is not RecordingMode.Armed)
@@ -212,7 +232,7 @@ internal sealed partial class Recorder
             TraceDiscordGate(5);
             return;
         }
-        if (!decision.Targets.All(GameDetector.IsCurrent))
+        if (!decision.Targets.All(GameDetector.IsCurrent) || !_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt))
         {
             TraceDiscordGate(4);
             return;
@@ -226,6 +246,12 @@ internal sealed partial class Recorder
             TraceDiscordGate(5);
             return;
         }
+        if (!_discordEvidence.IsCurrent(_discordEvidence.VerifiedAt))
+        {
+            StopGraph();
+            return;
+        }
+        ScheduleDiscordExpiry();
         TraceDiscordGate(7);
         _sessionGame = "Discord";
         _sessionGameId = null;
@@ -233,9 +259,10 @@ internal sealed partial class Recorder
         _sessionDisplay = "Discord windows";
     }
 
-    private bool MaySaveDiscord(AppSettings settings) =>
+    private bool MaySaveDiscord(AppSettings settings, long? saveEvidence) =>
         settings.RecordingEnabled && settings.DiscordCaptureEnabled && _discordActive &&
-        _discordDecision is { Status: DiscordGroupStatus.Eligible } decision &&
-        decision.Targets.Count > 0 && decision.Targets.All(GameDetector.IsCurrent) &&
-        !CaptureEngine.VideoSourceLost();
+        settings.DiscordCaptureMode == _discordMode &&
+        (_discordMode != DiscordCaptureMode.Manual || _discordManualRequested) &&
+        _discordEvidence.MaySave(saveEvidence, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
+
 }

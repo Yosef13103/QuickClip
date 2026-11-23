@@ -21,6 +21,36 @@ internal sealed record MediaSource(string Path, FileStamp Stamp)
         using var handle = OpenVerified();
     }
 
+    internal static IDisposable HoldVerifiedReads(IEnumerable<MediaSource> sources, CancellationToken ct = default)
+    {
+        var reads = new VerifiedReads();
+        try
+        {
+            foreach (var source in sources.DistinctBy(source => source.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                ct.ThrowIfCancellationRequested();
+                reads.Handles.Add(source.OpenVerified());
+            }
+            return reads;
+        }
+        catch
+        {
+            reads.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class VerifiedReads : IDisposable
+    {
+        internal List<Microsoft.Win32.SafeHandles.SafeFileHandle> Handles { get; } = [];
+
+        public void Dispose()
+        {
+            foreach (var handle in Handles) handle.Dispose();
+            Handles.Clear();
+        }
+    }
+
     internal Microsoft.Win32.SafeHandles.SafeFileHandle OpenVerified()
     {
         if (ClipLibrary.IsMomentsPath(Path) || LibraryFiles.InspectPath(Path, directory: false) != ClipAvailability.Available)
