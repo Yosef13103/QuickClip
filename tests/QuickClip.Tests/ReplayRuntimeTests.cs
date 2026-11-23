@@ -12,7 +12,7 @@ public sealed class ReplayRuntimeTests
     {
         int last = buffer + 12;
         TestFrame[] frames = Enumerable.Range(0, last + 1).Select(s => Frame(s, key: s % 2 == 0)).ToArray();
-        var (ok, _, span, offsets, counts) = Snapshot(frames, buffer, request, last * Second, 5, 11, 13, last + 1);
+        var (ok, _, span, offsets, counts, memory) = Snapshot(frames, buffer, request, last * Second, 5, 11, 13, last + 1);
         Assert.True(ok);
         Assert.Equal(12 * Second, span.FirstUs);
         Assert.Equal(buffer * Second, span.LastUs - span.FirstUs);
@@ -20,21 +20,38 @@ public sealed class ReplayRuntimeTests
         Assert.Equal(-1, span.DurationUs); // the packet fixture does not mux a file
         Assert.Equal([-1, -1, 0, buffer * Second], offsets);
         Assert.Equal([buffer + 1, buffer + 1, buffer + 1, buffer + 1], counts);
+        // The ring keeps the two-second keyframe margin after the old packets are evicted.
+        AssertMemory(memory, buffer + 3, buffer + 2);
     }
 
     [Fact]
     public void Warmup_and_keyframe_alignment_report_the_selected_picture_span()
     {
         TestFrame[] frames = Enumerable.Range(0, 7).Select(s => Frame(s, key: s % 2 == 0)).ToArray();
-        var (ok, position, warmup, _, _) = Snapshot(frames, 60, 30, 6 * Second + 50_000);
+        var (ok, position, warmup, _, _, memory) = Snapshot(frames, 60, 30, 6 * Second + 50_000);
         Assert.True(ok);
         Assert.Equal(6 * Second, warmup.AvailableUs);
         Assert.Equal(6 * Second, position.FrameUs);
         Assert.Equal(6 * Second + 50_000, position.EventUs);
-        var (aligned, _, span, offsets, _) = Snapshot(frames, 60, 3, 6 * Second, 3, 5, 7);
+        AssertMemory(memory, 7, 6);
+        var (aligned, _, span, offsets, _, _) = Snapshot(frames, 60, 3, 6 * Second, 3, 5, 7);
         Assert.True(aligned);
         Assert.Equal(4 * Second, span.FirstUs);
         Assert.Equal([-1, 0, 2 * Second], offsets);
+    }
+
+    [Fact]
+    public void Retained_span_includes_audio_outside_the_saved_video_range()
+    {
+        var last = Frame(2);
+        last.AudioOffsetUs = 3_000_000;
+        var (ok, _, span, _, counts, memory) = Snapshot([Frame(0), last], 60, 60, 2 * Second);
+        Assert.True(ok);
+        Assert.Equal(2 * Second, span.LastUs);
+        Assert.Equal([2, 1, 1, 1], counts);
+        Assert.Equal(6, memory.AudioPackets);
+        Assert.Equal(2 * Second, memory.VideoSpanUs);
+        Assert.Equal(5 * Second, memory.RetainedSpanUs);
     }
 
     [Theory]
@@ -43,7 +60,7 @@ public sealed class ReplayRuntimeTests
     public void Resume_after_a_gap_preserves_only_anchors_still_in_the_snapshot(bool clear)
     {
         TestFrame[] frames = [Frame(0), Frame(1, key: false), Frame(2), Frame(32, source: 2, clear: clear), Frame(33, key: false, source: 2)];
-        var (ok, position, span, offsets, _) = Snapshot(frames, 60, 60, 33 * Second + 100_000, 3, 4, 5);
+        var (ok, position, span, offsets, _, memory) = Snapshot(frames, 60, 60, 33 * Second + 100_000, 3, 4, 5);
         Assert.True(ok);
         Assert.Equal(5, position.Sequence);
         Assert.Equal(2, position.Source);
@@ -52,12 +69,41 @@ public sealed class ReplayRuntimeTests
         Assert.Equal(clear ? -1 : 2 * Second, offsets[0]);
         Assert.Equal(clear ? 0 : 32 * Second, offsets[1]);
         Assert.Equal(clear ? Second : 33 * Second, offsets[2]);
-        var (shortOk, _, shortSpan, _, _) = Snapshot(frames, 60, 15, 33 * Second + 100_000);
+        AssertMemory(memory, clear ? 2 : 5, clear ? 1 : 33);
+        var (shortOk, _, shortSpan, _, _, _) = Snapshot(frames, 60, 15, 33 * Second + 100_000);
         Assert.True(shortOk);
         Assert.Equal(32 * Second, shortSpan.FirstUs);
-        var (staleOk, stale, _, _, _) = Snapshot(frames, 60, 15, 55 * Second);
+        var (staleOk, stale, _, _, _, _) = Snapshot(frames, 60, 15, 55 * Second);
         Assert.False(staleOk);
         Assert.Equal(0, stale.Sequence);
+    }
+
+    [Fact]
+    public void Encoder_transfer_and_concurrent_snapshots_preserve_packet_ownership_through_eviction_and_clear()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Assert.Equal(1, qc_test_replay_packet_ownership());
+    }
+
+    [Fact]
+    public void Stopping_the_engine_releases_replay_payload_even_when_a_worker_still_owns_shared_state()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Assert.Equal(1, qc_test_stopped_replay_ownership());
+    }
+
+    private static void AssertMemory(CaptureEngine.ReplayMemoryStats memory, int frames, int seconds)
+    {
+        Assert.Equal(100L * frames, memory.VideoPayloadBytes);
+        Assert.Equal(6L * frames, memory.AudioPayloadBytes);
+        Assert.Equal(frames, memory.VideoPackets);
+        Assert.Equal(3L * frames, memory.AudioPackets);
+        Assert.Equal(4L * frames, memory.SideDataBytes);
+        Assert.Equal((106L + 4 * 64) * frames, memory.ReferencedBufferBytes); // FFmpeg's 64-byte input padding per packet.
+        Assert.Equal(seconds * Second, memory.RetainedSpanUs);
+        Assert.Equal(seconds * Second, memory.VideoSpanUs);
     }
 
     [Fact]
@@ -184,7 +230,8 @@ public sealed class ReplayRuntimeTests
     private static TestFrame Frame(int seconds, bool key = true, long source = 1, bool clear = false) =>
         new() { TimeUs = seconds * Second, Source = source, Key = key ? 1 : 0, ClearBefore = clear ? 1 : 0 };
 
-    private static (bool Ok, CaptureEngine.ReplayPosition Position, CaptureEngine.ReplaySpan Span, long[] Offsets, int[] Counts)
+    private static (bool Ok, CaptureEngine.ReplayPosition Position, CaptureEngine.ReplaySpan Span, long[] Offsets, int[] Counts,
+        CaptureEngine.ReplayMemoryStats Memory)
         Snapshot(TestFrame[] frames, int buffer, int request, long requestUs, params long[] sequences)
     {
         Assert.True(CaptureEngine.IsAvailable);
@@ -192,19 +239,26 @@ public sealed class ReplayRuntimeTests
         var anchors = sequences.Select(s => new CaptureEngine.ReplayAnchor { Sequence = s, OffsetUs = -1 }).ToArray();
         var counts = new int[4];
         bool ok = qc_test_replay_ring(frames, frames.Length, buffer, request, requestUs, out var position, out var span,
-            anchors, anchors.Length, counts) != 0;
-        return (ok, position, span, anchors.Select(a => a.OffsetUs).ToArray(), counts);
+            anchors, anchors.Length, counts, out var memory) != 0;
+        return (ok, position, span, anchors.Select(a => a.OffsetUs).ToArray(), counts, memory);
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct TestFrame
     {
         public long TimeUs, Source;
-        public int Key, ClearBefore;
+        public int Key, ClearBefore, AudioOffsetUs;
     }
 
     [DllImport("QuickClipCapture.dll")]
     private static extern int qc_test_replay_ring([In] TestFrame[] frames, int frameCount, int bufferSeconds,
         int requestedSeconds, long requestUs, out CaptureEngine.ReplayPosition position, out CaptureEngine.ReplaySpan span,
-        [In, Out] CaptureEngine.ReplayAnchor[] anchors, int anchorCount, [Out] int[] streamCounts);
+        [In, Out] CaptureEngine.ReplayAnchor[] anchors, int anchorCount, [Out] int[] streamCounts,
+        out CaptureEngine.ReplayMemoryStats memory);
+
+    [DllImport("QuickClipCapture.dll")]
+    private static extern int qc_test_replay_packet_ownership();
+
+    [DllImport("QuickClipCapture.dll")]
+    private static extern int qc_test_stopped_replay_ownership();
 }

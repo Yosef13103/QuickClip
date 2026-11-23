@@ -4,6 +4,16 @@ QuickClip Personal keeps the original C++ capture engine, encoded replay ring an
 
 For window capture, diagnostics label measured physical client geometry separately from configured requests and encoded output. Client geometry can differ from the exact WGC item extent when nonclient borders are included.
 
+## Replay memory
+
+For a supervised run of a Personal build with a scratch profile, set `QUICKCLIP_DEV_DIAGNOSTICS=1` and `QUICKCLIP_REPLAY_MEMORY_DIAGNOSTICS=1` in the launch process. Search the profile's `diagnostics/development.log` for `replay-memory`. Sampling is off by default. With both flags set, the existing diagnostics worker attempts a sample every five seconds while the recorder is active, including in the tray. It skips busy ring/engine locks. Capture timing sampling uses a separate setting.
+
+- `videoPayloadBytes` and `audioPayloadBytes` sum the sizes of the encoded packets in the ring. Packet counts include every audio track and the generated mix if present. `retainedSpanUs` spans all packet timestamps. `videoSpanUs` spans video timestamps. Both spans include any retained keyframe margin and can exceed the duration shown in the HUD.
+- `referencedBufferBytes` sums FFmpeg's reported backing-buffer sizes per ring packet, including padding when present. `sideDataBytes` measures the packet side-data payload. These figures exclude allocator overhead, encoder/GPU resources and save references that survive ring eviction.
+- `workingSetBytes` and `privateBytes` describe the whole process. `gcCommittedBytesAtLastGc` describes the managed GC's last recorded committed size. The packet figures overlap process memory and backing-buffer sizes overlap encoded payload. Treat each value as a separate measurement and compare matched warm runs.
+
+If a backend keeps the session active while video stops arriving, audio can extend the retained span past the video span. Normal Save Clip can still include that audio.
+
 ## Backend and scaling
 
 Automatic monitor capture now prefers Desktop Duplication through 60 fps, including scaled resolutions. Cropping occurs in `ddagrab` before a D3D11 video-processor blit scales BGRA hardware frames. There is no CPU readback in the NVENC path. A pool of render-target textures remains alive through FFmpeg/NVENC frame references. Media Foundation retains its upstream CPU conversion fallback; automatic mode can fall back to WGC if GPU scaling or the chosen encoder cannot initialize. Explicit backend selections report startup errors instead of silently switching.

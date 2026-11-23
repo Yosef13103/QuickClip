@@ -470,7 +470,8 @@
         "hardware": "pending"
       },
       "evidence": [
-        "PR #81 local strict Personal 806 passed/20 skipped, Upstream 40 passed/15 skipped; synthetic benchmark 8 passed. Viewer and categorized integration wired in combined branch; exact combined verification pending."
+        "PR #81 local strict Personal 806 passed/20 skipped, Upstream 40 passed/15 skipped; synthetic benchmark 8 passed. Viewer and categorized integration wired in combined branch; exact combined verification pending.",
+        "Replay-memory follow-up: opt-in ring and process samples, encoder packet transfer and stopped-session release. Strict Personal Release passed. Focused 24 passed/14 skipped. Headless 1085 passed/25 skipped, with the registry-writing fixture excluded. Matched live tray samples remain pending. See docs/recording-diagnostics.md and .quickclip-local/agent/evidence/replay-memory/."
       ],
       "blocker": null,
       "next_action": "Combined CI, review and supervised owner acceptance."

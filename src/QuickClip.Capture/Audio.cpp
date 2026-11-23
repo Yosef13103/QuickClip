@@ -1054,7 +1054,7 @@ namespace qc
         if (avcodec_send_frame(ctx_, frame) < 0) return;
         while (avcodec_receive_packet(ctx_, packet_) == 0)
         {
-            produced_.push_back(av_packet_clone(packet_));
+            if (auto* owned = MoveEncodedPacket(packet_)) produced_.push_back(owned);
             av_packet_unref(packet_);
         }
     }
