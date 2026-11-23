@@ -17,6 +17,74 @@ public sealed class GalleryZoomTests
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Thumbnail_cache_evicts_least_recent_clips_and_releases_retired_items(bool revokeSource) =>
+        WithGallery(async (gallery, _, _, _) =>
+    {
+        var clipsField = typeof(GalleryView).GetField("_clips", Private)!;
+        var clips = Assert.IsType<List<ClipItem>>(clipsField.GetValue(gallery));
+        var request = typeof(GalleryView).GetMethod("RequestThumbnail", Private)!;
+        var publish = typeof(GalleryView).GetMethod("PublishClips", Private)!;
+        int width = ThumbnailCache.WidthFor(gallery.CardWidth * VisualTreeHelper.GetDpi(gallery).DpiScaleX);
+        using var jpeg = new MemoryStream();
+        var bitmap = BitmapSource.Create(960, 540, 96, 96, PixelFormats.Gray8, null, new byte[960 * 540], 960);
+        var encoder = new JpegBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        encoder.Save(jpeg);
+        byte[] bytes = jpeg.ToArray();
+        var paths = clips.Select(clip => ThumbnailCache.PathFor(clip.File, width)).ToArray();
+        Directory.CreateDirectory(Path.GetDirectoryName(paths[0])!);
+        try
+        {
+            foreach (string path in paths) File.WriteAllBytes(path, bytes);
+            foreach (var batch in clips.Chunk(16))
+            {
+                foreach (var clip in batch) clip.ThumbnailWidth = 0;
+                await Task.WhenAll(batch.Select(Request));
+                Assert.All(batch, clip => Assert.NotNull(clip.Thumbnail));
+            }
+
+            Assert.Equal(96, clips.Count(clip => clip.Thumbnail != null));
+            Assert.Null(clips[0].Thumbnail);
+            var retained = clips[^1];
+            var image = Assert.IsAssignableFrom<BitmapSource>(retained.Thumbnail);
+            Assert.True(image.IsFrozen);
+
+            var cachedAt = File.GetLastWriteTimeUtc(paths[0]);
+            await Request(clips[0]);
+            Assert.NotNull(clips[0].Thumbnail);
+            Assert.Equal(cachedAt, File.GetLastWriteTimeUtc(paths[0]));
+
+            // Request an evicted clip and replace the data source before its decode can publish.
+            Task pending = Request(clips[1]);
+            var replacement = new ClipItem(new FileInfo(retained.Path), retained.Details, retained.Header);
+            clipsField.SetValue(gallery, new List<ClipItem> { replacement });
+            publish.Invoke(gallery, [clips.ToDictionary(clip => clip.Path, StringComparer.OrdinalIgnoreCase)]);
+            Assert.Same(image, replacement.Thumbnail);
+            await pending;
+            Assert.Equal(0, clips.Count(clip => clip.Thumbnail != null));
+
+            if (revokeSource)
+            {
+                // The retained clip is outside the newly configured empty source.
+                gallery.RefreshConfiguredSources();
+                await Request(replacement);
+            }
+            else await gallery.CloseAsync();
+            Assert.Null(replacement.Thumbnail);
+            Assert.All(paths, path => Assert.True(File.Exists(path)));
+        }
+        finally
+        {
+            foreach (string path in paths) File.Delete(path);
+        }
+
+        Task Request(ClipItem clip) => Assert.IsAssignableFrom<Task>(
+            request.Invoke(gallery, [new Border { DataContext = clip }]));
+    });
+
     [Fact]
     public Task Resizing_virtualized_cards_keeps_the_feed_then_reflows_once_at_the_threshold() =>
         WithGallery(async (gallery, rows, scroll, _) =>
@@ -202,7 +270,8 @@ public sealed class GalleryZoomTests
                 }
                 finally
                 {
-                    await gallery.CloseAsync();
+                    if (typeof(GalleryView).GetField("_released", Private)!.GetValue(gallery) is false)
+                        await gallery.CloseAsync();
                     window.Close();
                 }
             }
