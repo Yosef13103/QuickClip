@@ -65,6 +65,7 @@ public sealed class ClipItem : INotifyPropertyChanged
     internal ClipDetails Details { get; private set; }
     internal ClipHeader Header { get; }
     internal int ThumbnailWidth { get; set; }
+    internal int DecodedThumbnailWidth { get; set; }
 
     internal ClipDraftRange? EditRange { get; private set; }
     internal double? SelectedDuration => EditRange is { } range ? range.End - range.Start : Duration;
@@ -332,6 +333,7 @@ internal static class ThumbnailCache
 
     public static async Task<string?> GetAsync(FileInfo file, double? duration, int width = 480, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         width = WidthFor(width);
         string thumb = PathFor(file, width);
         if (File.Exists(thumb)) return thumb;
@@ -369,12 +371,14 @@ internal static class ThumbnailCache
                 await drain;
                 if (p.ExitCode == 0 && File.Exists(staging) && new FileInfo(staging).Length > 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     File.Move(staging, thumb, overwrite: true);
                     return thumb;
                 }
             }
             return null;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Thumbnail generation failed", ex);
