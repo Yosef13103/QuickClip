@@ -115,6 +115,7 @@ internal sealed class MediaOwnership
     internal static MediaOwnership Current { get; } = new();
     private readonly object _gate = new();
     private readonly Dictionary<string, int> _readers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _playbackReaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _writers = new(StringComparer.OrdinalIgnoreCase);
 
     internal IDisposable? TryAcquire(IEnumerable<MediaSource> sources, IEnumerable<string> destinations)
@@ -123,9 +124,38 @@ internal sealed class MediaOwnership
         var inputs = sources.ToArray();
         var writes = writePaths.SelectMany(DestinationKeys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         string[] reads = inputs.SelectMany(Keys).Except(writes, StringComparer.OrdinalIgnoreCase).ToArray();
+        return TryReserve(reads, writes);
+    }
+
+    // Prevent new readers while publishing a catalog visibility change. This
+    // reservation grants no filesystem mutation or deletion access.
+    internal IDisposable? TryReserveVisibility(IEnumerable<MediaSource> clips) =>
+        TryReserve([], clips.SelectMany(Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), requirePlaybackIdle: true);
+
+    // The existing deletion path reserves a mutation before telling viewers
+    // to release. Keep these playback readers distinct from queued job reads.
+    internal IDisposable? TryAcquirePlayback(MediaSource clip)
+    {
+        string[] keys = Keys(clip).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         lock (_gate)
         {
-            if (reads.Any(_writers.Contains) || writes.Any(key => _writers.Contains(key) || _readers.ContainsKey(key)))
+            if (keys.Any(_writers.Contains)) return null;
+            foreach (string key in keys) _playbackReaders[key] = _playbackReaders.GetValueOrDefault(key) + 1;
+        }
+        return new Release(() =>
+        {
+            lock (_gate)
+                foreach (string key in keys)
+                    if (--_playbackReaders[key] == 0) _playbackReaders.Remove(key);
+        });
+    }
+
+    private IDisposable? TryReserve(string[] reads, string[] writes, bool requirePlaybackIdle = false)
+    {
+        lock (_gate)
+        {
+            if (reads.Any(_writers.Contains) || writes.Any(key => _writers.Contains(key) || _readers.ContainsKey(key) ||
+                requirePlaybackIdle && _playbackReaders.ContainsKey(key)))
                 return null;
             foreach (string key in reads) _readers[key] = _readers.GetValueOrDefault(key) + 1;
             foreach (string key in writes) _writers.Add(key);

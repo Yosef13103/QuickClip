@@ -15,7 +15,10 @@ internal sealed partial class LibraryIndex
         Run(token, cancellation =>
         {
             using var connection = _database.Open();
-            using var command = Command(connection, null, """
+            using var transaction = connection.BeginTransaction(deferred: true);
+            var activeUnions = path == null ? ReadAvailableReplayUnions(connection, transaction, cancellation) : [];
+            using var command = Command(connection, transaction, """
+                WITH visible_unions AS (SELECT value AS id FROM json_each($unions))
                 SELECT c.id,c.path,c.bytes,c.modified_ticks,c.created_ticks,c.captured_ticks,c.captured_offset,c.game,
                     CASE WHEN c.title_edited=1 THEN c.title END,c.favorite,c.revision,c.duration_ticks,
                     (SELECT json_group_array(name) FROM
@@ -32,11 +35,18 @@ internal sealed partial class LibraryIndex
                 LEFT JOIN collections d ON d.id=cc.collection_id
                 WHERE r.availability=0 AND c.availability=0
                     AND ($root IS NULL OR c.root_id=$root) AND ($path IS NULL OR c.path_key=$path)
+                    AND ($path IS NOT NULL OR (
+                        NOT EXISTS(SELECT 1 FROM replay_unions u WHERE u.clip_id=c.id
+                            AND NOT EXISTS(SELECT 1 FROM visible_unions v WHERE v.id=u.clip_id))
+                        AND NOT EXISTS(SELECT 1 FROM replay_union_members m JOIN visible_unions v ON m.union_id=v.id
+                            WHERE m.clip_id=c.id AND m.file_id=c.file_id AND m.created_ticks=c.created_ticks
+                                AND m.modified_ticks=c.modified_ticks AND m.bytes=c.bytes)))
                     AND ($tag IS NULL OR EXISTS(SELECT 1 FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id
                         WHERE ct.clip_id=c.id AND t.name_key=$tag AND t.game_id=''))
                 ORDER BY c.captured_ticks DESC,c.id;
                 """, ("$root", root?.ToString("N")), ("$path", path == null ? null : LibraryFiles.PathKey(path)),
-                ("$tag", exactTag == null ? null : LibraryFiles.TextKey(exactTag)));
+                ("$tag", exactTag == null ? null : LibraryFiles.TextKey(exactTag)),
+                ("$unions", JsonSerializer.Serialize(activeUnions)));
             using var reader = command.ExecuteReader();
             var rows = new List<GalleryRow>();
             while (reader.Read())

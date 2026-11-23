@@ -178,7 +178,8 @@ namespace qc
         bool Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t requestUs = -1,
             QcReplayVideo* savedVideo = nullptr, int64_t requestedFromUs = -1,
-            bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0, bool roundStartForward = false);
+            bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0, bool roundStartForward = false,
+            const wchar_t* packetProof = nullptr);
         void GetReplayPosition(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void GetStats(QcStats& stats);
         bool TryReplayMemoryStats(QcReplayMemoryStats& stats);

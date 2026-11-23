@@ -122,6 +122,7 @@ internal sealed class AppSettings
     public int MediaJobConcurrency { get; set; } = 1;
     public bool ShareMotionBlur { get; set; } = true;             // sharing a 120 fps clip blends it into 60 fps motion blur
     public string ClipsFolder { get; set; } = AppProfile.ClipsDirectory;
+    public int ReplayCombinationLimitSeconds { get; set; } = Recording.ReplayOverlap.DefaultLimitSeconds;
     public string[] AdditionalClipSources { get; set; } = [];
     public string ClipFilenameTemplate { get; set; } = Gallery.ClipNaming.DefaultTemplate;
     public string[] LibraryExclusions { get; set; } = [];

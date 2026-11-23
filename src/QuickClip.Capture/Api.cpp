@@ -598,7 +598,7 @@ extern "C"
     __declspec(dllexport) int qc_save_replay_epoch_range_with_video(
         const wchar_t* path, int64_t fromUs, int64_t toUs, const wchar_t* title, int64_t session, int64_t source,
         QcReplaySpan* span, QcReplayVideo* savedVideo, QcReplayAnchor* anchors, int count, int roundStartForward,
-        wchar_t* error, int errorLength)
+        wchar_t* error, int errorLength, const wchar_t* packetProof)
     {
         if (savedVideo) *savedVideo = {};
         if (!path || !span || source <= 0 || fromUs < 0 || toUs <= fromUs || toUs - fromUs > 3'600'000'000LL ||
@@ -621,7 +621,7 @@ extern "C"
         int seconds = static_cast<int>((toUs - fromUs + 999'999) / 1'000'000);
         bool shortenedAtSessionStart = false;
         if (g_engine->Save(path, seconds, title ? title : L"", message, span, anchors, count, toUs,
-                           savedVideo, fromUs, &shortenedAtSessionStart, source, roundStartForward != 0))
+                           savedVideo, fromUs, &shortenedAtSessionStart, source, roundStartForward != 0, packetProof))
             return shortenedAtSessionStart ? 2 : 1;
         CopyError(message, error, errorLength);
         return 0;

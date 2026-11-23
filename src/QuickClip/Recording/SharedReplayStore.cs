@@ -39,6 +39,8 @@ internal sealed class SharedReplayStore
         _moveSource = moveSource ?? File.Move;
     }
 
+    internal static string ProofPath(string media) => media + ".proof";
+
     internal Result Save(Guid session, long epoch, long fromUs, long toUs,
         string directory, string stem, DateTimeOffset capturedAt, string game,
         WriteRange write, Func<bool> stillAuthorized, object authorizationGate, CancellationToken token = default,
@@ -98,6 +100,17 @@ internal sealed class SharedReplayStore
                         throw new InvalidDataException("The MKV source did not cover the authorized missing interval.");
                     long bytes = new FileInfo(staged).Length;
                     if (bytes <= 0) throw new InvalidDataException("A source writer produced empty media.");
+                    MediaSource? stagedProof = null;
+                    FileStamp? stagedMedia = null;
+                    if (File.Exists(ProofPath(staged)))
+                    {
+                        try
+                        {
+                            stagedProof = MediaSource.Capture(ProofPath(staged));
+                            stagedMedia = MediaSource.Capture(staged).Stamp;
+                        }
+                        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { }
+                    }
                     string final = Path.Combine(pool, "source-" + Guid.NewGuid().ToString("N") + ".mkv");
                     lock (authorizationGate)
                     {
@@ -108,14 +121,34 @@ internal sealed class SharedReplayStore
                         // of the catalog if the save has lost authorization.
                         RequireAuthorization();
                     }
-                    _catalog.Register(written with { Path = final });
+                    MediaSource? proof = null;
+                    try
+                    {
+                        if (stagedProof != null && stagedMedia != null)
+                        {
+                            stagedProof.Verify();
+                            File.Move(ProofPath(staged), ProofPath(final));
+                            var publishedProof = MediaSource.Capture(ProofPath(final));
+                            if (publishedProof.Stamp == stagedProof.Stamp) proof = publishedProof;
+                        }
+                    }
+                    catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException)
+                    {
+                        // Proof is optional. The independent save still owns its media.
+                    }
+                    _catalog.Register(written with { Path = final }, proof, stagedMedia);
                     if (missing.FirstUs == 0 && written.ShortenedAtSessionStart &&
                         written.FirstFrameTime.Ticks / 10 > 0)
                         provenStartUs = written.FirstFrameTime.Ticks / 10;
                     writtenBytes += bytes;
                     sourcesAdded++;
                 }
-                finally { if (File.Exists(staged)) File.Delete(staged); }
+                finally
+                {
+                    if (File.Exists(staged)) File.Delete(staged);
+                    try { File.Delete(ProofPath(staged)); }
+                    catch (Exception ex) when (LibraryFiles.IsAccessError(ex)) { }
+                }
             }
 
             token.ThrowIfCancellationRequested();
@@ -137,7 +170,6 @@ internal sealed class SharedReplayStore
             // Create a durable referential selection before user-visible
             // publication; an interrupted save can leave orphaned source data,
             // but cannot publish a manifest referring to missing footage.
-            _catalog.CreateSelection(session, parts);
             // If a new recording's first retained IDR postdates the
             // requested start, the visible clip genuinely begins later.
             // Keep its captured-at clock aligned with the first actual frame.
@@ -145,6 +177,7 @@ internal sealed class SharedReplayStore
                 (fromUs - initiallyRequestedFromUs) * 10));
             var manifest = SharedReplayManifest.FromSources(_root, session, epoch,
                 firstCapturedAt, game, parts, available);
+            _catalog.CreateSelection(session, parts, manifest.Id);
             // Catalog and durable staging write are complete. Serialize each
             // final rename attempt with recorder revocation.
             var published = manifest.Publish(directory, stem, staged =>

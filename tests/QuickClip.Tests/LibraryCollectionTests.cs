@@ -63,8 +63,10 @@ public sealed class LibraryCollectionTests
         public void Dispose() => _scratch.Delete(recursive: true);
     }
 
-    [Fact]
-    public async Task Version_six_upgrade_preserves_folder_membership_and_annotations()
+    [Theory]
+    [InlineData(6)]
+    [InlineData(7)]
+    public async Task Upgrade_preserves_folder_membership_and_annotations(int version)
     {
         using var f = new Fixture();
         await f.InitializeAsync();
@@ -72,7 +74,11 @@ public sealed class LibraryCollectionTests
         await f.Index.AssignCollectionAsync(await f.TargetAsync(f.First), folder.Id);
         var previous = (await f.TargetAsync(f.First)).Details;
         using (var connection = new LibraryDatabase(f.Db).Open())
-            LibraryDatabase.Execute(connection, null, "DROP TABLE discovered_title_folders; PRAGMA user_version=6;");
+        {
+            LibraryDatabase.Execute(connection, null, "DROP TABLE replay_union_members; DROP TABLE replay_unions;");
+            if (version == 6) LibraryDatabase.Execute(connection, null, "DROP TABLE discovered_title_folders;");
+            LibraryDatabase.Execute(connection, null, $"PRAGMA user_version={version};");
+        }
         var upgraded = new LibraryIndex(f.Db, f.Details, _ => new ClipHeader(10, null));
         var row = Assert.Single(await upgraded.ReadGalleryAsync(null, f.First));
         Assert.Equal(folder.Id, row.Details.Collection?.Id);
@@ -254,14 +260,14 @@ public sealed class LibraryCollectionTests
         await f.InitializeAsync();
         var before = await f.TargetAsync(f.First);
         using (var connection = new LibraryDatabase(f.Db).Open())
-            LibraryDatabase.Execute(connection, null, "DROP TABLE discovered_title_folders; DROP TABLE clip_collections; DROP TABLE collections; CREATE TABLE tags_v4(id INTEGER PRIMARY KEY,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,color TEXT); INSERT INTO tags_v4 SELECT id,name,name_key,color FROM tags; CREATE TABLE clip_tags_v4(clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,tag_id INTEGER NOT NULL REFERENCES tags_v4(id),PRIMARY KEY(clip_id,tag_id)); INSERT INTO clip_tags_v4 SELECT * FROM clip_tags; DROP TABLE clip_tags; DROP TABLE tags; ALTER TABLE tags_v4 RENAME TO tags; ALTER TABLE clip_tags_v4 RENAME TO clip_tags; CREATE INDEX clip_tags_reverse ON clip_tags(tag_id,clip_id); PRAGMA user_version=4;");
+            LibraryDatabase.Execute(connection, null, "DROP TABLE replay_union_members; DROP TABLE replay_unions; DROP TABLE discovered_title_folders; DROP TABLE clip_collections; DROP TABLE collections; CREATE TABLE tags_v4(id INTEGER PRIMARY KEY,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,color TEXT); INSERT INTO tags_v4 SELECT id,name,name_key,color FROM tags; CREATE TABLE clip_tags_v4(clip_id TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,tag_id INTEGER NOT NULL REFERENCES tags_v4(id),PRIMARY KEY(clip_id,tag_id)); INSERT INTO clip_tags_v4 SELECT * FROM clip_tags; DROP TABLE clip_tags; DROP TABLE tags; ALTER TABLE tags_v4 RENAME TO tags; ALTER TABLE clip_tags_v4 RENAME TO clip_tags; CREATE INDEX clip_tags_reverse ON clip_tags(tag_id,clip_id); PRAGMA user_version=4;");
         var newer = new LibraryIndex(f.Db);
         var after = Assert.Single(await newer.ReadGalleryAsync(null, f.First));
         Assert.Equal(before.Details.IndexId, after.Details.IndexId);
         Assert.Equal(before.Details.Tags, after.Details.Tags);
         Assert.Null(after.Details.Collection);
         using (var connection = new LibraryDatabase(f.Db).Open())
-            LibraryDatabase.Execute(connection, null, "DROP TABLE discovered_title_folders; DROP TABLE clip_collections; DROP TABLE collections; ALTER TABLE tags DROP COLUMN color; PRAGMA user_version=4;");
+            LibraryDatabase.Execute(connection, null, "DROP TABLE replay_union_members; DROP TABLE replay_unions; DROP TABLE discovered_title_folders; DROP TABLE clip_collections; DROP TABLE collections; ALTER TABLE tags DROP COLUMN color; PRAGMA user_version=4;");
         await Assert.ThrowsAsync<InvalidDataException>(() => new LibraryIndex(f.Db).ReadCollectionsAsync());
         Assert.True(File.Exists(f.First));
     }

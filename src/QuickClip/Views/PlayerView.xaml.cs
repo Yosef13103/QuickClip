@@ -96,7 +96,14 @@ public partial class PlayerView : UserControl
         Loaded += OnLoaded;
     }
 
-    /// <summary>Plays <paramref name="clips"/>[<paramref name="index"/>]; previous and next move through the list.</summary>
+    private bool _readOnlyPreview;
+
+    internal void SetReadOnlyPreview()
+    {
+        _readOnlyPreview = true;
+        HeaderActions.Visibility = FullScreenButton.Visibility = Visibility.Collapsed;
+    }
+
     internal void PlayLibrary(IReadOnlyList<ClipItem> clips)
     {
         string? previous = Current?.Path;
@@ -106,6 +113,7 @@ public partial class PlayerView : UserControl
         Play(clips, index);
     }
 
+    /// <summary>Plays <paramref name="clips"/>[<paramref name="index"/>]; previous and next move through the list.</summary>
     public void Play(IReadOnlyList<ClipItem> clips, int index)
     {
         if (clips.Count == 0)
@@ -228,7 +236,7 @@ public partial class PlayerView : UserControl
         int token = ++_openToken;
         _index = index;
         var clip = _clips[index];
-        DeleteButton.IsEnabled = SharedReplaySourceProtection.CanMutate(clip.Path);
+        DeleteButton.IsEnabled = !_readOnlyPreview && SharedReplaySourceProtection.CanMutate(clip.Path);
         TitleText.Text = clip.Title;
         InfoText.Text = string.Join("  ·  ", new[] { clip.Folder, clip.Ago, clip.SizeText, $"{index + 1} of {_clips.Count}" }.Where(s => s.Length > 0));
         PreviousButton.IsEnabled = FloatingPrevious.IsEnabled = index > 0;
@@ -261,7 +269,8 @@ public partial class PlayerView : UserControl
         {
             try
             {
-                markers = (await Task.Run(() => ClipDetailsStore.Read(new FileInfo(clip.Path), clip.Folder, null))).Bookmarks;
+                markers = clip.Details.IndexId.HasValue ? clip.Details.Bookmarks :
+                    (await Task.Run(() => ClipDetailsStore.Read(new FileInfo(clip.Path), clip.Folder, null))).Bookmarks;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -592,14 +601,14 @@ public partial class PlayerView : UserControl
             case Key.Up: Volume.Nudge(5); break;
             case Key.Down: Volume.Nudge(-5); break;
             case Key.M: Volume.ToggleMute(); break;
-            case Key.F or Key.F11: FullScreen_Click(this, e); break;
+            case Key.F or Key.F11 when !_readOnlyPreview: FullScreen_Click(this, e); break;
             case Key.Escape when _fullScreen: FullScreenRequested?.Invoke(false); break;
             case Key.Escape or Key.Back: BackRequested?.Invoke(); break;
             case Key.PageUp: Step(-1); break;
             case Key.PageDown: Step(1); break;
-            case Key.E: Edit_Click(this, e); break;
-            case Key.S: Share_Click(this, e); break;
-            case Key.Delete: if (!e.IsRepeat) Delete_Click(this, e); break;
+            case Key.E when !_readOnlyPreview: Edit_Click(this, e); break;
+            case Key.S when !_readOnlyPreview: Share_Click(this, e); break;
+            case Key.Delete when !_readOnlyPreview && !e.IsRepeat: Delete_Click(this, e); break;
             default: handled = false; break;
         }
         e.Handled = handled;

@@ -26,7 +26,8 @@ internal static class SharedReplayExporter
             sources.Count == 0 || Path.GetExtension(output).ToLowerInvariant() is not (".mp4" or ".mkv"))
             throw new ExportException("Unsupported shared clip destination or source count.");
         int audio = sources[0].Audio.Count;
-        if (audio > 16 || sources.Any(s => s.Video == null || s.Audio.Count != audio))
+        // Personal can record 16 independent endpoints plus its generated Full Mix.
+        if (audio > 17 || sources.Any(s => s.Video == null || s.Audio.Count != audio))
             throw new ExportException("Shared source video or audio tracks are missing.");
 
         var original = sources[0];

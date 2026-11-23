@@ -45,6 +45,7 @@ public partial class MainWindow : Window
             ? OpenGalleryCardAsync(path, null) : OpenInEditorAsync(path);
         Gallery.ExplicitOpenRequested += path => _ = OpenInEditorAsync(path);
         Gallery.CardOpenRequested += (path, card) => _ = OpenGalleryCardAsync(path, card);
+        Gallery.PrepareReplayCombinationAsync = PrepareReplayCombinationAsync;
         PlayerNav.Visibility = AppProfile.IsPersonal ? Visibility.Visible : Visibility.Collapsed;
         Gallery.PlaybackLibraryChanged += () =>
         {

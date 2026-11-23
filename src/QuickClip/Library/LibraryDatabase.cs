@@ -4,7 +4,7 @@ namespace QuickClip.Library;
 
 internal sealed class LibraryDatabase
 {
-    internal const int SchemaVersion = 7;
+    internal const int SchemaVersion = 8;
     private const int ApplicationId = 0x51434C49; // QCLI
     private readonly string _connectionString;
     private readonly object _initializationGate = new();
@@ -131,6 +131,38 @@ internal sealed class LibraryDatabase
                     );
                     """);
                 Execute(connection, transaction, "PRAGMA user_version=7;");
+                version = 7;
+            }
+            if (version == 7)
+            {
+                Execute(connection, transaction, """
+                    CREATE TABLE replay_unions(
+                        clip_id TEXT PRIMARY KEY REFERENCES clips(id),
+                        result_path TEXT NOT NULL,
+                        result_identity TEXT NOT NULL,
+                        result_created INTEGER NOT NULL,
+                        result_modified INTEGER NOT NULL,
+                        result_bytes INTEGER NOT NULL,
+                        media_path TEXT NOT NULL,
+                        media_identity TEXT NOT NULL,
+                        media_created INTEGER NOT NULL,
+                        media_modified INTEGER NOT NULL,
+                        media_bytes INTEGER NOT NULL,
+                        published_ticks INTEGER NOT NULL,
+                        active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
+                    );
+                    CREATE TABLE replay_union_members(
+                        union_id TEXT NOT NULL REFERENCES replay_unions(clip_id),
+                        clip_id TEXT NOT NULL REFERENCES clips(id),
+                        file_id TEXT NOT NULL,
+                        created_ticks INTEGER NOT NULL,
+                        modified_ticks INTEGER NOT NULL,
+                        bytes INTEGER NOT NULL,
+                        PRIMARY KEY(union_id,clip_id)
+                    );
+                    CREATE INDEX replay_union_member_clip ON replay_union_members(clip_id);
+                    PRAGMA user_version=8;
+                    """);
             }
             transaction.Commit();
         }

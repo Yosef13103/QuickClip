@@ -27,7 +27,7 @@ internal sealed partial class LibraryIndex
         if (!AppProfile.IsPersonal || !Recording.SharedReplayManifest.IsManifest(path))
             return Mp4Info.Read(path);
         var manifest = Recording.SharedReplayManifest.Read(path);
-        return new(manifest.Duration, manifest.CapturedAt);
+        return new(manifest.Duration, manifest.CapturedAt) { IsCombined = manifest.IsCombined };
     }
 
     public static LibraryIndex ForCurrentProfile()
@@ -213,11 +213,20 @@ internal sealed partial class LibraryIndex
                             continue;
                         }
                         if (!LibraryFiles.EligibleFile(path)) continue;
+                        // Combined manifests are registered by the same transaction
+                        // that supersedes the originals. A staged, orphaned or
+                        // externally copied result must never enter this index.
+                        if (Recording.SharedReplayManifest.IsCombinedPath(path) && !existing.ContainsKey(key)) continue;
 
                         // Hold a read handle while taking facts and reading the header.
                         using var handle = LibraryFiles.OpenMedia(path);
                         var stamp = LibraryFiles.ReadStamp(handle);
                         if (stamp.Bytes == 0) { unreadable.Add(key); continue; }
+                        if (Recording.SharedReplayManifest.IsCombinedPath(path) && existing[key].Stamp != stamp)
+                        {
+                            unreadable.Add(key);
+                            continue;
+                        }
                         if (existing.TryGetValue(key, out var previous) && previous.Stamp == stamp)
                         {
                             seen[key] = new(path, stamp, null, null);
@@ -225,6 +234,7 @@ internal sealed partial class LibraryIndex
                         }
                         var header = _readHeader(path);
                         headerReads++;
+                        if (header.IsCombined) continue;
                         var legacy = previous != null && previous.Stamp.SameOccupant(stamp)
                             ? null : LegacyLibraryMetadata.Read(_legacyDetails, path, stamp);
                         seen[key] = new(path, stamp, header, legacy);

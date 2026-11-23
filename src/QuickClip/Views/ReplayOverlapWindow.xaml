@@ -1,0 +1,81 @@
+<Window x:Class="QuickClip.Views.ReplayOverlapWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Overlapping clips" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Width="880" Height="620" MinWidth="640" MinHeight="420"
+        Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource PrimaryTextBrush}">
+    <Window.Resources>
+        <ResourceDictionary Source="/QuickClip;component/Themes/Styles.xaml" />
+    </Window.Resources>
+    <DockPanel Margin="20">
+        <TextBlock DockPanel.Dock="Top" Text="Overlapping clips" FontSize="{DynamicResource QuickClipText24}"
+                   FontWeight="SemiBold" Margin="0,0,0,12" />
+        <TextBlock DockPanel.Dock="Top" Text="Select clips to combine. Hold Shift to select a range. Undo combine restores the original Gallery cards."
+                   TextWrapping="Wrap"
+                   Margin="0,0,0,10" Style="{StaticResource Hint}" />
+        <Grid DockPanel.Dock="Bottom" Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock x:Name="SelectionSummary" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+                    <Label Target="{Binding ElementName=DurationCap}" Content="_Maximum seconds" Padding="0,4,8,4" />
+                    <TextBox x:Name="DurationCap" Width="70" MaxLength="4" TextChanged="SelectionChanged" />
+                </StackPanel>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
+                <Button Content="Cancel" IsCancel="True" Style="{StaticResource TextButton}" />
+                <Button x:Name="CombineButton" Content="Combine" Click="Combine_Click" Margin="8,0,0,0"
+                        MinWidth="95" Style="{StaticResource TextButton}" IsEnabled="False" />
+            </StackPanel>
+        </Grid>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="190" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <ListBox x:Name="Groups" AutomationProperties.Name="Overlap groups" Margin="0,0,12,0"
+                     DisplayMemberPath="Label" SelectionChanged="GroupChanged" />
+            <ListBox x:Name="Clips" Grid.Column="1" SelectionMode="Extended" SelectionChanged="SelectionChanged"
+                     AutomationProperties.Name="Clips in chronological order"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="6" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid Margin="5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="78" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border Background="{DynamicResource PanelBrush}" Width="74" Height="42">
+                                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="8,0,6,0">
+                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding Range}" FontSize="{DynamicResource QuickClipText12}" Margin="0,2,0,4" />
+                                <Grid Height="5" Background="{DynamicResource DividerBrush}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="{Binding Before}" />
+                                        <ColumnDefinition Width="{Binding Length}" />
+                                        <ColumnDefinition Width="{Binding After}" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="1" Background="{DynamicResource AccentBrush}" CornerRadius="2" />
+                                </Grid>
+                            </StackPanel>
+                            <Button Grid.Column="2" Content="Preview" Style="{StaticResource TextButton}"
+                                    Click="Preview_Click" VerticalAlignment="Center" />
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Grid>
+    </DockPanel>
+</Window>

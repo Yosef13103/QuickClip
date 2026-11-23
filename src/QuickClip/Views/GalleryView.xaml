@@ -302,6 +302,13 @@
                     </StackPanel>
                 </DockPanel>
 
+                <WrapPanel DockPanel.Dock="Top" Margin="0,0,14,6">
+                    <Button x:Name="FindOverlapsButton" Content="Find overlapping clips" Style="{StaticResource TextButton}"
+                            Click="FindOverlaps_Click" Visibility="Collapsed" />
+                    <Button x:Name="UndoCombineButton" Content="Undo combine" Style="{StaticResource TextButton}"
+                            Click="UndoCombine_Click" Visibility="Collapsed" />
+                </WrapPanel>
+
                 <Border x:Name="GameHub" DockPanel.Dock="Top" Margin="0,0,14,10" Padding="10" CornerRadius="8"
                         Background="{DynamicResource PanelBrush}" Visibility="Collapsed">
                     <WrapPanel>

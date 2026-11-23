@@ -834,7 +834,8 @@ internal sealed partial class Recorder
                     cancellationToken.ThrowIfCancellationRequested();
                     string? saveError = CaptureEngine.SaveReplayRange(partial,
                         range.FirstUs, range.LastUs, mediaTitle, position,
-                        out var savedSpan, out var savedVideo, out bool shortenedAtSessionStart);
+                        out var savedSpan, out var savedVideo, out bool shortenedAtSessionStart,
+                        packetProof: SharedReplayStore.ProofPath(partial));
                     if (saveError != null) throw new IOException(saveError);
                     TimeSpan? actualSegment = savedSpan.DurationUs > 0
                         ? ReplayMarkers.Time(savedSpan.DurationUs) : null;

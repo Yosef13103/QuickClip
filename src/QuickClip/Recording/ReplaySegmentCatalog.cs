@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using QuickClip.Library;
 using QuickClip.Media;
 
 namespace QuickClip.Recording;
@@ -10,7 +11,7 @@ namespace QuickClip.Recording;
 /// Deletion/replacement must fail closed until its stamps and references reconcile.
 /// Independent of the versioned Gallery index and excluded from shipped assets.
 /// </summary>
-internal sealed class ReplaySegmentCatalog
+internal sealed partial class ReplaySegmentCatalog
 {
     internal static ReplaySegmentCatalog Current { get; } = new(
         Path.Combine(AppProfile.LocalDirectory, "replay-timeline", "sources.sqlite3"));
@@ -36,7 +37,7 @@ internal sealed class ReplaySegmentCatalog
     internal sealed record Selection(Guid Id, Guid Session, IReadOnlyList<Part> Parts);
 
     /// <summary>Call only after final published file exists; does not mutate or copy media.</summary>
-    internal void Register(ReplaySaveReceipt saved)
+    internal void Register(ReplaySaveReceipt saved, MediaSource? proof = null, FileStamp? capturedStage = null)
     {
         if (saved.SessionId == Guid.Empty || saved.VideoOutput == null ||
             saved.VideoOutput.Width <= 0 || saved.VideoOutput.Height <= 0 ||
@@ -97,6 +98,15 @@ internal sealed class ReplaySegmentCatalog
                 ("$first_source", saved.FirstSourceId), ("$last_source", saved.LastSourceId),
                 ("$width", saved.VideoOutput.Width), ("$height", saved.VideoOutput.Height));
             insert.ExecuteNonQuery();
+            if (media.Stamp == capturedStage && proof is { Stamp: { Identity: not null, Bytes: > 40 and <= 64_001_000 } })
+            {
+                using var bind = Command(db, tx, """
+                    INSERT INTO packet_proofs(source_id,path,file_identity,created_ticks,modified_ticks,bytes)
+                    VALUES($id,$path,$identity,$created,$modified,$bytes);
+                    """, ("$id", sourceId), ("$path", proof.Path), ("$identity", proof.Stamp.Identity),
+                    ("$created", proof.Stamp.Created), ("$modified", proof.Stamp.Modified), ("$bytes", proof.Stamp.Bytes));
+                bind.ExecuteNonQuery();
+            }
             // The original save is already one logical selection of this source.
             // Later editing can create a new selection that references any
             // compatible subset of existing sources without copying their bytes.
@@ -163,7 +173,7 @@ internal sealed class ReplaySegmentCatalog
     /// compatibility. Adjacent source slices must cover one monotonic interval
     /// without duplicate coverage or unrepresented gaps.
     /// </summary>
-    internal Selection CreateSelection(Guid session, IReadOnlyList<Part> parts)
+    internal Selection CreateSelection(Guid session, IReadOnlyList<Part> parts, Guid? selectionId = null)
     {
         if (session == Guid.Empty || parts == null || parts.Count is < 1 or > 128)
             throw new ArgumentException("A selection requires 1–128 verified source slices.", nameof(parts));
@@ -199,7 +209,7 @@ internal sealed class ReplaySegmentCatalog
                     actual.Stamp.Modified != modified || actual.Stamp.Bytes != bytes)
                     throw new InvalidDataException("An edited or replaced source cannot be referenced.");
             }
-            var id = Guid.NewGuid();
+            var id = selectionId ?? Guid.NewGuid();
             using (var insert = Command(db, tx, """
                 INSERT INTO selections(id,session) VALUES($id,$session);
                 """, ("$id", id.ToString("N")), ("$session", session.ToString("N"))))
@@ -332,6 +342,11 @@ internal sealed class ReplaySegmentCatalog
               PRIMARY KEY(selection_id,ordinal)
             );
             CREATE INDEX IF NOT EXISTS selection_parts_source ON selection_parts(source_id);
+            CREATE TABLE IF NOT EXISTS packet_proofs(
+              source_id TEXT PRIMARY KEY REFERENCES sources(id),
+              path TEXT NOT NULL, file_identity TEXT NOT NULL, created_ticks INTEGER NOT NULL,
+              modified_ticks INTEGER NOT NULL, bytes INTEGER NOT NULL
+            );
             """;
         cmd.ExecuteNonQuery();
         return db;

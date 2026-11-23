@@ -19,6 +19,7 @@ internal sealed record SharedReplayManifest(
     internal const string Extension = ".qclip";
     internal const int CurrentVersion = 1;
     internal const string PoolFolder = ".quickclip-sources";
+    internal const string CombinedPrefix = ".quickclip-combined-";
     internal const int MaxBytes = 262_144;
     internal const int MaxSlices = 128;
 
@@ -30,6 +31,8 @@ internal sealed record SharedReplayManifest(
         long CreatedTicks, long ModifiedTicks, long Bytes,
         long SourceFirstUs, long SourceLastUs,
         long FirstUs, long LastUs, int Width, int Height);
+
+    public bool IsCombined { get; init; }
 
     internal double Duration => (LastUs - FirstUs) / 1_000_000d;
 
@@ -65,6 +68,9 @@ internal sealed record SharedReplayManifest(
 
     internal static bool IsManifest(string path) =>
         Path.GetExtension(path).Equals(Extension, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsCombinedPath(string path) => IsManifest(path) &&
+        Path.GetFileNameWithoutExtension(path).StartsWith(CombinedPrefix, StringComparison.OrdinalIgnoreCase);
 
     internal static SharedReplayManifest FromSources(string root, Guid session, long epoch,
         DateTimeOffset capturedAt, string game,
@@ -115,13 +121,13 @@ internal sealed record SharedReplayManifest(
         if (Version != CurrentVersion || Id == Guid.Empty || Session == Guid.Empty ||
             Epoch <= 0 || string.IsNullOrWhiteSpace(Game) || Game.Length > 256 ||
             FirstUs < 0 || LastUs <= FirstUs ||
-            Slices is null || Slices.Length is < 1 or > MaxSlices ||
+            Slices is null || Slices.Length is < 1 or > MaxSlices || (IsCombined && Slices.Length != 1) ||
             LastUs - FirstUs > 3_600_000_000L)
             throw new InvalidDataException("Unsupported or invalid shared clip metadata.");
         long next = FirstUs;
         foreach (var p in Slices)
         {
-            if (p.Source == Guid.Empty || string.IsNullOrWhiteSpace(p.RelativePath) ||
+            if (p is null || p.Source == Guid.Empty || string.IsNullOrWhiteSpace(p.RelativePath) ||
                 string.IsNullOrWhiteSpace(p.Identity) || p.Identity.Length > 128 ||
                 p.CreatedTicks <= 0 || p.ModifiedTicks <= 0 || p.Bytes <= 0 ||
                 p.Width <= 0 || p.Height <= 0 ||
@@ -134,15 +140,18 @@ internal sealed record SharedReplayManifest(
         if (next != LastUs) throw new InvalidDataException("Shared clip has a timeline gap.");
     }
 
-    internal static string ResolveSource(string root, string relative)
+    internal static string ResolveSource(string root, string relative, bool combined = false)
     {
         string pool = Pool(root);
         if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) ||
             relative.Contains(':') || relative.Any(char.IsControl))
             throw new InvalidDataException("Shared source path is not local and relative.");
         string path = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
-        if (!LibraryFiles.Within(path, pool) ||
-            !Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+        bool original = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
+        bool packed = combined && Path.GetExtension(path).Equals(".mp4", StringComparison.OrdinalIgnoreCase) &&
+            Path.GetFileNameWithoutExtension(path).StartsWith("union-", StringComparison.Ordinal) &&
+            Guid.TryParseExact(Path.GetFileNameWithoutExtension(path)[6..], "N", out _);
+        if (!LibraryFiles.Within(path, pool) || !(original || packed))
             throw new InvalidDataException("Shared source escapes the app-owned MKV pool.");
         return path;
     }
@@ -159,7 +168,7 @@ internal sealed record SharedReplayManifest(
         for (int i = 0; i < Slices.Length; ++i)
         {
             var slice = Slices[i];
-            string path = ResolveSource(root, slice.RelativePath);
+            string path = ResolveSource(root, slice.RelativePath, IsCombined);
             var actual = MediaSource.Capture(path);
             if (actual.Stamp.Identity != slice.Identity ||
                 actual.Stamp.Created != slice.CreatedTicks ||
@@ -181,10 +190,26 @@ internal sealed record SharedReplayManifest(
     internal (string Input, IDisposable Sources) OpenMpvEdl(string path, AppSettings settings,
         CancellationToken token = default)
     {
-        var sources = ResolveSources(path, settings);
-        var verified = MediaSource.HoldVerifiedPaths(sources, token);
-        try { return (FormatMpvEdl(verified.Paths), verified.Reads); }
-        catch { verified.Reads.Dispose(); throw; }
+        var manifest = MediaSource.Capture(path);
+        var ownership = MediaOwnership.Current.TryAcquirePlayback(manifest) ??
+            throw new ExportException("This clip is being combined. Try opening it again.");
+        try
+        {
+            var sources = ResolveSources(path, settings);
+            var verified = MediaSource.HoldVerifiedPaths(sources, token);
+            try { return (FormatMpvEdl(verified.Paths), new PlaybackReads(verified.Reads, ownership)); }
+            catch { verified.Reads.Dispose(); throw; }
+        }
+        catch { ownership.Dispose(); throw; }
+    }
+
+    private sealed class PlaybackReads(IDisposable sources, IDisposable ownership) : IDisposable
+    {
+        public void Dispose()
+        {
+            sources.Dispose();
+            ownership.Dispose();
+        }
     }
 
     private string FormatMpvEdl(string[] paths)

@@ -316,7 +316,7 @@ internal static partial class CaptureEngine
     /// logical manifest interval, never assume frame-aligned file boundaries.</summary>
     internal static string? SaveReplayRange(string path, long fromUs, long toUs,
         string title, ReplayPosition position, out ReplaySpan span, out ReplayVideo video,
-        out bool shortenedAtSessionStart, ReplayAnchor[]? standaloneAnchors = null)
+        out bool shortenedAtSessionStart, ReplayAnchor[]? standaloneAnchors = null, string? packetProof = null)
     {
         if (position.Session == 0 || position.Source <= 0 || fromUs < 0 || toUs <= fromUs ||
             toUs > position.EventUs || Path.GetExtension(path) != ".mkv")
@@ -324,7 +324,7 @@ internal static partial class CaptureEngine
         var error = new char[1024];
         int status = qc_save_replay_epoch_range_with_video(path, fromUs, toUs, title, position.Session, position.Source,
             out span, out video, standaloneAnchors, standaloneAnchors?.Length ?? 0,
-            standaloneAnchors == null ? 0 : 1, error, error.Length);
+            standaloneAnchors == null ? 0 : 1, error, error.Length, packetProof);
         shortenedAtSessionStart = status == 2;
         return status != 0 ? null : new string(error).TrimEnd('\0');
     }
@@ -396,7 +396,7 @@ internal static partial class CaptureEngine
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_epoch_range_with_video(
         string path, long fromUs, long toUs, string title, long session, long source,
         out ReplaySpan span, out ReplayVideo video, [In, Out] ReplayAnchor[]? anchors, int count, int roundStartForward,
-        [Out] char[] error, int errorLength);
+        [Out] char[] error, int errorLength, string? packetProof);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_with_video(string path, int seconds, string title,
         long session, long requestUs, out ReplaySpan span, [In, Out] ReplayAnchor[] anchors, int count, out ReplayVideo video,
         [Out] char[] error, int errorLength);

@@ -19,6 +19,8 @@ internal sealed class PersonalLibrary : IClipAnnotationActions, ILibraryInventor
 
     private readonly SemaphoreSlim _scanGate = new(1);
     private readonly Lazy<LibraryIndex> _index = new(LibraryIndex.ForCurrentProfile);
+    internal Recording.ReplayOverlapService ReplayOverlaps => new(_index.Value, Recording.ReplaySegmentCatalog.Current);
+    internal Task<bool> UndoReplayUnionAsync(CancellationToken token) => _index.Value.UndoReplayUnionAsync(AppSettings.Current, token);
 
     internal async Task<(List<ClipItem> Clips, LibraryScanResult Scan)> LoadAsync(
         string root, string[] exclusions, string[]? scopes, CancellationToken token,

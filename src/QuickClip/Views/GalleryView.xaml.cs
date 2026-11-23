@@ -135,6 +135,7 @@ public partial class GalleryView : UserControl
         GalleryDetailsEditor.AutoSaved += ApplyClipDetails;
         AnnotationActions = PersonalLibrary.Current;
         StorageButton.Visibility = PersonalAnnotations ? Visibility.Visible : Visibility.Collapsed;
+        UpdateOverlapButtons();
         StoragePane.BackRequested += () =>
         {
             CloseStorage();
@@ -266,6 +267,7 @@ public partial class GalleryView : UserControl
 
     internal void RefreshConfiguredSources()
     {
+        UpdateOverlapButtons();
         if (_released) return;
         var settings = AppSettings.Current;
         _configuredThumbnailSources = [settings.ClipsFolder, .. SavedRecordingFolders.Additional(settings)];

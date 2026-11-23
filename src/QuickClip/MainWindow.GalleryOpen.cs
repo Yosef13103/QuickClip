@@ -20,6 +20,21 @@ public partial class MainWindow
     private EditorView? _galleryStagedEditor;
     private GalleryOpenVisual? _galleryOpenVisual;
 
+    private async Task<bool> PrepareReplayCombinationAsync(IReadOnlyList<string> paths)
+    {
+        CancelGalleryOpen();
+        if (_galleryOpenTask is { } opening) await opening;
+        if (_closing) return false;
+        if (!Gallery.IsVisible && !await ShowPageAsync(Gallery)) return false;
+        if (_editor is { CurrentFile: { } path } editor && EditorSource.Matches(path, paths))
+        {
+            if (!await editor.FlushForNavigationAsync()) return false;
+            editor.SuspendPagePreview();
+        }
+        _player?.Unload();
+        return await Gallery.FlushAnnotationsAsync();
+    }
+
     private void CancelGalleryOpen()
     {
         _galleryOpenVisual?.Dispose();

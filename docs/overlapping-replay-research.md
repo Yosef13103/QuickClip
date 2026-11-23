@@ -1,6 +1,18 @@
 # Overlapping replay joining — research and implementation contract
 
-Status: research only; no new runtime joining, metadata migration, or deletion code enabled.
+## Manual Gallery implementation
+
+Use **Find overlapping clips** in the indexed Personal Gallery. Review each chronological group, preview clips, and select a continuous range before choosing **Combine**. The duration limit defaults to 600 seconds and accepts 30–3600 seconds. Separate clips remain the recording default.
+
+New shared captures bind their manifest selection to the existing source catalog. The native save also records original packet timing, video sequence, stream timebases and encoder skip-sample data before Matroska rebases timestamps. Combination requires those records and the original file identities. Native validation checks the epoch, stream configuration and extradata, packet continuity, and overlapping payloads. Older clips without this proof remain independent.
+
+When the selected clips share one verified source, their union references it directly. A multi-source union uses a new, immutable stream-copy MP4 in the replay pool so that playback crosses its internal seams on one decoder timeline. The `.qclip` retains the selected logical bounds. Native validation reads back the packed timestamps and packet payloads before publication.
+
+Gallery schema 8 commits the result and its suppression of the selected original cards together. **Undo combine** restores the originals under their existing IDs. If the published result becomes unavailable, Gallery shows the available originals again. Files published before an interrupted catalog commit stay outside Gallery. The source pool retains originals, combined media, and orphaned output for the existing conservative retention policy. Undo a combined result before extending the selection with additional originals.
+
+Automatic modes remain future work. Physical Windows capture, owner playback and visual acceptance, and matched latency measurements are pending. The earlier destructive Shell and Project review remains blocked.
+
+## Original research contract
 
 ## Product behavior
 

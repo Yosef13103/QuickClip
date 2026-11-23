@@ -209,7 +209,7 @@ internal static class ClipLibrary
         };
         foreach (var path in files)
         {
-            if (!IsClipFile(path)) continue;
+            if (!IsClipFile(path) || Recording.SharedReplayManifest.IsCombinedPath(path)) continue;
             try
             {
                 var file = new FileInfo(path);
@@ -227,6 +227,7 @@ internal static class ClipLibrary
                     old.File.CreationTimeUtc == file.CreationTimeUtc ? old.Header :
                     cached != null ? new ClipHeader(cached.RecordedDurationSeconds, cached.CapturedAt) :
                     ReadHeader(path);
+                if (header.IsCombined) continue;
                 clips.Add(new ClipItem(file, cached ?? ClipDetailsStore.Read(file, game, header.CaptureTime), header));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
@@ -244,7 +245,7 @@ internal static class ClipLibrary
         if (AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path))
         {
             var logical = Recording.SharedReplayManifest.Read(path);
-            return new(logical.Duration, logical.CapturedAt);
+            return new(logical.Duration, logical.CapturedAt) { IsCombined = logical.IsCombined };
         }
         if (!AppProfile.IsPersonal || Path.GetExtension(path).ToLowerInvariant() is not (".mkv" or ".webm"))
             return Mp4Info.Read(path);
@@ -262,7 +263,10 @@ internal static class ClipLibrary
     }
 }
 
-internal readonly record struct ClipHeader(double? Duration, DateTimeOffset? CaptureTime);
+internal readonly record struct ClipHeader(double? Duration, DateTimeOffset? CaptureTime)
+{
+    internal bool IsCombined { get; init; }
+}
 
 /// <summary>Reads MP4/MOV duration and creation time from the movie header without decoding media.</summary>
 internal static class Mp4Info

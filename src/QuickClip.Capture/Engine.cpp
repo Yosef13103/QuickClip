@@ -1,6 +1,7 @@
 #include "GroupCapture.h"
 #include "Engine.h"
 #include "GpuScale.h"
+#include "ReplayUnion.h"
 
 #include <dxgi1_2.h>
 #include <timeapi.h>
@@ -1772,7 +1773,8 @@ namespace qc
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
         QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t requestUs, QcReplayVideo* savedVideo,
-        int64_t requestedFromUs, bool* shortenedAtSessionStart, int64_t requiredSource, bool roundStartForward)
+        int64_t requestedFromUs, bool* shortenedAtSessionStart, int64_t requiredSource, bool roundStartForward,
+        const wchar_t* packetProof)
     {
         if (VideoSourceLost())
         {
@@ -1876,6 +1878,9 @@ namespace qc
         if (!matroska) av_dict_set(&options, "movflags", "+faststart", 0);
         if (ret >= 0) ret = avformat_write_header(out, &options);
         av_dict_free(&options);
+
+        if (ret >= 0 && packetProof && matroska && requiredSource > 0)
+            WriteReplayUnionProof(packetProof, shared_->replaySession, requiredSource, startUs, entries, sourceBase);
 
         for (auto& e : entries)
         {
