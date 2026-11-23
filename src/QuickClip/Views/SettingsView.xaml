@@ -485,6 +485,23 @@
                         </StackPanel>
                     </Border>
 
+                    <StackPanel x:Name="ReplayOverlapPanel" Visibility="Collapsed" IsEnabled="False" Margin="0,14,0,0">
+                        <TextBlock Text="Overlapping clips" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <ComboBox x:Name="OverlapModeCombo" SelectionChanged="OverlapMode_Changed"
+                                  AutomationProperties.Name="Overlapping clips" />
+                        <TextBlock x:Name="OverlapModeHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
+                                   AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock Text="Maximum combined clip length (seconds)" TextWrapping="Wrap" Margin="0,8,0,4" />
+                        <StackPanel Orientation="Horizontal">
+                            <TextBox x:Name="OverlapLimitBox" MinWidth="80"
+                                     AutomationProperties.Name="Maximum combined clip length in seconds" />
+                            <Button Content="Apply" Click="OverlapLimit_Apply" Margin="8,0,0,0"
+                                    AutomationProperties.Name="Apply combined clip length limit" />
+                        </StackPanel>
+                        <TextBlock x:Name="OverlapLimitHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
+                                   AutomationProperties.LiveSetting="Polite" />
+                    </StackPanel>
+
                     <StackPanel x:Name="RecordingQualityControls">
                     <Border x:Name="SetupQualityPresets" Visibility="Collapsed" Background="{DynamicResource CardBrush}" CornerRadius="8" Padding="12" Margin="0,10,0,8">
                         <StackPanel>

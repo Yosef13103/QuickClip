@@ -5,6 +5,8 @@ using QuickClip.Discovery;
 
 namespace QuickClip;
 
+internal enum ReplayOverlapMode { Separate, ExtendPrevious, CombineAfterRecording }
+
 /// <summary>User preferences persisted in the active application profile.</summary>
 internal sealed class AppSettings
 {
@@ -59,6 +61,20 @@ internal sealed class AppSettings
         ? CaptureEngine.NvencSpeed.FastestP2 : CaptureEngine.NvencSpeed.BalancedP4;
     public bool RecordingDiagnostics { get; set; }
     public int BufferSeconds { get; set; } = 60;
+    internal const int MinimumCombinedReplaySeconds = 30;
+    internal const int MaximumCombinedReplaySecondsLimit = 3600;
+    internal const int DefaultCombinedReplaySeconds = 600;
+
+    [JsonConverter(typeof(ReplayOverlapModeConverter))]
+    public ReplayOverlapMode OverlapMode { get; set; } = ReplayOverlapMode.Separate;
+
+    private int _maximumCombinedReplaySeconds = DefaultCombinedReplaySeconds;
+    public int MaximumCombinedReplaySeconds
+    {
+        get => _maximumCombinedReplaySeconds;
+        set => _maximumCombinedReplaySeconds = Math.Clamp(value, MinimumCombinedReplaySeconds, MaximumCombinedReplaySecondsLimit);
+    }
+
     public bool CaptureCursor { get; set; } = true;
     public bool PreferGameWindow { get; set; } = AppProfile.IsPersonal;
     // Discord companion capture is always opt-in, separately from display/game permission.
@@ -251,6 +267,32 @@ internal sealed class AppSettings
     }
 
     internal string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
+
+    private sealed class ReplayOverlapModeConverter : JsonConverter<ReplayOverlapMode>
+    {
+        public ReplayOverlapModeConverter() { }
+
+        public override ReplayOverlapMode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                string? name = reader.GetString();
+                if (Enum.TryParse(name, ignoreCase: true, out ReplayOverlapMode mode) &&
+                    string.Equals(name, Enum.GetName(mode), StringComparison.OrdinalIgnoreCase))
+                    return mode;
+            }
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int number) &&
+                Enum.IsDefined((ReplayOverlapMode)number))
+                return (ReplayOverlapMode)number;
+
+            // An unrecognized policy must not opt in or discard the rest of the profile.
+            reader.Skip();
+            return ReplayOverlapMode.Separate;
+        }
+
+        public override void Write(Utf8JsonWriter writer, ReplayOverlapMode value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(Enum.GetName(value) ?? nameof(ReplayOverlapMode.Separate));
+    }
 
     /// <summary>Debug runs that point QuickClip at test folders must not overwrite the real settings.</summary>
     internal static bool SaveDisabled { get; set; }
