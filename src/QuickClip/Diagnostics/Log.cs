@@ -15,7 +15,8 @@ internal static class Log
     {
         if (!AppProfile.IsPersonal || Environment.GetEnvironmentVariable("QUICKCLIP_DEV_DIAGNOSTICS") != "1") return;
         SetEnabled(true);
-        _development = new(Buffer, Path.Combine(AppProfile.LocalDirectory, "diagnostics"));
+        bool replayMemory = Environment.GetEnvironmentVariable("QUICKCLIP_REPLAY_MEMORY_DIAGNOSTICS") == "1";
+        _development = new(Buffer, Path.Combine(AppProfile.LocalDirectory, "diagnostics"), replayMemory);
         _dispatcherProbe = new DispatcherProbe(dispatcher);
         Event(DiagnosticCategory.General, "Development diagnostics enabled");
     }

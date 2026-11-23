@@ -22,6 +22,14 @@ namespace qc
     constexpr int SampleRate = 48000;
     constexpr int Channels = 2;
 
+    // The encoder's packet is reusable. Transfer its buffer and side data without cloning them.
+    inline AVPacket* MoveEncodedPacket(AVPacket* packet)
+    {
+        AVPacket* owned = av_packet_alloc();
+        if (owned) av_packet_move_ref(owned, packet);
+        return owned;
+    }
+
     /// Microseconds on the performance counter. Every timestamp in the engine uses this clock, which is also
     /// the clock WASAPI reports packet times in, so audio and video line up without drift.
     inline int64_t NowUs()

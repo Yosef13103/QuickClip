@@ -119,6 +119,37 @@ namespace qc
         seconds = oldest < 0 ? 0 : std::min<double>((newestVideoUs_ - oldest) / 1e6, windowUs_ / 1e6);
     }
 
+    bool PacketRing::TryMemoryStats(QcReplayMemoryStats& stats)
+    {
+        std::unique_lock guard(lock_, std::try_to_lock);
+        if (!guard) return false;
+        stats = {};
+        int64_t firstUs = INT64_MAX, lastUs = INT64_MIN, firstVideoUs = INT64_MAX;
+        for (const auto& e : entries_)
+        {
+            const AVPacket& packet = *e.packet;
+            firstUs = std::min(firstUs, e.timeUs);
+            lastUs = std::max(lastUs, e.timeUs);
+            if (e.stream == 0)
+            {
+                ++stats.videoPackets;
+                stats.videoPayloadBytes += packet.size;
+                firstVideoUs = std::min(firstVideoUs, e.timeUs);
+            }
+            else
+            {
+                ++stats.audioPackets;
+                stats.audioPayloadBytes += packet.size;
+            }
+            if (packet.buf) stats.referencedBufferBytes += packet.buf->size;
+            for (int i = 0; i < packet.side_data_elems; ++i)
+                stats.sideDataBytes += packet.side_data[i].size;
+        }
+        if (!entries_.empty()) stats.retainedSpanUs = lastUs - firstUs;
+        if (stats.videoPackets) stats.videoSpanUs = newestVideoUs_ - firstVideoUs;
+        return true;
+    }
+
     void PacketRing::Clear()
     {
         std::lock_guard guard(lock_);
@@ -786,8 +817,8 @@ namespace qc
                             // Serialize publication with revocation and source generation.
                             std::lock_guard lock(s->videoLock);
                             if(current() && revision==s->companionRevision)
-                                if(auto copy=av_packet_clone(packet)) {
-                                    s->PushVideoLocked(copy,timeUs,key,source,NowUs());
+                                if (auto* owned = MoveEncodedPacket(packet)) {
+                                    s->PushVideoLocked(owned,timeUs,key,source,NowUs());
                                     s->hasVideoOutput = true;
                                 }
                         }
@@ -1144,8 +1175,8 @@ namespace qc
                     {
                         std::lock_guard guard(s->videoLock);
                         if (current())
-                            if (AVPacket* copy = av_packet_clone(packet))
-                                s->PushVideoLocked(copy, timeUs, key, source, NowUs());
+                            if (auto* owned = MoveEncodedPacket(packet))
+                                s->PushVideoLocked(owned, timeUs, key, source, NowUs());
                     }
                     if (diagnostics)
                     {
@@ -1512,6 +1543,12 @@ namespace qc
         if (watchThread_.joinable()) watchThread_.join();
         if (audioThread_.joinable()) audioThread_.join();
         {
+            // A stalled video worker can keep Shared alive after this engine stops. Wait for any in-flight
+            // packet publication under videoLock, then release the replay independently of that worker.
+            std::lock_guard guard(shared_->videoLock);
+            shared_->ring.Clear();
+        }
+        {
             std::lock_guard guard(sourcesLock_);
             sources_.clear();
         }
@@ -1626,6 +1663,30 @@ namespace qc
         position.session = shared_->replaySession;
         position.eventUs = NowUs() - shared_->t0;
         shared_->ring.Position(position);
+    }
+
+    bool Engine::TestStoppedReplayOwnership()
+    {
+        QcConfig config{};
+        config.bufferSeconds = 60;
+        auto engine = std::make_unique<Engine>(config, false, nullptr, 0, QcVideoOptions{}, nullptr, nullptr);
+        auto workerState = engine->shared_;
+        auto* packet = av_packet_alloc();
+        if (!packet || av_new_packet(packet, 1) < 0)
+        {
+            av_packet_free(&packet);
+            return false;
+        }
+        auto* observer = av_buffer_ref(packet->buf);
+        workerState->ring.Push(packet, 0, 0, true, 1);
+        QcReplayMemoryStats memory{};
+        const bool before = workerState->ring.TryMemoryStats(memory) && memory.videoPayloadBytes == 1 &&
+            observer && av_buffer_get_ref_count(observer) == 2;
+        engine.reset();
+        const bool released = before && workerState->ring.TryMemoryStats(memory) &&
+            memory.videoPackets == 0 && memory.referencedBufferBytes == 0 && av_buffer_get_ref_count(observer) == 1;
+        av_buffer_unref(&observer);
+        return released;
     }
 
     bool Engine::TestAuthorizedVideoInvalidation(bool stall)
@@ -1880,6 +1941,11 @@ namespace qc
             signals[i].nonzeroMixerBlocks = tracks_[signals[i].trackIndex]->mixer->NonzeroBlocks();
         }
         return count;
+    }
+
+    bool Engine::TryReplayMemoryStats(QcReplayMemoryStats& stats)
+    {
+        return shared_->ring.TryMemoryStats(stats);
     }
 
     void Engine::GetStats(QcStats& stats)

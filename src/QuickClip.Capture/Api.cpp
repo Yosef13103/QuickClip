@@ -2,6 +2,7 @@
 #include "Engine.h"
 #include <algorithm>
 #include <cmath>
+#include <future>
 
 #include <shared_mutex>
 
@@ -526,6 +527,12 @@ extern "C"
         return 1;
     }
 
+    __declspec(dllexport) int qc_try_get_replay_memory_stats(QcReplayMemoryStats* stats)
+    {
+        std::shared_lock guard(g_engineLock, std::try_to_lock);
+        return guard && g_engine && stats && g_engine->TryReplayMemoryStats(*stats);
+    }
+
     __declspec(dllexport) int qc_video_source_lost()
     {
         std::shared_lock guard(g_engineLock);
@@ -582,14 +589,14 @@ extern "C"
     }
 
     // Deterministic packet fixture for the managed tests. No encoder, audio endpoints or desktop are opened.
-    struct QcTestReplayFrame { int64_t timeUs, source; int key, clearBefore; };
+    struct QcTestReplayFrame { int64_t timeUs, source; int key, clearBefore, audioOffsetUs; };
 
     __declspec(dllexport) int qc_test_replay_ring(const QcTestReplayFrame* frames, int frameCount, int bufferSeconds,
         int requestedSeconds, int64_t requestUs, QcReplayPosition* position, QcReplaySpan* span,
-        QcReplayAnchor* anchors, int anchorCount, int* streamCounts)
+        QcReplayAnchor* anchors, int anchorCount, int* streamCounts, QcReplayMemoryStats* memory)
     {
         if (!frames || frameCount < 1 || frameCount > 1024 || bufferSeconds < 1 || requestedSeconds < 1 ||
-            !position || !span || !streamCounts || anchorCount < 0 || anchorCount > 128 || (anchorCount && !anchors)) return 0;
+            !position || !span || !streamCounts || !memory || anchorCount < 0 || anchorCount > 128 || (anchorCount && !anchors)) return 0;
         qc::PacketRing ring(static_cast<int64_t>(bufferSeconds) * 1'000'000);
         for (int i = 0; i < frameCount; ++i)
         {
@@ -599,9 +606,17 @@ extern "C"
             {
                 auto* packet = av_packet_alloc();
                 if (!packet) return 0;
-                ring.Push(packet, stream, frame.timeUs, stream == 0 && frame.key != 0, frame.source);
+                if (av_new_packet(packet, stream == 0 ? 100 : stream) < 0 ||
+                    (stream == 0 && !av_packet_new_side_data(packet, AV_PKT_DATA_NEW_EXTRADATA, 4)))
+                {
+                    av_packet_free(&packet);
+                    return 0;
+                }
+                const int64_t timeUs = stream == 0 ? frame.timeUs : frame.timeUs + frame.audioOffsetUs;
+                ring.Push(packet, stream, timeUs, stream == 0 && frame.key != 0, frame.source);
             }
         }
+        if (!ring.TryMemoryStats(*memory)) return 0;
         *position = {};
         position->eventUs = requestUs;
         ring.Position(*position);
@@ -615,5 +630,66 @@ extern "C"
             av_packet_free(&entry.packet);
         }
         return !packets.empty();
+    }
+
+    __declspec(dllexport) int qc_test_replay_packet_ownership()
+    {
+        qc::PacketRing ring(1'000'000);
+        auto packet = std::unique_ptr<AVPacket, void(*)(AVPacket*)>(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
+        if (!packet || av_new_packet(packet.get(), 1) < 0) return 0;
+        auto* sideData = av_packet_new_side_data(packet.get(), AV_PKT_DATA_NEW_EXTRADATA, 1);
+        if (!sideData) return 0;
+        *sideData = 42;
+        *packet->data = 17;
+        packet->pts = 50;
+        auto* originalBuffer = packet->buf;
+        auto* cloned = av_packet_clone(packet.get());
+        const bool cloneCopiesSideData = cloned && cloned->buf != originalBuffer && cloned->data == packet->data &&
+            cloned->side_data_elems == 1 && cloned->side_data[0].data != sideData;
+        av_packet_free(&cloned);
+        if (!cloneCopiesSideData) return 0;
+
+        auto* owned = qc::MoveEncodedPacket(packet.get());
+        if (!owned) return 0;
+        ring.Push(owned, 0, 0, true, 1);
+        if (packet->buf || packet->size || packet->side_data_elems || owned->buf != originalBuffer ||
+            owned->side_data_elems != 1 || owned->side_data[0].data != sideData ||
+            owned->pts != 50 || av_buffer_get_ref_count(owned->buf) != 1) return 0;
+
+        auto snapshot = [&] {
+            int64_t startUs = -1;
+            return ring.Snapshot(0, 1'000'000, startUs);
+        };
+        auto pending = std::async(std::launch::async, snapshot);
+        auto first = snapshot();
+        auto second = pending.get();
+        AVPacket* a = first.size() == 1 ? first.front().packet : nullptr;
+        AVPacket* b = second.size() == 1 ? second.front().packet : nullptr;
+        bool ok = a && b && a->data == owned->data && b->data == owned->data &&
+            a->side_data_elems == 1 && b->side_data_elems == 1 &&
+            a->side_data[0].data != sideData && b->side_data[0].data != sideData &&
+            a->side_data[0].data != b->side_data[0].data && av_buffer_get_ref_count(a->buf) == 3;
+        if (ok)
+        {
+            // Reuse the receive packet and advance far enough to evict the saved packet.
+            ok = av_new_packet(packet.get(), 2) == 0;
+            auto* next = ok ? qc::MoveEncodedPacket(packet.get()) : nullptr;
+            if (next) ring.Push(next, 0, 4'000'000, true, 2);
+            ok = next && av_buffer_get_ref_count(b->buf) == 2;
+            ring.Clear();
+            a->pts = 100;
+            *a->side_data[0].data = 0;
+            av_packet_free(&first.front().packet);
+            ok = ok && av_buffer_get_ref_count(b->buf) == 1 && b->pts == 50 &&
+                *b->data == 17 && *b->side_data[0].data == 42;
+        }
+        for (auto& e : first) av_packet_free(&e.packet);
+        for (auto& e : second) av_packet_free(&e.packet);
+        return ok;
+    }
+
+    __declspec(dllexport) int qc_test_stopped_replay_ownership()
+    {
+        return qc::Engine::TestStoppedReplayOwnership();
     }
 }

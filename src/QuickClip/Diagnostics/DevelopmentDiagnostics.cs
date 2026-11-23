@@ -1,7 +1,10 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Windows.Threading;
+using QuickClip.Recording;
 
 namespace QuickClip;
 
@@ -12,8 +15,8 @@ internal sealed class DevelopmentDiagnostics
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
 
-    internal DevelopmentDiagnostics(DiagnosticBuffer buffer, string directory) =>
-        _worker = Task.Run(() => DrainAsync(buffer, directory));
+    internal DevelopmentDiagnostics(DiagnosticBuffer buffer, string directory, bool replayMemory = false) =>
+        _worker = Task.Run(() => DrainAsync(buffer, directory, replayMemory));
 
     internal Task StopAsync()
     {
@@ -21,7 +24,7 @@ internal sealed class DevelopmentDiagnostics
         return _worker;
     }
 
-    private async Task DrainAsync(DiagnosticBuffer buffer, string directory)
+    private async Task DrainAsync(DiagnosticBuffer buffer, string directory, bool replayMemory)
     {
         string session = Guid.NewGuid().ToString("N");
         string build = typeof(Log).Assembly
@@ -32,9 +35,15 @@ internal sealed class DevelopmentDiagnostics
         string path = Path.Combine(directory, "development.log");
         string header = $"{session} {DateTimeOffset.UtcNow:O} session start build={build} profile={profile}";
         bool start = true;
+        long nextMemorySample = 0;
         while (true)
         {
             bool stopping = _stop.IsCancellationRequested;
+            if (replayMemory && !stopping && Environment.TickCount64 >= nextMemorySample)
+            {
+                nextMemorySample = Environment.TickCount64 + 5000;
+                SampleReplayMemory(buffer);
+            }
             var batch = buffer.Read(ref cursor, incremental: true);
             if (start || batch != null)
             {
@@ -49,6 +58,29 @@ internal sealed class DevelopmentDiagnostics
             if (stopping) break;
             try { await timer.WaitForNextTickAsync(_stop.Token); }
             catch (OperationCanceledException) { } // Drain once more for an orderly exit.
+        }
+    }
+
+    private static void SampleReplayMemory(DiagnosticBuffer buffer)
+    {
+        try
+        {
+            if (!buffer.Enabled || !CaptureEngine.TryGetReplayMemoryStats(out var ring)) return;
+            using var process = Process.GetCurrentProcess();
+            long workingSet = process.WorkingSet64;
+            long privateBytes = process.PrivateMemorySize64;
+            long gcCommit = GC.GetGCMemoryInfo().TotalCommittedBytes;
+            string sample = string.Create(CultureInfo.InvariantCulture,
+                $"replay-memory videoPayloadBytes={ring.VideoPayloadBytes} audioPayloadBytes={ring.AudioPayloadBytes} " +
+                $"videoPackets={ring.VideoPackets} audioPackets={ring.AudioPackets} " +
+                $"retainedSpanUs={ring.RetainedSpanUs} videoSpanUs={ring.VideoSpanUs} " +
+                $"referencedBufferBytes={ring.ReferencedBufferBytes} sideDataBytes={ring.SideDataBytes} " +
+                $"workingSetBytes={workingSet} privateBytes={privateBytes} gcCommittedBytesAtLastGc={gcCommit}");
+            buffer.Publish(DiagnosticCategory.Capture, DiagnosticSeverity.Information, sample);
+        }
+        catch (Exception ex) when (ex is Win32Exception or EntryPointNotFoundException)
+        {
+            // Keep the existing development log available if this optional probe cannot run.
         }
     }
 

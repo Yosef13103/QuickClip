@@ -42,6 +42,12 @@ extern "C"
         int64_t droppedFrames;
     };
 
+    struct QcReplayMemoryStats
+    {
+        int64_t videoPayloadBytes, audioPayloadBytes, videoPackets, audioPackets;
+        int64_t retainedSpanUs, videoSpanUs, referencedBufferBytes, sideDataBytes;
+    };
+
     struct QcVideoOptions
     {
         int backend; // 0 = legacy Auto, 1 = DDA, 2 = WGC, 3 = monitor-only DDA, 4 = monitor-only WGC
@@ -132,6 +138,7 @@ namespace qc
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t boundedFrameUs = 0);
         void Position(QcReplayPosition& position);
         void Stats(int64_t& bytes, double& seconds);
+        bool TryMemoryStats(QcReplayMemoryStats& stats);
         void Clear();
 
     private:
@@ -170,6 +177,7 @@ namespace qc
             QcReplayVideo* savedVideo = nullptr);
         void GetReplayPosition(QcReplayPosition& position);
         void GetStats(QcStats& stats);
+        bool TryReplayMemoryStats(QcReplayMemoryStats& stats);
         int GetEndpointStatus(QcEndpointStatus* statuses, int capacity) const;
         int GetAudioSignals(QcAudioSignal* signals, int capacity) const;
         std::string VideoDiagnostics();
@@ -178,6 +186,7 @@ namespace qc
         bool VideoSourceLost() const;
         bool HasVideoOutput() const;
         static bool TestAuthorizedVideoInvalidation(bool stall);
+        static bool TestStoppedReplayOwnership();
         /// Records `window` (a game's) instead of the monitor, at this size and bitrate; null goes back to the monitor.
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
         bool UpdateCompanionWindows(const QcGameWindow* windows, int count);

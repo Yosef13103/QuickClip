@@ -52,6 +52,13 @@ internal static partial class CaptureEngine
         public long DroppedFrames;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ReplayMemoryStats
+    {
+        public long VideoPayloadBytes, AudioPayloadBytes, VideoPackets, AudioPackets;
+        public long RetainedSpanUs, VideoSpanUs, ReferencedBufferBytes, SideDataBytes;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct Output
     {
@@ -307,6 +314,12 @@ internal static partial class CaptureEngine
         return stats;
     }
 
+    internal static bool TryGetReplayMemoryStats(out ReplayMemoryStats stats)
+    {
+        stats = default;
+        return Volatile.Read(ref _initialized) && qc_try_get_replay_memory_stats(out stats) != 0;
+    }
+
     public static string VideoDiagnostics()
     {
         var text = new char[8192];
@@ -356,6 +369,7 @@ internal static partial class CaptureEngine
     [DllImport(Dll)] private static extern int qc_test_authorized_video_invalidation(int stall);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save(string path, int seconds, string title, [Out] char[] error, int errorLength);
     [DllImport(Dll)] private static extern int qc_get_stats(out Stats stats);
+    [DllImport(Dll)] private static extern int qc_try_get_replay_memory_stats(out ReplayMemoryStats stats);
     [DllImport(Dll)] private static extern int qc_get_replay_position(out ReplayPosition position);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save_replay_with_video(string path, int seconds, string title,
         long session, long requestUs, out ReplaySpan span, [In, Out] ReplayAnchor[] anchors, int count, out ReplayVideo video,
