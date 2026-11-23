@@ -20,10 +20,12 @@ internal sealed class GalleryHoverPreview
     private MpvPlayer? _mkvPlayer;
 
     internal bool IsActive => _poster != null;
+    internal Func<IntPtr, IReadOnlyDictionary<string, string>, MpvPlayer> PlayerFactory { get; init; } =
+        (hwnd, options) => new MpvPlayer(hwnd, options);
 
     public void Start(Grid poster, ClipItem item) => _ = StartAsync(poster, item, requireHover: true);
 
-    private async Task StartAsync(Grid poster, ClipItem item, bool requireHover)
+    internal async Task StartAsync(Grid poster, ClipItem item, bool requireHover)
     {
         Stop();
         _poster = poster;
@@ -33,6 +35,7 @@ internal sealed class GalleryHoverPreview
         try
         {
             await Task.Delay(TimeSpan.FromMilliseconds(500), pending.Token);
+            if (_pending != pending) return;
             if (!IsCurrentPoster(poster, item, requireHover))
             {
                 Stop(poster);
@@ -54,7 +57,7 @@ internal sealed class GalleryHoverPreview
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Gallery hover playback failed", ex);
-            Stop(poster);
+            if (_pending == pending) Stop(poster);
         }
         finally
         {
@@ -69,14 +72,19 @@ internal sealed class GalleryHoverPreview
     /// </summary>
     private async Task StartMkvAsync(Grid poster, ClipItem item, CancellationTokenSource pending, bool requireHover)
     {
-        var host = new VideoHost { IsHitTestVisible = false };
+        var host = new VideoHost { IsHitTestVisible = false, Visibility = Visibility.Hidden };
         var surface = new Border { Background = Brushes.Black, Child = host,
             IsHitTestVisible = false, Opacity = 0 };
         _mkvSurface = surface;
         poster.Children.Insert(2, surface);
         await host.Created.WaitAsync(TimeSpan.FromSeconds(4), pending.Token);
-        if (!IsCurrentPoster(poster, item, requireHover)) return;
-        var player = new MpvPlayer(host.Hwnd, new Dictionary<string, string>
+        if (_pending != pending) return;
+        if (!IsCurrentPoster(poster, item, requireHover))
+        {
+            Stop(poster);
+            return;
+        }
+        var player = PlayerFactory(host.Hwnd, new Dictionary<string, string>
         {
             ["aid"] = "no",
             ["mute"] = "yes",
@@ -84,19 +92,20 @@ internal sealed class GalleryHoverPreview
             ["keep-open"] = "no",
         });
         _mkvPlayer = player;
-        player.PreviewReadyOrFailed += (_, error) =>
+        player.PreviewReadyOrFailed += (entry, error) =>
         {
             if (poster.Dispatcher.HasShutdownStarted) return;
             poster.Dispatcher.BeginInvoke(() =>
             {
-                if (_mkvPlayer != player || _mkvSurface != surface || _poster != poster) return;
+                if (_mkvPlayer != player || _mkvSurface != surface || _poster != poster ||
+                    player.RequestedEntry != entry) return;
                 if (error < 0) { Stop(poster); return; }
                 surface.Opacity = 1;
+                host.Visibility = Visibility.Visible;
                 host.DisableChildWindows();
             });
         };
-        string playback = Recording.SharedReplayPlayback.MpvInput(item.Path, AppSettings.Current);
-        if (!player.CommandAsync("loadfile", playback, "replace"))
+        if (Recording.SharedReplayPlayback.Load(player, item.Path, AppSettings.Current, pending.Token) == 0)
             throw new InvalidOperationException("mpv could not open this clip.");
         player.SetProperty("pause", false);
     }
@@ -117,6 +126,7 @@ internal sealed class GalleryHoverPreview
         if (_mkvSurface is { } mkvSurface)
         {
             mkvSurface.Opacity = 0;
+            if (mkvSurface.Child is VideoHost host) host.Visibility = Visibility.Hidden;
             if (active.Children.Contains(mkvSurface)) active.Children.Remove(mkvSurface);
             _mkvSurface = null;
         }

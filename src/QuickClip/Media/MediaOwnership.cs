@@ -1,5 +1,6 @@
 using QuickClip.Gallery;
 using QuickClip.Library;
+using QuickClip.Recording;
 
 namespace QuickClip.Media;
 
@@ -26,7 +27,7 @@ internal sealed record MediaSource(string Path, FileStamp Stamp)
         var reads = new VerifiedReads();
         try
         {
-            foreach (var source in sources.DistinctBy(source => source.Path, StringComparer.OrdinalIgnoreCase))
+            foreach (var source in sources.Distinct())
             {
                 ct.ThrowIfCancellationRequested();
                 reads.Handles.Add(source.OpenVerified());
@@ -101,8 +102,7 @@ internal sealed class MediaOwnership
 
     private static IEnumerable<string> DestinationKeys(string path)
     {
-        if (ClipLibrary.IsMomentsPath(path)) throw new ExportException("Choose a location outside the Moments archive.");
-        MediaProcessing.RequireSafeDirectory(Path.GetDirectoryName(path)!);
+        SharedReplaySourceProtection.RequireMutable(path);
         yield return path;
         if (File.Exists(path) && MediaSource.Capture(path).Stamp.Identity is { } id)
             yield return id;

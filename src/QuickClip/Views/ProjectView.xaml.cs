@@ -12,6 +12,7 @@ using Microsoft.Win32;
 using QuickClip.Gallery;
 using QuickClip.Media;
 using QuickClip.Mpv;
+using QuickClip.Recording;
 using QuickClip.Shell;
 
 namespace QuickClip.Views;
@@ -26,6 +27,7 @@ public sealed class ProjectClip(string path) : INotifyPropertyChanged
 
     public string Path { get; } = path;
     public string Title => System.IO.Path.GetFileNameWithoutExtension(Path);
+    public bool CanRemove { get; } = SharedReplaySourceProtection.CanMutate(path);
     internal MediaInfo? Info { get; set; }
 
     public double Duration
@@ -63,6 +65,10 @@ public partial class ProjectView : UserControl
     private MontageTimeline _timeline = new([]);
     private int _loadToken;
     private Guid? _lastExportJob;
+    private bool _closed;
+    private bool _openWhenLoaded;
+    private long _timePosEntry;
+    private double _queuedTimePos;
 
     private MpvPlayer? _player;
     private int _current = -1;           // clip loaded in the preview
@@ -81,6 +87,7 @@ public partial class ProjectView : UserControl
     public event Action? ProjectChanged;
 
     public string? ProjectFolder => _project?.Folder;
+    internal Func<IntPtr, MpvPlayer> PlayerFactory { get; init; } = hwnd => new MpvPlayer(hwnd);
 
     public ProjectView()
     {
@@ -102,18 +109,15 @@ public partial class ProjectView : UserControl
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (_player != null) return;
+        if (_player != null || _closed) return;
         // The project page starts hidden inside the gallery; its video window appears when a project is first opened.
         await Video.Created;
-        if (_player != null) return;
+        if (_player != null || _closed) return;
         try
         {
-            _player = new MpvPlayer(Video.Hwnd);
-            _player.PropertyChanged += OnMpvProperty;
-            _player.EventReceived += (id, _) =>
-            {
-                if (id is MpvEventId.FileLoaded or MpvEventId.VideoReconfig) Dispatcher.BeginInvoke(Video.DisableChildWindows);
-            };
+            _player = PlayerFactory(Video.Hwnd);
+            _player.PlaybackPropertyChanged += OnMpvProperty;
+            _player.PreviewReadyOrFailed += OnMpvReadyOrFailed;
         }
         catch (Exception ex)
         {
@@ -121,7 +125,11 @@ public partial class ProjectView : UserControl
             return;
         }
         _childWindowTimer.Start();
-        if (_clips.Count > 0) LoadClip(Math.Max(_current, 0), 0, play: false);
+        if (_openWhenLoaded)
+        {
+            _openWhenLoaded = false;
+            LoadClip(0, 0, play: false);
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -130,8 +138,8 @@ public partial class ProjectView : UserControl
 
     public async Task ShowAsync(Project project)
     {
-        int token = ++_loadToken;
         Unload();
+        int token = _loadToken;
         _project = project;
         NameText.Text = project.Name;
         _clips.Clear();
@@ -150,29 +158,33 @@ public partial class ProjectView : UserControl
                 try { clip.Info = await ProbeAsync(clip.Path); }
                 finally { gate.Release(); }
             }));
-        if (project.Music != null) _music = await ProbeAsync(project.Music);
+        var music = project.Music != null ? await ProbeAsync(project.Music) : null;
         if (token != _loadToken) return;
+        _music = music;
         foreach (var clip in _clips)
             if (clip.Info is { Duration: > 0 } info) clip.Duration = info.Duration;
         RebuildTimeline();
         ShowMusic();
         ShowInfo();
-        LoadClip(0, 0, play: false);
+        if (_player == null) _openWhenLoaded = _clips.Count > 0;
+        else LoadClip(0, 0, play: false);
         foreach (var clip in _clips) _ = LoadThumbnailAsync(clip);
     }
 
     /// <summary>Stops the preview and lets go of the files (leaving the project, or before moving or deleting it).</summary>
     public void Unload()
     {
+        _loadToken++;
+        _openWhenLoaded = false;
         _wantPlay = false;
         _current = -1;
-        _player?.Command("stop");
+        _player?.StopPlayback();
+        Video.Visibility = Visibility.Hidden;
         UpdatePlayButton();
     }
 
     public void Close()
     {
-        _loadToken++;
         Unload();
         _project = null;
         _clips.Clear();
@@ -180,6 +192,8 @@ public partial class ProjectView : UserControl
 
     public async Task CloseAsync()
     {
+        _closed = true;
+        _loadToken++;
         _lastExportJob = null;
         _childWindowTimer.Stop();
         var player = _player;
@@ -257,6 +271,8 @@ public partial class ProjectView : UserControl
     private void LoadClip(int index, double offset, bool play)
     {
         if (_player == null || _project == null || index < 0 || index >= _clips.Count) return;
+        _player.StopPlayback();
+        Video.Visibility = Visibility.Hidden;
         var clip = _clips[index];
         _current = index;
         _eof = false;
@@ -269,13 +285,13 @@ public partial class ProjectView : UserControl
         _player.SetProperty("pause", !play);
         try
         {
-            _player.CommandAsync("loadfile",
-                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current), "replace");
+            if (Recording.SharedReplayPlayback.Load(_player, clip.Path, AppSettings.Current) == 0)
+                throw new ExportException("mpv could not open this clip.");
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
-                                   System.Text.Json.JsonException)
+                                   ExportException or System.Text.Json.JsonException)
         {
-            _player.Command("stop");
+            Pause();
             Log.Failure(DiagnosticCategory.Editor, "Shared montage source unavailable", ex);
         }
         _mpvTimePos = offset;
@@ -319,16 +335,32 @@ public partial class ProjectView : UserControl
 
     private void UpdatePlayButton() => PlayButton.Content = _wantPlay ? PauseGlyph : PlayGlyph;
 
-    private void OnMpvProperty(string name, object? value)
+    private void OnMpvReadyOrFailed(long entry, int error) => Dispatcher.BeginInvoke(() =>
+    {
+        if (_player?.RequestedEntry != entry) return;
+        if (error < 0)
+        {
+            Pause();
+            Video.Visibility = Visibility.Hidden;
+            return;
+        }
+        Video.Visibility = Visibility.Visible;
+        Video.DisableChildWindows();
+    });
+
+    private void OnMpvProperty(long entry, string name, object? value)
     {
         if (name == "time-pos")
         {
             // Coalesce: at most one pending UI update for the (frequent) position changes.
-            _mpvTimePos = value is double d ? d : 0;
+            _queuedTimePos = value is double d ? d : 0;
+            Interlocked.Exchange(ref _timePosEntry, entry);
             if (Interlocked.Exchange(ref _timePosQueued, 1) == 0)
                 Dispatcher.BeginInvoke(() =>
                 {
                     _timePosQueued = 0;
+                    if (_player?.RequestedEntry != Interlocked.Read(ref _timePosEntry)) return;
+                    _mpvTimePos = _queuedTimePos;
                     if (!_seekDragging) ShowPosition();
                 }, DispatcherPriority.Input);
             return;
@@ -336,6 +368,7 @@ public partial class ProjectView : UserControl
         if (name == "eof-reached")
             Dispatcher.BeginInvoke(() =>
             {
+                if (_player?.RequestedEntry != entry) return;
                 _eof = value is true;
                 if (!_eof) return;
                 // On to the next clip; after the last one, stop there.
@@ -479,6 +512,7 @@ public partial class ProjectView : UserControl
     private async void RemoveClip_Click(object sender, RoutedEventArgs e)
     {
         if (_project == null || (sender as FrameworkElement)?.DataContext is not ProjectClip clip) return;
+        if (!SharedReplaySourceProtection.CanMutate(clip.Path)) return;
         var playing = _clips.FirstOrDefault(c => c.IsCurrent);
         double offset = _mpvTimePos;
         // The preview may have the file open; let go of it first.

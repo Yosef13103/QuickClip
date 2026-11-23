@@ -1,5 +1,8 @@
+using System.Reflection;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
+using QuickClip.Gallery;
 using QuickClip.Media;
 using QuickClip.Mpv;
 using QuickClip.Recording;
@@ -101,6 +104,148 @@ public sealed class EditorPreviewInitializationTests
         finally { fixture.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task Direct_pooled_MKV_blocks_Editor_Save_Over_Delete_and_stale_Undo()
+    {
+        using var fixture = new SharedPlaybackFixture();
+        var shared = await fixture.CreateAsync("shared");
+        string standalone = Path.Combine(fixture.Root, "imported.mkv");
+        File.Copy(shared.Source, standalone);
+        await OnDispatcher(async () =>
+        {
+            var editor = new EditorView { PreviewPlayerFactory = (_, _) => new MpvPlayer(IntPtr.Zero, HeadlessOptions) };
+            var window = CreateWindow(editor);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic;
+            try
+            {
+                editor.BeginGalleryPreview();
+                window.Show();
+                Assert.True(await editor.PreparePreviewAsync(shared.Source, timeout.Token));
+                editor.EndGalleryPreview(present: true);
+                Assert.False(((Button)editor.FindName("SaveOverButton")).IsEnabled);
+                Assert.False(((Button)editor.FindName("DeleteMediaButton")).IsEnabled);
+                Assert.False(((Button)editor.FindName("UndoButton")).IsEnabled);
+                Assert.True(((Button)editor.FindName("ExportButton")).IsEnabled);
+                var replace = typeof(EditorView).GetMethod("ReplaceOriginalAsync", methods)!;
+                var stamp = MediaSource.Capture(shared.Source).Stamp;
+                var denied = await Assert.ThrowsAsync<ExportException>(() => (Task)replace.Invoke(editor, [standalone, null])!);
+                Assert.Equal(SharedReplaySourceProtection.Message, denied.Message);
+
+                var receipt = typeof(EditorView).GetNestedType("OverwriteUndo", BindingFlags.NonPublic)!;
+                typeof(EditorView).GetField("_undo", methods)!.SetValue(editor,
+                    Activator.CreateInstance(receipt, shared.Source, DateTime.UtcNow, null));
+                var undo = typeof(EditorView).GetMethod("UndoAsync", methods)!;
+                await (Task)undo.Invoke(editor, null)!;
+                Assert.Equal(stamp, MediaSource.Capture(shared.Source).Stamp);
+
+                await editor.OpenAsync(standalone);
+                Assert.Equal(standalone, editor.CurrentFile);
+                Assert.True(((Button)editor.FindName("SaveOverButton")).IsEnabled);
+                Assert.True(((Button)editor.FindName("DeleteMediaButton")).IsEnabled);
+            }
+            finally
+            {
+                try { Assert.True(await editor.CloseAsync()); }
+                finally { window.Close(); }
+            }
+        });
+    }
+
+    [Fact]
+    public async Task Player_rapid_reuse_and_unload_release_only_the_retired_entry()
+    {
+        using var fixture = new SharedPlaybackFixture();
+        var a = await fixture.CreateAsync("a");
+        var b = await fixture.CreateAsync("b");
+        var items = ClipLibrary.Scan(fixture.Root).OrderBy(item => item.Path).ToArray();
+        await OnDispatcher(async () =>
+        {
+            var view = new PlayerView { PlayerFactory = _ => SharedReplayPlaybackSafetyTests.Headless() };
+            var window = CreateWindow(view);
+            try
+            {
+                window.Show();
+                view.Play(items, 0);
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                view.Play(items, 1);
+                view.Play(items, 0);
+                var video = (FrameworkElement)view.FindName("Video");
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => video.Visibility == Visibility.Visible);
+                Assert.True(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(b.Source));
+                Assert.Equal("a", view.ClipTitle);
+                view.Unload();
+                Assert.Equal(Visibility.Hidden, video.Visibility);
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => !SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+            }
+            finally
+            {
+                try { await view.CloseAsync(); }
+                finally { window.Close(); }
+            }
+        });
+    }
+
+    [Fact]
+    public async Task Project_advance_and_hover_close_release_their_own_sources()
+    {
+        using var fixture = new SharedPlaybackFixture();
+        var a = await fixture.CreateAsync("a");
+        var b = await fixture.CreateAsync("b");
+        var project = ProjectLibrary.Create(fixture.Root, "Fixture");
+        Assert.Equal(2, await ProjectLibrary.AddClipsAsync(project, [a.Clip, b.Clip]));
+        var item = ClipLibrary.Scan(fixture.Root).Single(clip => clip.Path == a.Clip);
+        await OnDispatcher(async () =>
+        {
+            var view = new ProjectView { PlayerFactory = _ => SharedReplayPlaybackSafetyTests.Headless() };
+            var projectWindow = CreateWindow(view);
+            var poster = new Grid { DataContext = item };
+            poster.Children.Add(new Border());
+            poster.Children.Add(new Border());
+            var hoverWindow = CreateWindow(poster);
+            var hover = new GalleryHoverPreview { PlayerFactory = (_, options) => SharedReplayPlaybackSafetyTests.Headless(options) };
+            try
+            {
+                projectWindow.Show();
+                var interrupted = view.ShowAsync(project);
+                view.Unload();
+                await interrupted;
+                Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+
+                await view.ShowAsync(project);
+                var video = (FrameworkElement)view.FindName("Video");
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => video.Visibility == Visibility.Visible &&
+                    SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                ((Button)view.FindName("PlayButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => SharedReplayPlaybackSafetyTests.IsLocked(b.Source) &&
+                    !SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+
+                hoverWindow.Show();
+                var cancelled = hover.StartAsync(poster, item, requireHover: false);
+                hover.Stop();
+                await cancelled;
+                Assert.False(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                await hover.StartAsync(poster, item, requireHover: false);
+                Assert.True(SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                hover.Stop();
+                hoverWindow.Close();
+                Assert.False(hover.IsActive);
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => !SharedReplayPlaybackSafetyTests.IsLocked(a.Source));
+                Assert.True(SharedReplayPlaybackSafetyTests.IsLocked(b.Source));
+                view.Unload();
+                await SharedReplayPlaybackSafetyTests.UntilAsync(() => !SharedReplayPlaybackSafetyTests.IsLocked(b.Source));
+            }
+            finally
+            {
+                hover.Stop();
+                if (hoverWindow.IsVisible) hoverWindow.Close();
+                try { await view.CloseAsync(); }
+                finally { projectWindow.Close(); }
+            }
+        });
+    }
+
     private static Task OnDispatcher(Func<Task> exercise)
     {
         var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -124,9 +269,9 @@ public sealed class EditorPreviewInitializationTests
         return result.Task.WaitAsync(TimeSpan.FromSeconds(30));
     }
 
-    private static Window CreateWindow(EditorView editor) => new()
+    private static Window CreateWindow(UIElement content) => new()
     {
-        Content = editor, Width = 1000, Height = 720, Left = -16000, Top = -16000,
+        Content = content, Width = 1000, Height = 720, Left = -16000, Top = -16000,
         ShowActivated = false, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual,
     };
 

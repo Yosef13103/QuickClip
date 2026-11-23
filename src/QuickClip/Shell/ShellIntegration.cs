@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using QuickClip.Recording;
 
 namespace QuickClip.Shell;
 
@@ -170,11 +171,30 @@ internal static class RecycleBin
     /// <summary>Takes a file out of the Recycle Bin to <paramref name="destination"/>.</summary>
     public static void Restore(RecycledFile file, string destination)
     {
-        if (Directory.Exists(file.DataPath)) Directory.Move(file.DataPath, destination);
-        else File.Move(file.DataPath, destination);
+        SharedReplaySourceProtection.RequireMutable(file.OriginalPath);
+        SharedReplaySourceProtection.RequireMutable(destination);
+        if (Directory.Exists(file.DataPath))
+        {
+            SharedReplaySourceProtection.RequireMovableTree(file.DataPath);
+            Directory.Move(file.DataPath, destination);
+        }
+        else
+        {
+            SharedReplaySourceProtection.RequireMutable(file.DataPath);
+            File.Move(file.DataPath, destination);
+        }
         try { File.Delete(file.InfoPath); } catch { } // a leftover note is an empty entry Explorer tidies away
     }
 
     /// <summary>Moves a file or folder to the Recycle Bin. Returns false if that failed or Windows would have deleted it permanently.</summary>
-    public static bool TrySend(string path) => ShellRecycle.TrySend(path);
+    public static bool TrySend(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            try { SharedReplaySourceProtection.RequireMovableTree(path); }
+            catch (Exception ex) when (ex is Media.ExportException || Library.LibraryFiles.IsAccessError(ex)) { return false; }
+        }
+        else if (!SharedReplaySourceProtection.CanMutate(path)) return false;
+        return ShellRecycle.TrySend(path);
+    }
 }

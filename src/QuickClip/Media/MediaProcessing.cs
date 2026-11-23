@@ -1,5 +1,6 @@
 using QuickClip.Gallery;
 using QuickClip.Library;
+using QuickClip.Recording;
 using System.Text.Json;
 
 namespace QuickClip.Media;
@@ -22,9 +23,11 @@ internal static class MediaProcessing
     internal static async Task<string> PublishAsync(string destination, string extension, ClipDetails? details,
         Func<string, Task> produce, CancellationToken ct)
     {
+        SharedReplaySourceProtection.RequireMutable(destination);
         using var staging = MediaStaging.Reserve(Path.GetDirectoryName(destination)!, extension);
         await produce(staging.Path);
         ct.ThrowIfCancellationRequested();
+        SharedReplaySourceProtection.RequireMutable(destination);
         File.Move(staging.Path, destination);
         if (details != null) ClipDetailsStore.TryWrite(destination, details);
         return destination;
@@ -63,7 +66,7 @@ internal sealed class MediaStaging(string path, string receipt) : IDisposable
     internal static MediaStaging Reserve(string directory, string extension)
     {
         Recover();
-        MediaProcessing.RequireSafeDirectory(directory);
+        SharedReplaySourceProtection.RequireMutableDirectory(directory);
         Directory.CreateDirectory(Journal);
         string staged = ClipNaming.ReserveStagingPath(directory, extension);
         string receipt = System.IO.Path.Combine(Journal, System.IO.Path.GetFileNameWithoutExtension(staged) + ".json");
@@ -123,11 +126,12 @@ internal sealed class MediaStaging(string path, string receipt) : IDisposable
                 var stamp = LibraryFiles.ReadStamp(handle);
                 if (stamp.Created != entry.Created || stamp.Identity != entry.Identity) return;
                 handle.Dispose();
+                SharedReplaySourceProtection.RequireMutable(entry.Path);
                 File.Delete(entry.Path);
             }
             File.Delete(receipt);
         }
-        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is JsonException or ArgumentException)
+        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException or JsonException or ArgumentException)
         { Log.Event(DiagnosticCategory.Editor, "A media staging entry could not be cleaned", DiagnosticSeverity.Warning); }
     }
 }

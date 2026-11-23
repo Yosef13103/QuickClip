@@ -16,6 +16,11 @@ internal sealed class MpvPlayer : IDisposable
     private readonly Thread _eventThread;
     private volatile bool _disposing;
     private string _letterboxColor;
+    private readonly object _playbackGate = new();
+    private readonly Dictionary<long, IDisposable> _sourceReads = [];
+    private long _requestedEntry, _startedEntry;
+    private bool _eventOrderLost;
+    private List<IDisposable>? _unmatchedReads;
 
     /// <summary>Raised on the mpv event thread. Value is double, bool, long, string or null.</summary>
     public event Action<string, object?>? PropertyChanged;
@@ -23,6 +28,9 @@ internal sealed class MpvPlayer : IDisposable
     /// <summary>Raised on the mpv event thread for lifecycle events (file-loaded, end-file, ...).</summary>
     public event Action<MpvEventId, int>? EventReceived;
     internal event Action<long, int>? PreviewReadyOrFailed;
+    internal event Action<long, string, object?>? PlaybackPropertyChanged;
+
+    internal long RequestedEntry => Interlocked.Read(ref _requestedEntry);
 
     /// <param name="wid">Window to render into, or zero for no embedding.</param>
     /// <param name="overrides">Options applied after the defaults (used by tests for headless playback).</param>
@@ -71,6 +79,7 @@ internal sealed class MpvPlayer : IDisposable
         SetOption("force-window", "yes");
         SetOption("idle", "yes");
         SetOption("keep-open", "always");
+        SetOption("prefetch-playlist", "no");
         SetOption("pause", "yes");
         SetOption("hr-seek", "yes");
         SetOption("hr-seek-framedrop", "no");
@@ -172,15 +181,82 @@ internal sealed class MpvPlayer : IDisposable
     /// <summary>Queues a command without waiting for it to finish.</summary>
     public bool CommandAsync(params string[] args) => RunCommand(args, async: true);
 
-    private bool RunCommand(string[] args, bool async, bool logFailure = true)
+    // Ownership transfers even if the native command is rejected.
+    internal long LoadPlayback(string input, IDisposable? sources, CancellationToken token = default)
     {
+        lock (_playbackGate)
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                if (_disposing || !RunCommand(["loadfile", input, "replace"], async: false, replyUserdata: 0,
+                    returnPlaylistEntry: true, out long entry)) return 0;
+                if (entry == 0)
+                {
+                    // An unexpected result can still be opening the file.
+                    if (sources != null) (_unmatchedReads ??= []).Add(sources);
+                    sources = null;
+                    StopPlayback();
+                    return 0;
+                }
+                if (sources != null) _sourceReads.Add(entry, sources);
+                sources = null;
+                Interlocked.Exchange(ref _requestedEntry, entry);
+                return entry;
+            }
+            finally { sources?.Dispose(); }
+        }
+    }
+
+    internal void StopPlayback()
+    {
+        lock (_playbackGate)
+        {
+            long entry = Interlocked.Exchange(ref _requestedEntry, 0);
+            if (_disposing || !Command("stop") || entry == 0 || _sourceReads.Count == 0) return;
+            // stop removes queued entries but doesn't wait for the demuxer.
+            // The reply follows any earlier StartFile events. Entries that
+            // actually started retain their reads until EndFile.
+            RunCommand(["ignore"], async: true, replyUserdata: (ulong)entry);
+        }
+    }
+
+    private void ReleaseSkippedReads(long lastEntry)
+    {
+        if (_eventOrderLost || _sourceReads.Count == 0) return;
+        foreach (long entry in _sourceReads.Keys.Where(id => id <= lastEntry && id != _startedEntry).ToArray())
+            ReleaseReads(entry);
+    }
+
+    private void ReleaseReads(long entry)
+    {
+        if (_sourceReads.Remove(entry, out var sources)) sources.Dispose();
+    }
+
+    private bool RunCommand(string[] args, bool async, bool logFailure = true, ulong replyUserdata = 0) =>
+        RunCommand(args, async, replyUserdata, returnPlaylistEntry: false, out _, logFailure);
+
+    private bool RunCommand(string[] args, bool async, ulong replyUserdata, bool returnPlaylistEntry,
+        out long entry, bool logFailure = true)
+    {
+        entry = 0;
         if (_ctx == IntPtr.Zero) return false;
         var ptrs = new IntPtr[args.Length + 1];
         try
         {
             for (int i = 0; i < args.Length; i++)
                 ptrs[i] = Marshal.StringToCoTaskMemUTF8(args[i]);
-            int r = async ? mpv_command_async(_ctx, 0, ptrs) : mpv_command(_ctx, ptrs);
+            int r;
+            if (returnPlaylistEntry)
+            {
+                r = mpv_command_ret(_ctx, ptrs, out var result);
+                if (r >= 0)
+                {
+                    try { entry = PlaylistEntry(result); }
+                    finally { mpv_free_node_contents(ref result); }
+                }
+            }
+            else r = async ? mpv_command_async(_ctx, replyUserdata, ptrs) : mpv_command(_ctx, ptrs);
             if (r < 0 && logFailure) Log.Event(DiagnosticCategory.Editor, "mpv command failed", DiagnosticSeverity.Error, r);
             return r >= 0;
         }
@@ -189,6 +265,19 @@ internal sealed class MpvPlayer : IDisposable
             foreach (var p in ptrs)
                 if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
         }
+    }
+
+    private static long PlaylistEntry(MpvNode node)
+    {
+        if (node.Format != MpvFormat.NodeMap || node.Value == 0) return 0;
+        var list = Marshal.PtrToStructure<MpvNodeList>(new IntPtr(node.Value));
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (Marshal.PtrToStringUTF8(Marshal.ReadIntPtr(list.Keys, i * IntPtr.Size)) != "playlist_entry_id") continue;
+            var id = Marshal.PtrToStructure<MpvNode>(list.Values + i * Marshal.SizeOf<MpvNode>());
+            return id.Format == MpvFormat.Int64 && id.Value > 0 ? id.Value : 0;
+        }
+        return 0;
     }
 
     private void Observe(string name, MpvFormat format) => mpv_observe_property(_ctx, 0, name, format);
@@ -211,11 +300,16 @@ internal sealed class MpvPlayer : IDisposable
                     case MpvEventId.Shutdown:
                         return;
                     case MpvEventId.PropertyChange:
-                        HandlePropertyChange(ev);
+                        HandlePropertyChange(ev, entryId);
                         break;
                     case MpvEventId.StartFile:
                         entryId = Marshal.ReadInt64(ev.Data);
                         loaded = false;
+                        lock (_playbackGate)
+                        {
+                            _startedEntry = entryId;
+                            ReleaseSkippedReads(entryId - 1);
+                        }
                         EventReceived?.Invoke(ev.EventId, ev.Error);
                         break;
                     case MpvEventId.FileLoaded:
@@ -232,11 +326,23 @@ internal sealed class MpvPlayer : IDisposable
                         break;
                     case MpvEventId.EndFile:
                         var end = Marshal.PtrToStructure<MpvEventEndFile>(ev.Data);
+                        lock (_playbackGate)
+                        {
+                            ReleaseReads(end.PlaylistEntryId);
+                            if (_startedEntry == end.PlaylistEntryId) _startedEntry = 0;
+                        }
+                        if (entryId == end.PlaylistEntryId) entryId = 0;
                         if (end.Reason == 4) PreviewReadyOrFailed?.Invoke(end.PlaylistEntryId, end.Error);
                         EventReceived?.Invoke(ev.EventId, end.Reason == 4 ? end.Error : 0); // 4 = MPV_END_FILE_REASON_ERROR
                         break;
                     case MpvEventId.CommandReply:
+                        if (ev.ReplyUserdata != 0 && ev.Error >= 0)
+                            lock (_playbackGate) ReleaseSkippedReads((long)ev.ReplyUserdata);
                         if (ev.Error < 0) Log.Event(DiagnosticCategory.Editor, "mpv async command failed", DiagnosticSeverity.Error, ev.Error);
+                        break;
+                    case MpvEventId.QueueOverflow:
+                        // Keep any uncertain reads until native teardown.
+                        lock (_playbackGate) _eventOrderLost = true;
                         break;
                     default:
                         EventReceived?.Invoke(ev.EventId, ev.Error);
@@ -250,7 +356,7 @@ internal sealed class MpvPlayer : IDisposable
         }
     }
 
-    private void HandlePropertyChange(MpvEvent ev)
+    private void HandlePropertyChange(MpvEvent ev, long entryId)
     {
         var prop = Marshal.PtrToStructure<MpvEventProperty>(ev.Data);
         string name = Marshal.PtrToStringUTF8(prop.Name) ?? "";
@@ -263,6 +369,7 @@ internal sealed class MpvPlayer : IDisposable
             _ => null,
         };
         PropertyChanged?.Invoke(name, value);
+        if (entryId != 0 && entryId == RequestedEntry) PlaybackPropertyChanged?.Invoke(entryId, name, value);
     }
 
     private static void Check(int r, string what)
@@ -276,12 +383,24 @@ internal sealed class MpvPlayer : IDisposable
     /// </summary>
     public void Dispose()
     {
-        if (_ctx == IntPtr.Zero) return;
-        _disposing = true;
+        lock (_playbackGate)
+        {
+            if (_disposing) return;
+            _disposing = true;
+            Interlocked.Exchange(ref _requestedEntry, 0);
+        }
         mpv_wakeup(_ctx);
         _eventThread.Join(2000);
         var ctx = _ctx;
         _ctx = IntPtr.Zero;
         mpv_terminate_destroy(ctx);
+        lock (_playbackGate)
+        {
+            foreach (var sources in _sourceReads.Values) sources.Dispose();
+            _sourceReads.Clear();
+            if (_unmatchedReads != null)
+                foreach (var sources in _unmatchedReads) sources.Dispose();
+            _unmatchedReads = null;
+        }
     }
 }

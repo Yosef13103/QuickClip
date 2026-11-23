@@ -35,7 +35,7 @@
                             </TextBlock>
                         </StackPanel>
                         <Button Grid.Column="3" Style="{StaticResource IconButton}" Content="&#xE711;" Margin="0" VerticalAlignment="Center"
-                                Click="RemoveClip_Click" ToolTip="Remove from the project (the gallery keeps its copy)" />
+                                Click="RemoveClip_Click" IsEnabled="{Binding CanRemove}" ToolTip="Remove from the project (the gallery keeps its copy)" />
                     </Grid>
                 </Border>
                 <DataTemplate.Triggers>

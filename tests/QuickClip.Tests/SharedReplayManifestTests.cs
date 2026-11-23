@@ -89,7 +89,7 @@ public sealed class SharedReplayManifestTests
             Assert.Equal(root, Assert.Single(settings.AdditionalClipSources));
             Directory.CreateDirectory(SharedReplayManifest.Pool(newRoot));
             Assert.StartsWith("edl://",
-                SharedReplayPlayback.MpvInput(logical, settings));
+                OpenInput(logical, settings));
             Assert.Equal(source, Assert.Single(
                 SharedReplayManifest.Read(logical).ResolveSources(logical, settings)).Path);
 
@@ -100,12 +100,12 @@ public sealed class SharedReplayManifestTests
             string wrong = Path.Combine(newRoot, slice.RelativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(wrong)!);
             File.Copy(source, wrong);
-            Assert.Contains(source, SharedReplayPlayback.MpvInput(copied, settings));
+            Assert.Contains(source, OpenInput(copied, settings));
             Assert.Equal(stamp, Assert.Single(SharedReplayManifest.Read(copied).ResolveSources(copied, settings)).Stamp);
             var nextOnly = new AppSettings { ClipsFolder = newRoot };
-            Assert.Contains(source, SharedReplayPlayback.MpvInput(logical, nextOnly));
+            Assert.Contains(source, OpenInput(logical, nextOnly));
             var failure = Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(
-                () => SharedReplayPlayback.MpvInput(copied, nextOnly));
+                () => OpenInput(copied, nextOnly));
             Assert.Contains("original shared MKVs could not be verified", failure.Message);
             Assert.True(File.Exists(source));
         }
@@ -141,9 +141,9 @@ public sealed class SharedReplayManifestTests
             string moved = Path.Combine(newPool, "b.mkv");
             File.Move(b, moved);
             Assert.Equal(sources[1].Media.Stamp, MediaSource.Capture(moved).Stamp);
-            Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(() => SharedReplayPlayback.MpvInput(copy, settings));
+            Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(() => OpenInput(copy, settings));
             File.Move(a, Path.Combine(newPool, "a.mkv"));
-            Assert.Contains(moved, SharedReplayPlayback.MpvInput(copy, settings));
+            Assert.Contains(moved, OpenInput(copy, settings));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -173,6 +173,13 @@ public sealed class SharedReplayManifestTests
         Assert.Throws<InvalidDataException>(wrong.Validate);
         var gap = wrong with { Slices = [p, p with { FirstUs = 51, LastUs = 100 }] };
         Assert.Throws<InvalidDataException>(gap.Validate);
+    }
+
+    private static string OpenInput(string path, AppSettings settings)
+    {
+        var opened = SharedReplayManifest.Read(path).OpenMpvEdl(path, settings);
+        using var reads = opened.Sources;
+        return opened.Input;
     }
 
     private static ReplaySegmentCatalog.Source Source(Guid session, string path, long first, long last) =>
