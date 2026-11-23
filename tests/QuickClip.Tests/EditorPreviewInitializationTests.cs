@@ -92,6 +92,9 @@ public sealed class EditorPreviewInitializationTests
                     File.Move(clip, clip + ".moved");
                     Assert.False(await editor.VerifyPreparedPreviewAsync(clip, timeout.Token));
                     editor.EndGalleryPreview(present: false);
+                    // Editor must use the same native entry lease retirement as Player/Project.
+                    await SharedReplayPlaybackSafetyTests.UntilAsync(
+                        () => !SharedReplayPlaybackSafetyTests.IsLocked(path));
                 }
                 finally
                 {

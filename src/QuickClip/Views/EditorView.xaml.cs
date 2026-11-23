@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -220,7 +220,7 @@ public partial class EditorView : UserControl
         {
             if (!await TryLeaveClipAsync()) return;
             var result = await ClipDeletion.Current.DeleteAsync([media.Path],
-                paths => ClipDeleteDialog.Confirm(OwnerWindow, paths), () => _player?.Command("stop"));
+                paths => ClipDeleteDialog.Confirm(OwnerWindow, paths), () => _player?.StopPlayback());
             if (result.Cancelled) return;
             if (result.Deleted == 0)
             {
@@ -988,7 +988,7 @@ public partial class EditorView : UserControl
             if (_player != null && ShouldLoadNativePreview)
             {
                 ReactivateNativePreview();
-                _player.Command("stop");
+                _player.StopPlayback();
                 _player.SetList("audio-files", []);
                 SetPreviewStart();
                 ConfigurePreviewAudio();
@@ -1234,7 +1234,7 @@ public partial class EditorView : UserControl
         PlayButton.IsEnabled = false;
         ShowPreviewLoading();
         var sounds = _tracks.Where(t => t.IsSound && t.PreviewFile != null).Select(t => t.PreviewFile!);
-        _player.Command("stop"); // the new track setup only fits the reloaded file
+        _player.StopPlayback(); // the new track setup only fits the reloaded file
         _player.SetList("audio-files", sounds);
         ConfigurePreviewAudio();
         SetPreviewStart();
@@ -2403,7 +2403,7 @@ public partial class EditorView : UserControl
     private async Task<(string Final, DateTime? RecycledUtc)> ReplaceOriginalAsync(string tempPath, ClipDetails details)
     {
         string original = _media!.Path;
-        SharedReplaySourceProtection.RequireMutable(original);
+        SharedReplaySourceProtection.RequireStableDestructivePath(original);
         DateTime created = File.GetCreationTime(original);
         await ReleaseFileAsync();
         if (!VerifySource(original)) throw new IOException(EditorSource.Message(_sourceState));
@@ -2420,7 +2420,7 @@ public partial class EditorView : UserControl
             {
                 string dir = Path.GetDirectoryName(original)!;
                 string keep = UniquePath(dir, Path.GetFileNameWithoutExtension(original) + " (edited)", Path.GetExtension(original));
-                SharedReplaySourceProtection.RequireMutable(keep);
+                SharedReplaySourceProtection.RequireStableDestructivePath(keep);
                 File.Move(tempPath, keep);
                 if (AppProfile.IsPersonal) ClipDetailsStore.TryWrite(keep, details);
                 await OpenFileAsync(original);
@@ -2430,7 +2430,7 @@ public partial class EditorView : UserControl
             await RetryAsync(() =>
             {
                 if (!VerifySource(original)) return false;
-                SharedReplaySourceProtection.RequireMutable(original);
+                SharedReplaySourceProtection.RequireStableDestructivePath(original);
                 File.Delete(original);
                 return true;
             });
@@ -2439,8 +2439,8 @@ public partial class EditorView : UserControl
 
         await RetryAsync(() =>
         {
-            SharedReplaySourceProtection.RequireMutable(original);
-            SharedReplaySourceProtection.RequireMutable(tempPath);
+            SharedReplaySourceProtection.RequireStableDestructivePath(original);
+            SharedReplaySourceProtection.RequireStableDestructivePath(tempPath);
             File.Move(tempPath, original);
             return true;
         });
@@ -2458,7 +2458,7 @@ public partial class EditorView : UserControl
         _soundCts?.Cancel();
         if (_player != null)
         {
-            _player.Command("stop");
+            _player.StopPlayback();
             for (int i = 0; i < 100 && !_idle; i++) await Task.Delay(30);
         }
         await Task.Delay(150);
@@ -2496,8 +2496,8 @@ public partial class EditorView : UserControl
                 throw new IOException("The edited clip couldn't be moved to the Recycle Bin.");
             await RetryAsync(() =>
             {
-                SharedReplaySourceProtection.RequireMutable(clip);
-                SharedReplaySourceProtection.RequireMutable(parked);
+                SharedReplaySourceProtection.RequireStableDestructivePath(clip);
+                SharedReplaySourceProtection.RequireStableDestructivePath(parked);
                 File.Move(parked, clip);
                 return true;
             });
@@ -2515,7 +2515,7 @@ public partial class EditorView : UserControl
             {
                 // Keep the original where it can be found rather than back in the bin.
                 string keep = UniquePath(dir, name + " (before edit)", ext);
-                try { File.Move(parked, keep); parked = keep; } catch { }
+                try { SharedReplaySourceProtection.RequireStableDestructivePath(parked); SharedReplaySourceProtection.RequireStableDestructivePath(keep); File.Move(parked, keep); parked = keep; } catch { }
                 if (AppProfile.IsPersonal) ClipDetailsStore.TryWrite(parked, undo.OriginalDetails);
                 message += $"\n\nThe original is saved as \"{Path.GetFileName(parked)}\" next to the clip.";
             }

@@ -10,8 +10,19 @@ namespace QuickClip.Gallery;
 /// <summary>A montage project: a folder of clips in the order they play, plus an optional music track.</summary>
 public sealed class Project
 {
-    internal Project(string folder) => Folder = folder;
+    internal Project(string folder)
+    {
+        Folder = folder;
+        // Bind this in-memory project to the directory actually selected at load/create.
+        // Later mapped-drive changes must not silently redirect project.json writes.
+        using var handle = LibraryFiles.OpenSafeDirectory(folder);
+        StableDirectory = LibraryFiles.StablePath(handle);
+        DirectoryIdentity = LibraryFiles.ReadStamp(handle).Identity
+            ?? throw new IOException("The project's directory identity is unavailable.");
+    }
 
+    internal string StableDirectory { get; }
+    internal string DirectoryIdentity { get; }
     public string Folder { get; }
     public string Name => Path.GetFileName(Folder);
     /// <summary>Clip files, in play order.</summary>
@@ -89,7 +100,8 @@ internal static class ProjectLibrary
         var saved = new Saved([.. project.Clips.Select(Path.GetFileName).OfType<string>()], project.Music is { } m ? Path.GetFileName(m) : null);
         string path = Path.Combine(project.Folder, FileName);
         SharedReplaySourceProtection.RequireMutable(path);
-        ProjectMetadataWrite.Commit(path, stream => JsonSerializer.Serialize(stream, saved, Json), beforePublish);
+        ProjectMetadataWrite.Commit(path, stream => JsonSerializer.Serialize(stream, saved, Json), beforePublish,
+            project.StableDirectory, project.DirectoryIdentity);
     }
 
     public static Project Create(string clipsFolder, string name)

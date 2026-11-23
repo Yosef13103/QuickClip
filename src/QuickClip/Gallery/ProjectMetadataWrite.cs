@@ -3,39 +3,67 @@ using QuickClip.Recording;
 
 namespace QuickClip.Gallery;
 
-/// <summary>Publishes complete project JSON without ever reopening the previous file for writing.</summary>
+/// <summary>Publishes complete project JSON without reopening the previous file for writing.</summary>
 internal static class ProjectMetadataWrite
 {
-    internal static void Commit(string destination, Action<Stream> serialize, Action? beforePublish = null)
+    internal static void Commit(string destination, Action<Stream> serialize,
+        Action? beforePublish, string expectedDirectory, string expectedIdentity)
     {
-        SharedReplaySourceProtection.RequireMutable(destination);
         string directory = Path.GetDirectoryName(Path.GetFullPath(destination))!;
-        // Pin the physical directory, not a mutable DOS-device alias such as a SUBST letter.
+        // Prevent a mapped drive from silently retargeting an already loaded project.
         using var parent = LibraryFiles.OpenSafeDirectory(directory);
         string fixedDirectory = LibraryFiles.StablePath(parent);
+        if (!string.Equals(fixedDirectory.TrimEnd('\\'), expectedDirectory.TrimEnd('\\'),
+                StringComparison.OrdinalIgnoreCase) ||
+            LibraryFiles.ReadStamp(parent).Identity != expectedIdentity)
+            throw new IOException("The project folder identity changed since it was opened.");
+
         string final = Path.Combine(fixedDirectory, Path.GetFileName(destination));
         SharedReplaySourceProtection.RequireMutable(final);
-
         string staged = Path.Combine(fixedDirectory, ".quickclip-project-" + Guid.NewGuid().ToString("N") + ".tmp");
+        FileStamp? owned = null;
         try
         {
             using (var stream = new FileStream(staged, FileMode.CreateNew, FileAccess.Write,
                        FileShare.None, 4096, FileOptions.WriteThrough))
             {
+                // Record ownership immediately so serialization failures can clean up
+                // their own staging entry, but not an unrelated preexisting one.
+                owned = LibraryFiles.ReadStamp(stream.SafeFileHandle);
                 serialize(stream);
                 stream.Flush(flushToDisk: true);
+                owned = LibraryFiles.ReadStamp(stream.SafeFileHandle);
             }
 
             beforePublish?.Invoke();
-            // A substituted hard-link destination must never be opened or truncated in place.
-            // This also rechecks a destination that changed while serialization was in progress.
+            // Only publish the specific staging file written by this invocation.
+            if (!StillOwned(staged, owned.Value))
+                throw new IOException("The project staging file changed during publication.");
             SharedReplaySourceProtection.RequireMutable(final);
             File.Move(staged, final, overwrite: true);
         }
         finally
         {
-            if (File.Exists(staged))
-                try { File.Delete(staged); } catch (IOException) { /* Retain recoverable staged file. */ }
+            // Never delete a substitute staging entry that this call did not create.
+            if (owned is { } stamp && StillOwned(staged, stamp))
+                try { File.Delete(staged); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Preserve recoverable staging without hiding the original failure.
+                }
+        }
+    }
+
+    private static bool StillOwned(string path, FileStamp expected)
+    {
+        try
+        {
+            using var handle = LibraryFiles.OpenMedia(path);
+            return LibraryFiles.ReadStamp(handle).SameOccupant(expected);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 }

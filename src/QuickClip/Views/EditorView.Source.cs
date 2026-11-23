@@ -17,7 +17,8 @@ public partial class EditorView
     private bool _pagePreviewSuspended;
     private bool _previewReady, _probingSource;
     private long _previewEntry;
-    private (string Input, IDisposable Sources)? _sharedPreview;
+    // Native MpvPlayer owns shared read handles per playlist entry until retirement.
+    private string? _sharedPreviewInput;
     private DispatcherTimer? _previewProgressTimer;
 
     private TaskCompletionSource<bool>? _previewInitialization;
@@ -92,7 +93,7 @@ public partial class EditorView
             return false;
         // The playlist retains the verified EDL input even if the demuxer's path differs.
         return EditorSource.MatchesPreparedFrame(entry, actualEntry,
-            player.GetString(_sharedPreview == null ? "path" : "playlist/0/filename"), path, _sharedPreview?.Input);
+            player.GetString(_sharedPreviewInput == null ? "path" : "playlist/0/filename"), path, _sharedPreviewInput);
     }
 
     private void ShowPreviewLoading()
@@ -120,6 +121,8 @@ public partial class EditorView
 
     private void LoadNativePreview(string path)
     {
+        // Retire even queued entries that never reached mpv StartFile before A/B/A.
+        _player?.StopPlayback();
         ReleaseSharedPreview();
         _previewEntry = 0;
         string unavailable = "Preview not available for this file";
@@ -127,15 +130,21 @@ public partial class EditorView
         // demuxing; its ID distinguishes successive loads of the same filename.
         try
         {
+            // LoadPlayback assumes ownership even if native load fails; do not dispose
+            // its verified sources while mpv might still be opening the retired entry.
+            (string Input, IDisposable Sources)? opened = null;
             if (SharedReplayManifest.IsManifest(path))
-                _sharedPreview = SharedReplayManifest.Read(path).OpenMpvEdl(path, AppSettings.Current);
-            string playable = _sharedPreview?.Input ?? path;
-            if (_player?.Command("loadfile", playable, "replace") == true &&
-                long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry) && _previewEntry > 0)
+                opened = SharedReplayManifest.Read(path).OpenMpvEdl(path, AppSettings.Current);
+            string playable = opened?.Input ?? path;
+            _sharedPreviewInput = opened?.Input;
+            _previewEntry = _player?.LoadPlayback(playable, opened?.Sources) ?? 0;
+            if (_previewEntry > 0)
             {
                 _childWindowTimer.Start();
                 return;
             }
+            // If mpv wasn't initialized yet, it could not take ownership.
+            if (_player == null) opened?.Sources.Dispose();
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
                                    System.Text.Json.JsonException or ExportException)
@@ -337,14 +346,14 @@ public partial class EditorView
         // libmpv can retain the last rendered frame while idle. Hide its HWND until
         // playback restart verifies that the requested current clip is ready.
         Video.Visibility = Visibility.Hidden;
-        _player?.Command("stop");
+        _player?.StopPlayback();
         ReleaseSharedPreview();
     }
 
     private void ReleaseSharedPreview()
     {
-        _sharedPreview?.Sources.Dispose();
-        _sharedPreview = null;
+        // Native MpvPlayer retains source handles until the corresponding entry retires.
+        _sharedPreviewInput = null;
     }
 
     private void ClearNativePreview()

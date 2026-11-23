@@ -18,6 +18,29 @@ internal static class SharedReplaySourceProtection
         catch (Exception ex) when (ex is ExportException || LibraryFiles.IsAccessError(ex)) { return false; }
     }
 
+    /// <summary>
+    /// Destructive shell/file operations reopen paths after authorization. Refuse
+    /// remappable DOS drive aliases and network roots instead of risking a different
+    /// physical target at execution time. Ordinary local volume letters remain supported.
+    /// </summary>
+    internal static void RequireStableDestructivePath(string path)
+    {
+        if (Directory.Exists(path)) RequireMovableTree(path);
+        else RequireMutable(path);
+        string full = Path.GetFullPath(path);
+        string root = Path.GetPathRoot(full) ?? throw new ExportException(Message);
+        if (root.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)) return;
+        if (root.Length < 2 || !char.IsLetter(root[0]) || root[1] != ':')
+            throw new ExportException("Destructive edits require a stable local disk path.");
+        var name = new StringBuilder(4096);
+        uint written = QueryDosDeviceW(root[..2], name, (uint)name.Capacity);
+        if (written == 0 || !IsPhysicalDiskDevice(name.ToString()))
+            throw new ExportException("This drive mapping can change during an edit. Export a copy instead.");
+    }
+
+    internal static bool IsPhysicalDiskDevice(string device) =>
+        device.StartsWith(@"\Device\HarddiskVolume", StringComparison.OrdinalIgnoreCase);
+
     internal static void RequireMutable(string path)
     {
         path = Path.GetFullPath(path);
@@ -118,6 +141,9 @@ internal static class SharedReplaySourceProtection
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass,
         out FileStandardInfo info, uint size);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string device, StringBuilder target, uint capacity);
 
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,

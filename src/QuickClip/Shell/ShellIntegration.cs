@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using QuickClip.Recording;
 
@@ -171,16 +171,16 @@ internal static class RecycleBin
     /// <summary>Takes a file out of the Recycle Bin to <paramref name="destination"/>.</summary>
     public static void Restore(RecycledFile file, string destination)
     {
-        SharedReplaySourceProtection.RequireMutable(file.OriginalPath);
-        SharedReplaySourceProtection.RequireMutable(destination);
+        SharedReplaySourceProtection.RequireStableDestructivePath(file.OriginalPath);
+        SharedReplaySourceProtection.RequireStableDestructivePath(destination);
         if (Directory.Exists(file.DataPath))
         {
-            SharedReplaySourceProtection.RequireMovableTree(file.DataPath);
+            SharedReplaySourceProtection.RequireStableDestructivePath(file.DataPath);
             Directory.Move(file.DataPath, destination);
         }
         else
         {
-            SharedReplaySourceProtection.RequireMutable(file.DataPath);
+            SharedReplaySourceProtection.RequireStableDestructivePath(file.DataPath);
             File.Move(file.DataPath, destination);
         }
         try { File.Delete(file.InfoPath); } catch { } // a leftover note is an empty entry Explorer tidies away
@@ -189,12 +189,8 @@ internal static class RecycleBin
     /// <summary>Moves a file or folder to the Recycle Bin. Returns false if that failed or Windows would have deleted it permanently.</summary>
     public static bool TrySend(string path)
     {
-        if (Directory.Exists(path))
-        {
-            try { SharedReplaySourceProtection.RequireMovableTree(path); }
-            catch (Exception ex) when (ex is Media.ExportException || Library.LibraryFiles.IsAccessError(ex)) { return false; }
-        }
-        else if (!SharedReplaySourceProtection.CanMutate(path)) return false;
+        try { SharedReplaySourceProtection.RequireStableDestructivePath(path); }
+        catch (Exception ex) when (ex is Media.ExportException || Library.LibraryFiles.IsAccessError(ex)) { return false; }
         return ShellRecycle.TrySend(path);
     }
 }
