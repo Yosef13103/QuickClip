@@ -20,6 +20,11 @@ internal sealed record SharedReplayManifest(
     internal const int CurrentVersion = 1;
     internal const string PoolFolder = ".quickclip-sources";
     internal const int MaxBytes = 262_144;
+    internal const int MaxSlices = 128;
+
+    internal sealed class SourcePoolUnavailableException() : IOException(
+        "The original shared MKVs could not be verified in one local source pool. " +
+        "Make the original Gallery folder available or use a standalone export.");
 
     internal sealed record Slice(Guid Source, string RelativePath, string Identity,
         long CreatedTicks, long ModifiedTicks, long Bytes,
@@ -30,23 +35,32 @@ internal sealed record SharedReplayManifest(
 
     internal static string Pool(string root) => Path.Combine(Path.GetFullPath(root), PoolFolder);
 
-    /// <summary>
-    /// Existing library sources must survive changing the configured save
-    /// location or adding an older clips folder back to Gallery. Find their
-    /// original source pool by walking the manifest's directory ancestors.
-    /// VerifiedPaths still checks every file's identity before any read.
-    /// </summary>
-    internal static string LocateRoot(string manifestPath, string preferredRoot)
+    /// <summary>Resolve every slice in one local pool proven by its file
+    /// identities. An external copy can use a retained Gallery root.</summary>
+    internal MediaSource[] ResolveSources(string manifestPath, AppSettings settings)
     {
-        string preferred = Path.GetFullPath(preferredRoot);
-        if (LibraryFiles.Within(manifestPath, preferred) &&
-            Directory.Exists(Pool(preferred))) return preferred;
-        for (string? candidate = Path.GetDirectoryName(Path.GetFullPath(manifestPath));
-             candidate != null; candidate = Path.GetDirectoryName(candidate))
+        Validate();
+        foreach (string root in CandidateRoots().Distinct(SavedRecordingFolders.Paths))
         {
-            if (Directory.Exists(Pool(candidate))) return candidate;
+            if (ClipLibrary.IsMomentsPath(root) ||
+                LibraryFiles.InspectPath(Pool(root), directory: true) != ClipAvailability.Available)
+                continue;
+            try { return CaptureSources(root); }
+            catch (Exception ex) when (ex is InvalidDataException or ExportException || LibraryFiles.IsAccessError(ex))
+            {
+                // A different allowed root may still contain the exact originals.
+            }
         }
-        return preferred;
+        throw new SourcePoolUnavailableException();
+
+        IEnumerable<string> CandidateRoots()
+        {
+            if (Path.IsPathFullyQualified(settings.ClipsFolder)) yield return Path.GetFullPath(settings.ClipsFolder);
+            for (string? ancestor = Path.GetDirectoryName(Path.GetFullPath(manifestPath));
+                 ancestor != null && ancestor != Path.GetPathRoot(ancestor); ancestor = Path.GetDirectoryName(ancestor))
+                yield return ancestor;
+            foreach (string additional in SavedRecordingFolders.Additional(settings)) yield return additional;
+        }
     }
 
     internal static bool IsManifest(string path) =>
@@ -57,7 +71,7 @@ internal sealed record SharedReplayManifest(
         IReadOnlyList<ReplaySegmentCatalog.Part> parts,
         IReadOnlyList<ReplaySegmentCatalog.Source> sources)
     {
-        if (session == Guid.Empty || epoch <= 0 || parts.Count is < 1 or > 128)
+        if (session == Guid.Empty || epoch <= 0 || parts.Count is < 1 or > MaxSlices)
             throw new InvalidDataException("Invalid shared clip session or source count.");
         var indexed = sources.ToDictionary(source => source.Id);
         long next = parts[0].FirstUs;
@@ -101,7 +115,7 @@ internal sealed record SharedReplayManifest(
         if (Version != CurrentVersion || Id == Guid.Empty || Session == Guid.Empty ||
             Epoch <= 0 || string.IsNullOrWhiteSpace(Game) || Game.Length > 256 ||
             FirstUs < 0 || LastUs <= FirstUs ||
-            Slices is null || Slices.Length is < 1 or > 128 ||
+            Slices is null || Slices.Length is < 1 or > MaxSlices ||
             LastUs - FirstUs > 3_600_000_000L)
             throw new InvalidDataException("Unsupported or invalid shared clip metadata.");
         long next = FirstUs;
@@ -136,7 +150,12 @@ internal sealed record SharedReplayManifest(
     internal string[] VerifiedPaths(string root)
     {
         Validate();
-        var paths = new string[Slices.Length];
+        return CaptureSources(root).Select(source => source.Path).ToArray();
+    }
+
+    private MediaSource[] CaptureSources(string root)
+    {
+        var sources = new MediaSource[Slices.Length];
         for (int i = 0; i < Slices.Length; ++i)
         {
             var slice = Slices[i];
@@ -147,9 +166,9 @@ internal sealed record SharedReplayManifest(
                 actual.Stamp.Modified != slice.ModifiedTicks ||
                 actual.Stamp.Bytes != slice.Bytes)
                 throw new InvalidDataException("An original shared MKV is missing or has changed.");
-            paths[i] = path;
+            sources[i] = actual;
         }
-        return paths;
+        return sources;
     }
 
     /// <summary>
@@ -157,9 +176,13 @@ internal sealed record SharedReplayManifest(
     /// scaling or writing duplicate media; geometry can change between parts.
     /// All paths are verified before being placed in the virtual URL.
     /// </summary>
-    internal string MpvEdl(string root)
+    internal string MpvEdl(string root) => FormatMpvEdl(VerifiedPaths(root));
+
+    internal string MpvEdl(string path, AppSettings settings) =>
+        FormatMpvEdl(ResolveSources(path, settings).Select(source => source.Path).ToArray());
+
+    private string FormatMpvEdl(string[] paths)
     {
-        var paths = VerifiedPaths(root);
         var sections = new string[Slices.Length];
         for (int i = 0; i < sections.Length; ++i)
         {

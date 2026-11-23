@@ -367,8 +367,7 @@ internal static class ThumbnailCache
             // Validate every referenced source before returning even a cached
             // thumbnail, so stale previews do not conceal missing shared media.
             shared = Recording.SharedReplayManifest.Read(file.FullName);
-            sourcePaths = shared.VerifiedPaths(Recording.SharedReplayManifest.LocateRoot(
-                file.FullName, AppSettings.Current.ClipsFolder));
+            sourcePaths = shared.ResolveSources(file.FullName, AppSettings.Current).Select(source => source.Path).ToArray();
         }
         if (File.Exists(thumb)) return thumb;
         if (Deps.FFmpeg == null) return null;

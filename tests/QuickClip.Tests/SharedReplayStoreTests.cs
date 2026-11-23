@@ -99,43 +99,89 @@ public sealed class SharedReplayStoreTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    [Fact]
-    public void Revocation_after_source_preparation_prevents_manifest_publication()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Revocation_or_cancellation_during_the_source_rename_keeps_only_a_pinned_orphan(bool cancel)
     {
         string root = Directory.CreateTempSubdirectory("qc-shared-revoke-").FullName;
         try
         {
             var session = Guid.NewGuid();
-            var store = new SharedReplayStore(root,
-                new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3")));
+            var catalog = new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3"));
             string game = Path.Combine(root, "Game");
             string pool = SharedReplayManifest.Pool(root);
             var gate = new object();
             bool authorized = true;
+            using var cts = new CancellationTokenSource();
+            var store = new SharedReplayStore(root, catalog, (staged, destination) =>
+            {
+                Assert.True(Monitor.IsEntered(gate));
+                if (cancel) cts.Cancel();
+                else authorized = false;
+                File.Move(staged, destination);
+            });
 
-            Assert.Throws<IOException>(() => store.Save(session, 1, 0, 3_000_000, game,
+            void Save() => store.Save(session, 1, 0, 3_000_000, game,
                 "revoked", DateTimeOffset.UnixEpoch, "Game", (path, interval) =>
                 {
                     File.WriteAllText(path, "immutable encoded source");
                     return Receipt(path, session, interval.FirstUs, interval.LastUs);
-                }, () =>
-                {
-                    bool allowed;
-                    lock (gate) allowed = authorized;
-                    if (allowed && Directory.Exists(pool) &&
-                        Directory.EnumerateFiles(pool, "source-*.mkv", SearchOption.AllDirectories).Any())
-                    {
-                        // Begin the revoker only after the source is on disk.
-                        // The check returns its pre-revocation snapshot.
-                        var revoke = new Thread(() => { lock (gate) authorized = false; }) { IsBackground = true };
-                        revoke.Start();
-                        Assert.True(revoke.Join(TimeSpan.FromSeconds(10)));
-                    }
-                    return allowed;
-                }, gate));
+                }, () => authorized, gate, cts.Token);
+            if (cancel) Assert.Throws<OperationCanceledException>(Save);
+            else Assert.Throws<IOException>(Save);
             Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
             Assert.Equal("immutable encoded source", File.ReadAllText(Assert.Single(
                 Directory.GetFiles(pool, "*.mkv", SearchOption.AllDirectories))));
+            Assert.Empty(catalog.Candidates(session, 0, 3_000_000, 1));
+            Assert.Empty(store.InspectReclaimable(DateTimeOffset.UtcNow.AddDays(1)));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(180, 128, false)]
+    [InlineData(180, 129, false)]
+    [InlineData(300, 129, false)]
+    [InlineData(300, 70, true)]
+    public void Dense_long_replays_keep_the_manifest_limit_and_request_standalone_before_writing_gaps(
+        int seconds, int segments, bool gaps)
+    {
+        string root = Directory.CreateTempSubdirectory("qc-dense-").FullName;
+        try
+        {
+            var session = Guid.NewGuid();
+            var catalog = new ReplaySegmentCatalog(Path.Combine(root, "index.sqlite3"));
+            var store = new SharedReplayStore(root, catalog);
+            string pool = Path.Combine(SharedReplayManifest.Pool(root), session.ToString("N"));
+            Directory.CreateDirectory(pool);
+            string game = Path.Combine(root, "Game");
+            long end = seconds * 1_000_000L;
+            for (int i = 0; i < segments; ++i)
+            {
+                long first = i * end / segments;
+                long last = (i + 1) * end / segments;
+                string path = Path.Combine(pool, $"source-{i}.mkv");
+                File.WriteAllText(path, $"synthetic source {i}");
+                catalog.Register(Receipt(path, session, first, gaps ? (first + last) / 2 : last));
+            }
+
+            SharedReplayStore.Result Save() => store.Save(session, 1, 0, end, game, "dense",
+                DateTimeOffset.UnixEpoch, "Game", (_, _) => throw new InvalidOperationException("No gap may be written."),
+                () => true, _authorizationGate);
+            if (segments == 128 && !gaps)
+            {
+                var result = Save();
+                Assert.Equal(128, SharedReplayManifest.Read(result.Path).Slices.Length);
+                Assert.Equal(seconds, result.Manifest.Duration);
+                Assert.Equal(0, result.NewSources);
+            }
+            else
+            {
+                Assert.Throws<SharedTimelinePlanner.SliceLimitException>(Save);
+                Assert.Empty(Directory.GetFiles(root, "*.qclip", SearchOption.AllDirectories));
+            }
+            Assert.Equal(segments, Directory.GetFiles(pool, "*.mkv").Length);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -443,8 +489,8 @@ public sealed class SharedReplayStoreTests
                 (receipt, destination) => File.Move(receipt.DataPath, destination));
             var deleted = await deletion.DeleteAsync([clip.Path, source], _ => true);
             Assert.Equal((1, 1), (deleted.Deleted, deleted.Failed));
-            Assert.Equal(root, SharedReplayManifest.LocateRoot(copied, root));
-            Assert.Equal(source, Assert.Single(SharedReplayManifest.Read(copied).VerifiedPaths(root)));
+            Assert.Equal(source, Assert.Single(SharedReplayManifest.Read(copied)
+                .ResolveSources(copied, new AppSettings { ClipsFolder = root })).Path);
 
             var future = DateTimeOffset.UtcNow.AddDays(2);
             Assert.Empty(store.InspectReclaimable(future));

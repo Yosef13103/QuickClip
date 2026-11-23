@@ -13,6 +13,7 @@ internal static class SharedTimelinePlanner
     }
 
     internal sealed record Piece(Guid SourceId, long FromUs, long ToUs);
+    internal sealed class SliceLimitException() : IOException("Too many source slices for one shared clip.");
     internal sealed record Plan(IReadOnlyList<Piece> Reused,
         IReadOnlyList<Range> Missing, long FromUs, long ToUs)
     {
@@ -36,6 +37,10 @@ internal static class SharedTimelinePlanner
         long cursor = fromUs;
         while (cursor < toUs)
         {
+            // A missing interval also needs a slice. Bound the work before
+            // persisting any new sources for this request.
+            if (reused.Count + missing.Count >= SharedReplayManifest.MaxSlices)
+                throw new SliceLimitException();
             ReplaySegmentCatalog.Source? best = null;
             foreach (var source in sources)
             {
@@ -73,7 +78,6 @@ internal static class SharedTimelinePlanner
         var parts = complete.Reused
             .Select(p => new ReplaySegmentCatalog.Part(p.SourceId, p.FromUs, p.ToUs))
             .ToArray();
-        if (parts.Length > 128) throw new InvalidDataException("Too many source slices for one clip.");
         return parts;
     }
 }

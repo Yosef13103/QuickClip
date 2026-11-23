@@ -551,6 +551,14 @@ extern "C"
         return 1;
     }
 
+    __declspec(dllexport) int qc_get_replay_epoch_position(QcReplayPosition* position, int64_t* sourceStartUs)
+    {
+        std::shared_lock guard(g_engineLock);
+        if (!g_engine || !position || !sourceStartUs || g_engine->VideoSourceLost()) return 0;
+        g_engine->GetReplayPosition(*position, sourceStartUs);
+        return *sourceStartUs >= 0;
+    }
+
     __declspec(dllexport) int qc_save_replay_with_video(const wchar_t* path, int seconds, const wchar_t* title, int64_t session,
         int64_t requestUs, QcReplaySpan* span, QcReplayAnchor* anchors, int count, QcReplayVideo* savedVideo,
         wchar_t* error, int errorLength)
@@ -578,21 +586,26 @@ extern "C"
     // Captures the smallest decodable source containing [fromUs,toUs].
     // The preceding keyframe may live earlier than fromUs. Callers must use
     // reported firstUs, never assume packet-accurate trim or source permissions.
+    // Standalone saves can round the start forward and resolve replay anchors.
     // Status 2 is success with a late start proven by the initial video packet.
-    __declspec(dllexport) int qc_save_replay_range_with_video(
-        const wchar_t* path, int64_t fromUs, int64_t toUs, const wchar_t* title, int64_t session,
-        QcReplaySpan* span, QcReplayVideo* savedVideo, wchar_t* error, int errorLength)
+    __declspec(dllexport) int qc_save_replay_epoch_range_with_video(
+        const wchar_t* path, int64_t fromUs, int64_t toUs, const wchar_t* title, int64_t session, int64_t source,
+        QcReplaySpan* span, QcReplayVideo* savedVideo, QcReplayAnchor* anchors, int count, int roundStartForward,
+        wchar_t* error, int errorLength)
     {
         if (savedVideo) *savedVideo = {};
-        if (!path || !span || fromUs < 0 || toUs <= fromUs || toUs - fromUs > 3'600'000'000LL)
+        if (!path || !span || source <= 0 || fromUs < 0 || toUs <= fromUs || toUs - fromUs > 3'600'000'000LL ||
+            count < 0 || count > 128 || (count && !anchors))
         {
             CopyError("Invalid source segment range.", error, errorLength);
             return 0;
         }
         std::shared_lock guard(g_engineLock);
         QcReplayPosition position{};
-        if (g_engine) g_engine->GetReplayPosition(position);
-        if (!g_engine || position.session != session || g_engine->VideoSourceLost() || toUs > position.eventUs)
+        int64_t sourceStartUs = -1;
+        if (g_engine) g_engine->GetReplayPosition(position, &sourceStartUs);
+        if (!g_engine || position.session != session || position.source != source || sourceStartUs < 0 ||
+            g_engine->VideoSourceLost() || toUs > position.eventUs)
         {
             CopyError("The source segment is no longer authorized or available.", error, errorLength);
             return 0;
@@ -600,8 +613,8 @@ extern "C"
         std::string message;
         int seconds = static_cast<int>((toUs - fromUs + 999'999) / 1'000'000);
         bool shortenedAtSessionStart = false;
-        if (g_engine->Save(path, seconds, title ? title : L"", message, span, nullptr, 0, toUs,
-                           savedVideo, fromUs, &shortenedAtSessionStart))
+        if (g_engine->Save(path, seconds, title ? title : L"", message, span, anchors, count, toUs,
+                           savedVideo, fromUs, &shortenedAtSessionStart, source, roundStartForward != 0))
             return shortenedAtSessionStart ? 2 : 1;
         CopyError(message, error, errorLength);
         return 0;
@@ -653,7 +666,8 @@ extern "C"
     // source writes. Captures only synthetic video/audio packet headers.
     __declspec(dllexport) int qc_test_replay_ring_range(
         const QcTestReplayFrame* frames, int frameCount, int bufferSeconds,
-        int64_t fromUs, int64_t toUs, QcReplaySpan* span, int* streamCounts)
+        int64_t fromUs, int64_t toUs, QcReplaySpan* span, int* streamCounts,
+        int64_t source, int roundStartForward, int64_t* sourceStartUs)
     {
         if (!frames || frameCount < 1 || frameCount > 1024 || bufferSeconds < 1 ||
             fromUs < 0 || toUs <= fromUs || !span || !streamCounts) return 0;
@@ -673,7 +687,11 @@ extern "C"
         std::fill_n(streamCounts, 4, 0);
         int64_t first = 0;
         bool shortenedAtSessionStart = false;
-        auto packets = ring.Snapshot(fromUs, toUs, first, span, nullptr, 0, 0, &shortenedAtSessionStart);
+        QcReplayPosition position{};
+        position.eventUs = toUs;
+        ring.Position(position, sourceStartUs);
+        auto packets = ring.Snapshot(fromUs, toUs, first, span, nullptr, 0,
+            roundStartForward ? 1'000'000 / 60 : 0, &shortenedAtSessionStart, source);
         for (auto& entry : packets)
         {
             ++streamCounts[entry.stream];

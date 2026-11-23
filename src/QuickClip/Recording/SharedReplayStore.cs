@@ -25,15 +25,18 @@ internal sealed class SharedReplayStore
 
     private readonly string _root;
     private readonly ReplaySegmentCatalog _catalog;
+    private readonly Action<string, string> _moveSource;
     // Serializes all stores sharing this app's source pool, not just one
     // Save() invocation's short-lived object.
     private static readonly object PoolGate = new();
 
-    internal SharedReplayStore(string clipsRoot, ReplaySegmentCatalog catalog)
+    internal SharedReplayStore(string clipsRoot, ReplaySegmentCatalog catalog,
+        Action<string, string>? moveSource = null)
     {
         if (!Path.IsPathFullyQualified(clipsRoot)) throw new ArgumentException("Use an absolute clips root.");
         _root = Path.GetFullPath(clipsRoot);
         _catalog = catalog;
+        _moveSource = moveSource ?? File.Move;
     }
 
     internal Result Save(Guid session, long epoch, long fromUs, long toUs,
@@ -93,12 +96,18 @@ internal sealed class SharedReplayStore
                         written.LastFrameTime.Ticks / 10 < missing.FirstUs ||
                         written.LastFrameTime.Ticks / 10 < missing.LastUs - 250_000)
                         throw new InvalidDataException("The MKV source did not cover the authorized missing interval.");
-                    token.ThrowIfCancellationRequested();
-                    if (!stillAuthorized()) throw new IOException("Recording source changed during the source write.");
                     long bytes = new FileInfo(staged).Length;
                     if (bytes <= 0) throw new InvalidDataException("A source writer produced empty media.");
                     string final = Path.Combine(pool, "source-" + Guid.NewGuid().ToString("N") + ".mkv");
-                    File.Move(staged, final);
+                    lock (authorizationGate)
+                    {
+                        RequireAuthorization();
+                        _moveSource(staged, final);
+                        // Cancellation, native capture loss and evidence expiry can
+                        // occur during the rename. Leave that file pinned and out
+                        // of the catalog if the save has lost authorization.
+                        RequireAuthorization();
+                    }
                     _catalog.Register(written with { Path = final });
                     if (missing.FirstUs == 0 && written.ShortenedAtSessionStart &&
                         written.FirstFrameTime.Ticks / 10 > 0)
@@ -136,24 +145,25 @@ internal sealed class SharedReplayStore
                 (fromUs - initiallyRequestedFromUs) * 10));
             var manifest = SharedReplayManifest.FromSources(_root, session, epoch,
                 firstCapturedAt, game, parts, available);
+            // Catalog and durable staging write are complete. Serialize each
+            // final rename attempt with recorder revocation.
             var published = manifest.Publish(directory, stem, staged =>
-            {
-                // The catalog and durable staging write are already complete.
-                // Retain pool ownership and serialize the final rename with revocation.
-                lock (authorizationGate)
+                ClipNaming.Publish(staged, directory, stem, SharedReplayManifest.Extension, () =>
                 {
-                    return ClipNaming.Publish(staged, directory, stem, SharedReplayManifest.Extension, () =>
-                    {
-                        bool authorized = stillAuthorized();
-                        token.ThrowIfCancellationRequested();
-                        return authorized;
-                    });
-                }
-            });
+                    RequireAuthorization();
+                    return true;
+                }, authorizationGate));
             return new(published, manifest, writtenBytes, sourcesAdded)
             {
                 ProvenStartup = provenStartUs == fromUs ? new(session, epoch, fromUs) : null,
             };
+        }
+
+        void RequireAuthorization()
+        {
+            bool authorized = stillAuthorized();
+            token.ThrowIfCancellationRequested();
+            if (!authorized) throw new IOException("The recording source changed before the replay could be saved.");
         }
     }
 

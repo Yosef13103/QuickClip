@@ -108,8 +108,7 @@ internal sealed class MediaInfo
         if (AppProfile.IsPersonal && Recording.SharedReplayManifest.IsManifest(path))
         {
             var manifest = Recording.SharedReplayManifest.Read(path);
-            string[] files = manifest.VerifiedPaths(
-                Recording.SharedReplayManifest.LocateRoot(path, AppSettings.Current.ClipsFolder));
+            string[] files = manifest.ResolveSources(path, AppSettings.Current).Select(source => source.Path).ToArray();
             if (files.Length == 0) throw new InvalidDataException("Shared clip has no source media.");
             var physical = await ProbeAsync(files[0], ct, localOnly: true);
             var virtualMedia = new MediaInfo

@@ -67,22 +67,34 @@ internal static partial class ClipNaming
     }
 
     public static string Publish(string staged, string directory, string stem, string extension,
-        Func<bool>? mayPublish = null)
+        Func<bool>? mayPublish = null, object? authorizationGate = null,
+        Action<string, string>? move = null)
     {
+        move ??= File.Move;
         for (int i = 1; ; i++)
         {
             string destination = Candidate(directory, stem, extension, i);
+            if (authorizationGate == null)
+            {
+                if (TryMove(destination)) return destination;
+            }
+            else
+            {
+                lock (authorizationGate)
+                    if (TryMove(destination)) return destination;
+            }
+        }
+
+        bool TryMove(string destination)
+        {
             bool occupied = Path.Exists(destination);
             // A collision must not carry authorization over to the next name.
             if (mayPublish?.Invoke() == false)
                 throw new IOException("The recording source changed before the replay could be saved.");
-            if (occupied) continue;
-            try
-            {
-                File.Move(staged, destination);
-                return destination;
-            }
-            catch (IOException ex) when ((ex.HResult & 0xffff) is 80 or 183) { }
+            if (occupied) return false;
+            try { move(staged, destination); }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 80 or 183) { return false; }
+            return true;
         }
     }
 

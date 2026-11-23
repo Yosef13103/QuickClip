@@ -95,7 +95,7 @@ internal sealed class GalleryHoverPreview
                 host.DisableChildWindows();
             });
         };
-        string playback = Recording.SharedReplayPlayback.MpvInput(item.Path, AppSettings.Current.ClipsFolder);
+        string playback = Recording.SharedReplayPlayback.MpvInput(item.Path, AppSettings.Current);
         if (!player.CommandAsync("loadfile", playback, "replace"))
             throw new InvalidOperationException("mpv could not open this clip.");
         player.SetProperty("pause", false);

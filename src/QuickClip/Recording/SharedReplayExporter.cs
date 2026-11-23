@@ -143,9 +143,8 @@ internal static class SharedReplayExporter
     {
         string ffmpeg = Deps.FFmpeg ??
             throw new ExportException("FFmpeg is required for shared clip export.");
-        string root = SharedReplayManifest.LocateRoot(manifestPath, AppSettings.Current.ClipsFolder);
         var manifest = SharedReplayManifest.Read(manifestPath);
-        string[] paths = manifest.VerifiedPaths(root);
+        string[] paths = manifest.ResolveSources(manifestPath, AppSettings.Current).Select(source => source.Path).ToArray();
         var sources = new List<MediaInfo>(paths.Length);
         foreach (string path in paths) sources.Add(await MediaInfo.ProbeAsync(path, ct, localOnly: true));
         var available = await VideoEncoders.GetAvailableAsync().WaitAsync(ct);

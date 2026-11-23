@@ -60,20 +60,23 @@ public partial class EditorView
     private void LoadNativePreview(string path)
     {
         _previewEntry = 0;
+        string unavailable = "Preview not available for this file";
         // loadfile enqueues opening the media. The playlist entry is available even while
         // demuxing; its ID distinguishes successive loads of the same filename.
         try
         {
-            string playable = Recording.SharedReplayPlayback.MpvInput(path, AppSettings.Current.ClipsFolder);
+            string playable = Recording.SharedReplayPlayback.MpvInput(path, AppSettings.Current);
             if (_player?.Command("loadfile", playable, "replace") == true &&
                 long.TryParse(_player.GetString("playlist/0/id"), out _previewEntry)) return;
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   System.Text.Json.JsonException)
         {
             Log.Failure(DiagnosticCategory.Editor, "Shared replay preview unavailable", ex);
+            if (ex is Recording.SharedReplayManifest.SourcePoolUnavailableException) unavailable = ex.Message;
         }
         HidePreviewProgress();
-        EmptySourceHint.Text = "Preview not available for this file";
+        EmptySourceHint.Text = unavailable;
         _preparedPreview?.TrySetResult(false);
     }
 

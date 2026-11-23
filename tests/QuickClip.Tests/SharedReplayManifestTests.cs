@@ -88,20 +88,25 @@ public sealed class SharedReplayManifestTests
             (settings.ClipsFolder, settings.AdditionalClipSources) = SavedRecordingFolders.PlanChange(settings, newRoot);
             Assert.Equal(root, Assert.Single(settings.AdditionalClipSources));
             Directory.CreateDirectory(SharedReplayManifest.Pool(newRoot));
-            Assert.Equal(Path.GetFullPath(root),
-                SharedReplayManifest.LocateRoot(logical, settings.ClipsFolder));
             Assert.StartsWith("edl://",
-                SharedReplayPlayback.MpvInput(logical, settings.ClipsFolder));
+                SharedReplayPlayback.MpvInput(logical, settings));
             Assert.Equal(source, Assert.Single(
-                SharedReplayManifest.Read(logical).VerifiedPaths(
-                    SharedReplayManifest.LocateRoot(logical, settings.ClipsFolder))));
+                SharedReplayManifest.Read(logical).ResolveSources(logical, settings)).Path);
 
-            // An external copy uses the preferred pool when it has no pool
-            // ancestor. Switching destinations leaves the original pinned.
+            // The replacement pool contains a byte-for-byte copy with the
+            // wrong identity. The retained Gallery root still has the original.
             string copied = Path.Combine(externalRoot, "copied.qclip");
             File.Copy(logical, copied);
-            Assert.StartsWith("edl://", SharedReplayPlayback.MpvInput(copied, root));
-            Assert.Throws<ExportException>(() => SharedReplayPlayback.MpvInput(copied, settings.ClipsFolder));
+            string wrong = Path.Combine(newRoot, slice.RelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(wrong)!);
+            File.Copy(source, wrong);
+            Assert.Contains(source, SharedReplayPlayback.MpvInput(copied, settings));
+            Assert.Equal(stamp, Assert.Single(SharedReplayManifest.Read(copied).ResolveSources(copied, settings)).Stamp);
+            var nextOnly = new AppSettings { ClipsFolder = newRoot };
+            Assert.Contains(source, SharedReplayPlayback.MpvInput(logical, nextOnly));
+            var failure = Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(
+                () => SharedReplayPlayback.MpvInput(copied, nextOnly));
+            Assert.Contains("original shared MKVs could not be verified", failure.Message);
             Assert.True(File.Exists(source));
         }
         finally
@@ -110,6 +115,37 @@ public sealed class SharedReplayManifestTests
             Directory.Delete(newRoot, recursive: true);
             Directory.Delete(externalRoot, recursive: true);
         }
+    }
+
+    [Fact]
+    public void Verified_slices_cannot_be_combined_across_different_pools()
+    {
+        string root = Directory.CreateTempSubdirectory("qc-split-pool-").FullName;
+        try
+        {
+            string oldRoot = Path.Combine(root, "old");
+            string newRoot = Path.Combine(root, "new");
+            string oldPool = SharedReplayManifest.Pool(oldRoot);
+            string newPool = SharedReplayManifest.Pool(newRoot);
+            Directory.CreateDirectory(oldPool);
+            Directory.CreateDirectory(newPool);
+            string a = Path.Combine(oldPool, "a.mkv"), b = Path.Combine(oldPool, "b.mkv");
+            File.WriteAllText(a, "original A");
+            File.WriteAllText(b, "original B");
+            var session = Guid.NewGuid();
+            var sources = new[] { Source(session, a, 0, 1_000_000), Source(session, b, 1_000_000, 2_000_000) };
+            var manifest = SharedReplayManifest.FromSources(oldRoot, session, 1, DateTimeOffset.UnixEpoch, "Game",
+                [new(sources[0].Id, 0, 1_000_000), new(sources[1].Id, 1_000_000, 2_000_000)], sources);
+            string copy = manifest.Publish(Path.Combine(root, "external"), "copy");
+            var settings = new AppSettings { ClipsFolder = newRoot, AdditionalClipSources = [oldRoot] };
+            string moved = Path.Combine(newPool, "b.mkv");
+            File.Move(b, moved);
+            Assert.Equal(sources[1].Media.Stamp, MediaSource.Capture(moved).Stamp);
+            Assert.Throws<SharedReplayManifest.SourcePoolUnavailableException>(() => SharedReplayPlayback.MpvInput(copy, settings));
+            File.Move(a, Path.Combine(newPool, "a.mkv"));
+            Assert.Contains(moved, SharedReplayPlayback.MpvInput(copy, settings));
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Theory]

@@ -130,8 +130,8 @@ namespace qc
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
-            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr);
-        void Position(QcReplayPosition& position);
+            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0);
+        void Position(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void Stats(int64_t& bytes, double& seconds);
         void Clear();
 
@@ -141,6 +141,8 @@ namespace qc
         int64_t bytes_ = 0;
         int64_t windowUs_;
         int64_t newestVideoUs_ = -1;
+        int64_t latestSource_ = 0;
+        int64_t sourceFirstKeyUs_ = -1;
         int64_t sequence_ = 0; // keep increasing even when incompatible video clears the ring
     };
 
@@ -169,8 +171,8 @@ namespace qc
         bool Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0, int64_t requestUs = -1,
             QcReplayVideo* savedVideo = nullptr, int64_t requestedFromUs = -1,
-            bool* shortenedAtSessionStart = nullptr);
-        void GetReplayPosition(QcReplayPosition& position);
+            bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0, bool roundStartForward = false);
+        void GetReplayPosition(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void GetStats(QcStats& stats);
         int GetEndpointStatus(QcEndpointStatus* statuses, int capacity) const;
         int GetAudioSignals(QcAudioSignal* signals, int capacity) const;

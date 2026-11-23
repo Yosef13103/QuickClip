@@ -270,10 +270,12 @@ public partial class ProjectView : UserControl
         try
         {
             _player.CommandAsync("loadfile",
-                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current.ClipsFolder), "replace");
+                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current), "replace");
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+                                   System.Text.Json.JsonException)
         {
+            _player.Command("stop");
             Log.Failure(DiagnosticCategory.Editor, "Shared montage source unavailable", ex);
         }
         _mpvTimePos = offset;

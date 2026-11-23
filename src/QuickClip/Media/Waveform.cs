@@ -59,8 +59,7 @@ internal static class Waveform
         if (AppProfile.IsPersonal && SharedReplayManifest.IsManifest(file))
         {
             var manifest = SharedReplayManifest.Read(file);
-            string root = SharedReplayManifest.LocateRoot(file, AppSettings.Current.ClipsFolder);
-            string[] sources = manifest.VerifiedPaths(root);
+            string[] sources = manifest.ResolveSources(file, AppSettings.Current).Select(source => source.Path).ToArray();
             var argsList = new List<string>
             {
                 "-hide_banner", "-nostdin", "-v", "error", "-filter_complex_threads", "2",

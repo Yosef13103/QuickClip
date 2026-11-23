@@ -273,13 +273,14 @@ public partial class PlayerView : UserControl
         try
         {
             _player.CommandAsync("loadfile",
-                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current.ClipsFolder), "replace");
+                Recording.SharedReplayPlayback.MpvInput(clip.Path, AppSettings.Current), "replace");
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
                                    ExportException or System.Text.Json.JsonException)
         {
             Log.Failure(DiagnosticCategory.Editor, "Cannot read shared clip sources", ex);
-            ShowMessage("A shared clip source is missing, changed or unavailable.");
+            ShowMessage(ex is Recording.SharedReplayManifest.SourcePoolUnavailableException
+                ? ex.Message : "A shared clip source is missing, changed or unavailable.");
         }
         ShowPosition(0);
     }
