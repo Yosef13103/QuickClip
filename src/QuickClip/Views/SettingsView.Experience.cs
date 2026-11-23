@@ -135,6 +135,7 @@ public partial class SettingsView
         VisualDisplayPanel.Visibility = visible;
         LegacyDisplayControls.Visibility = hidden;
         if (!_guideActive || step == 6) RenderDisplayCards();
+        ReplayOverlapPanel.Visibility = _guideActive ? hidden : visible;
         RecordingQualityControls.Visibility = !_guideActive || step == 4 ? visible : hidden;
         SetupQualityPresets.Visibility = !_guideActive || step == 4 ? visible : hidden;
         RefreshGameProfiles((GameProfileCombo.SelectedItem as QuickClip.Discovery.RecordingProfileRow)?.GameId);

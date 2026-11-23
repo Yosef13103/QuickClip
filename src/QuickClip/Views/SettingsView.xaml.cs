@@ -51,6 +51,7 @@ public partial class SettingsView : UserControl
             GamesPage.DiscordSettingsRequested += OpenDiscordSettings;
             UpdateGameIssueBadge(GamesPage.AttentionCount);
             UpdateAvailableBadge();
+            SetUpReplayOverlapChoices();
             ApplySettingsSection(RecordingSection);
             UpdateSettingsExperience();
             VisualDisplayPanel.SizeChanged += (_, _) => ResizeDisplayCards();
@@ -282,10 +283,12 @@ public partial class SettingsView : UserControl
     {
         if (_loading) return;
         _loading = true;
+        ReplayOverlapPanel.IsEnabled = false;
         try
         {
             var s = AppSettings.Current;
             RecordingCheck.IsChecked = s.RecordingEnabled;
+            if (AppProfile.IsPersonal) RefreshReplayOverlapSettings(s);
             EndpointModeCheck.IsChecked = s.UseAudioEndpoints;
             ShowEndpointMode();
 
@@ -366,6 +369,7 @@ public partial class SettingsView : UserControl
             };
             Select(ChannelCombo, Updater.Channel);
             ShowChannelHint();
+            ReplayOverlapPanel.IsEnabled = AppProfile.IsPersonal;
         }
         finally
         {
