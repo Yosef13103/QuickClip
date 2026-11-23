@@ -8,7 +8,8 @@ public partial class SettingsView
 {
     private static string OverlapLimitInstructions =>
         $"Enter a whole number from {AppSettings.MinimumCombinedReplaySeconds} to {AppSettings.MaximumCombinedReplaySecondsLimit}. " +
-        $"The default is {AppSettings.DefaultCombinedReplaySeconds} seconds (10 minutes).";
+        $"The default is {AppSettings.DefaultCombinedReplaySeconds} seconds (10 minutes). " +
+        "Joins also have a 1,000,000 source packet limit, counting overlap.";
 
     private void SetUpReplayOverlapChoices()
     {
@@ -74,7 +75,7 @@ public partial class SettingsView
         {
             if (seconds != previous) Recording.ReplayAutoConsolidation.Current.Reset();
             OverlapLimitBox.Text = seconds.ToString(CultureInfo.CurrentCulture);
-            OverlapLimitHint.Text = "Clip length limit saved.";
+            OverlapLimitHint.Text = $"Clip length limit saved. {OverlapLimitInstructions}";
             return;
         }
 

@@ -909,7 +909,7 @@
         "hardware": "pending"
       },
       "evidence": [
-        "Manual feature on the isolated 1d3985c foundation. Generated H.264 and four AAC tracks match a continuous reference through decode. A 300-second fixture traverses 128 original sources. See .quickclip-local/agent/evidence/replay-overlap-manual/REPORT.md."
+        "Manual feature on the isolated 1d3985c foundation. A 300-second fixture traverses 128 original sources. The audit fix verifies independent continuous PCM decode, rejects unaligned AAC starts and enforces the source packet budget. Exact-head evidence: .quickclip-local/agent/evidence/wave-b-audit-fixes/REPORT.md."
       ],
       "blocker": "Foundation review remains blocked on destructive Shell and Project path races. Manual combination does not call those operations.",
       "next_action": "Review the manual Gallery flow and run owner-supervised capture, playback, and save-latency checks on the exact local candidate."
@@ -930,9 +930,9 @@
       "status": "implemented",
       "candidate": null,
       "gates": { "local": "pass", "ci": "pending", "review": "pending", "hardware": "pending" },
-      "evidence": [".quickclip-local/agent/evidence/replay-overlap-automatic/REPORT.md"],
+      "evidence": [".quickclip-local/agent/evidence/wave-b-audit-fixes/REPORT.md"],
       "blocker": "The separate destructive Shell and Project foundation review remains blocked.",
-      "next_action": "Verify exact local HEAD and exercise owner-supervised physical capture, preview, feedback, and save latency."
+      "next_action": "Review the audited fixes and exercise owner-supervised physical capture, preview, feedback, and save latency."
     },
     {
       "id": "W2-E2",

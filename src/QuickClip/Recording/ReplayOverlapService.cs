@@ -9,7 +9,7 @@ namespace QuickClip.Recording;
 internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCatalog catalog,
     Action<string, long>? checkFreeSpace = null)
 {
-    internal sealed record Published(Guid Id, MediaSource Media, MediaSource Playback, long FirstUs);
+    internal sealed record Published(Guid Id, MediaSource Media, MediaSource Playback, SharedReplayManifest Manifest);
 
     internal async Task<bool> IndexRecordedAsync(ReplayAutoConsolidation.Save save, AppSettings settings, CancellationToken token)
     {
@@ -86,7 +86,9 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             var first = group.Clips[0];
             var originals = group.Clips.Select(clip => clip.Media).ToArray();
             var affected = previous == null ? originals : [.. originals, previous.Media];
-            using var ownership = await ReserveVisibilityAsync(affected, waitForPlayback: commit != null, token)
+            var replayIds = group.Clips.Select(clip => clip.Manifest.Id).ToList();
+            if (previous != null) replayIds.Add(previous.Manifest.Id);
+            using var ownership = await ReserveVisibilityAsync(affected, waitForPlayback: commit != null, token, replayIds)
                 .ConfigureAwait(false);
             using var previousReads = previous == null ? null :
                 MediaSource.HoldVerifiedReads([previous.Media, previous.Playback], token);
@@ -184,27 +186,43 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             using var resultRead = result.OpenVerified();
             if (!SavedRecordingFolders.Paths.Equals(LibraryFiles.StablePath(resultRead), stablePath))
                 throw new LibraryConflictException("The Gallery folder changed while combining.");
-            var audioMix = ClipDetailsStore.Read(new FileInfo(first.Media.Path), first.Manifest.Game, null).InitialAudioMix;
+            var audioMix = ClipDetailsStore.Read(new FileInfo(previous?.Media.Path ?? first.Media.Path),
+                output.Game, null).InitialAudioMix;
             if (audioMix is { Length: > 0 })
                 ClipDetailsStore.TryWrite(result.Path, new(output.CapturedAt, output.Game) { InitialAudioMix = audioMix });
             var published = await index.PublishReplayUnionAsync(group, output, result, playback, token,
                 previous: previous, commit: commit).ConfigureAwait(false);
-            return new Published(published, result, playback, output.FirstUs);
+            return new Published(published, result, playback, output);
         }, token);
 
     internal static async Task<IDisposable> ReserveVisibilityAsync(MediaSource[] sources, bool waitForPlayback,
-        CancellationToken token)
+        CancellationToken token, IReadOnlyList<Guid>? replayIds = null)
     {
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         do
         {
             token.ThrowIfCancellationRequested();
-            if (MediaOwnership.Current.TryReserveVisibility(sources) is { } lease) return lease;
+            if (MediaOwnership.Current.TryReserveVisibility(sources, replayIds) is { } lease) return lease;
             if (!waitForPlayback) break;
             await Task.Delay(40, token).ConfigureAwait(false);
         }
         while (System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1));
         throw new LibraryConflictException("Close the selected clips and let any media jobs finish before combining.");
+    }
+
+    internal static bool IsReplayAlias(MediaSource alias, IReadOnlyList<MediaSource> sources, CancellationToken token)
+    {
+        using var handle = alias.OpenVerified();
+        var candidate = SharedReplayManifest.Read(LibraryFiles.StablePath(handle));
+        foreach (var source in sources)
+        {
+            token.ThrowIfCancellationRequested();
+            using var original = source.OpenVerified();
+            var manifest = SharedReplayManifest.Read(LibraryFiles.StablePath(original));
+            if (candidate.Id == manifest.Id && candidate.Session == manifest.Session && candidate.Epoch == manifest.Epoch)
+                return true;
+        }
+        return false;
     }
 
     private static string FindPoolRoot(string directory)

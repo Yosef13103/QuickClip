@@ -1,5 +1,5 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using QuickClip.Gallery;
 using QuickClip.Library;
 using QuickClip.Media;
@@ -35,11 +35,6 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var contained = Save("contained", 2_000_000, 3_000_000);
         var files = new[] { a.Path, b.Path, c.Path, contained.Path };
         var originals = files.Select(MediaSource.Capture).ToArray();
-        string referenceSource = media.Out("union-reference.mkv");
-        Snapshot(master, referenceSource, 0, endUs);
-        var reference = media.Out("union-reference.mp4");
-        ReplayOverlapService.VerifyOrPack([referenceSource], [SharedReplayStore.ProofPath(referenceSource)], 17, 0, endUs, reference, default);
-
         var index = new LibraryIndex(database);
         var rootId = await index.RegisterRootAsync(root);
         await index.ReconcileAsync(rootId);
@@ -67,7 +62,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.Equal(endUs / 1_000_000d, combined.Duration!.Value, 6);
         string packed = Assert.Single(SharedReplayManifest.Read(combined.Path).ResolveSources(combined.Path, settings)).Path;
         Assert.EndsWith(".mp4", packed, StringComparison.OrdinalIgnoreCase);
-        await MatchDecodedAsync(reference, packed, 4);
+        await MatchDecodedAsync(master, packed, endUs);
 
         // If the result becomes unavailable outside QuickClip, visibility
         // falls back to the original clips without moving either set of files.
@@ -126,6 +121,50 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var next = Save("later separate", 5_000_000, endUs);
         Assert.True(File.Exists(next.Path));
         Assert.False(next.Manifest.IsCombined);
+    }
+
+    [Fact]
+    public async Task Keyframe_inside_an_AAC_packet_is_rejected_before_a_lossy_union_can_publish()
+    {
+        var (master, _) = await GenerateAsync("unaligned-aac", audio: true);
+        string reference = media.Out("unaligned-first-128.pcm");
+        // 48,000 is inside the packet starting at 47,104. The next packet
+        // starts at 48,128. Decode those leading samples from the continuous source.
+        await MediaFixture.Run(["-i", master, "-map", "0:a:0", "-af", "atrim=start_sample=48000:end_sample=48128",
+            "-c:a", "pcm_s32le", "-f", "s32le", reference]);
+        Assert.Equal(128 * sizeof(int), new FileInfo(reference).Length);
+        Assert.Contains(await File.ReadAllBytesAsync(reference), sample => sample != 0);
+
+        string[] clips = [media.Out("unaligned-a.mkv"), media.Out("unaligned-b.mkv")];
+        Snapshot(master, clips[0], 1_000_000, 3_000_000);
+        Snapshot(master, clips[1], 2_000_000, 4_000_000);
+        var error = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack(clips,
+            clips.Select(SharedReplayStore.ProofPath).ToArray(), 17, 1_000_000, 4_000_000,
+            media.Out("unaligned-union.mp4"), default));
+        Assert.Contains("aligned AAC start", error.Message);
+    }
+
+    [Theory]
+    [InlineData(1_000_000, 1_200_000_000L, true)]
+    [InlineData(3_084_750, 3_600_000_000L, false)]
+    public async Task Source_packet_budget_rejects_without_truncating(int packetCount, long durationUs, bool overlap)
+    {
+        var (master, _) = await GenerateAsync("budget-master", audio: false);
+        string original = media.Out("budget-original.mkv");
+        Snapshot(master, original, 0, 1_000_000);
+        string proof = media.Out("budget-oversize.proof");
+        // The count is at byte 36 in the fixed 40-byte native proof header.
+        // Budget checks must reject the declaration before reading the payload.
+        byte[] header = (await File.ReadAllBytesAsync(SharedReplayStore.ProofPath(original)))[..40];
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(36), packetCount);
+        await File.WriteAllBytesAsync(proof, header);
+        string destination = media.Out("budget-result.mp4");
+        var error = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack(
+            overlap ? [original, original] : [original],
+            overlap ? [SharedReplayStore.ProofPath(original), proof] : [proof],
+            17, 0, durationUs, destination, default));
+        Assert.Contains("1,000,000 source packet limit (including overlap)", error.Message);
+        Assert.False(File.Exists(destination));
     }
 
     [Fact]
@@ -194,6 +233,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         if (audio)
             for (int i = 0; i < roles.Length; i++)
                 args.AddRange(["-map", $"{i + 1}:a", $"-metadata:s:a:{i}", $"handler_name={roles[i]}"]);
+        // Keep the AAC encoder's first packet at PTS zero, as on a capture clock.
+        if (audio) args.AddRange(["-af", "asetpts=PTS+1024"]);
         args.AddRange(["-c:v", "libx264", "-profile:v", videoProfile, "-g", audio ? "30" : "10", "-sc_threshold", "0", "-bf", "0",
             "-threads", "2", "-video_track_timescale", audio ? "30" : "10", "-c:a", "aac", master]);
         await MediaFixture.Run(args.ToArray());
@@ -209,24 +250,26 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         return (start, end);
     }
 
-    private async Task MatchDecodedAsync(string reference, string result, int tracks)
+    private async Task MatchDecodedAsync(string reference, string result, long endUs)
     {
         var frames = await FrameHashesAsync(reference);
         Assert.Equal(270, frames.Length);
         Assert.Equal(frames, await FrameHashesAsync(result));
         var info = await MediaInfo.ProbeAsync(result);
         Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, info.Audio.Select(a => a.Title));
-        for (int i = 0; i < tracks; i++)
+        const int frameSamples = 1024;
+        long packets = endUs * 48_000 / (1_000_000L * frameSamples) + 1;
+        int bytes = checked((int)(packets * frameSamples * sizeof(int)));
+        for (int i = 0; i < info.Audio.Count; i++)
         {
             var first = media.Out($"expected-{i}.pcm");
             var second = media.Out($"actual-{i}.pcm");
             await MediaFixture.Run(["-i", reference, "-map", $"0:a:{i}", "-c:a", "pcm_s32le", "-f", "s32le", first]);
             await MediaFixture.Run(["-i", result, "-map", $"0:a:{i}", "-c:a", "pcm_s32le", "-f", "s32le", second]);
-            Assert.Equal(new FileInfo(first).Length, new FileInfo(second).Length);
-            Assert.Equal(421 * 1024 * sizeof(int), new FileInfo(second).Length);
-            using var a = File.OpenRead(first);
-            using var b = File.OpenRead(second);
-            Assert.Equal(SHA256.HashData(a), SHA256.HashData(b));
+            byte[] expected = await File.ReadAllBytesAsync(first);
+            byte[] actual = await File.ReadAllBytesAsync(second);
+            Assert.Equal(bytes, actual.Length);
+            Assert.True(expected.AsSpan(0, bytes).SequenceEqual(actual), $"Track {i} PCM differs from the continuous source.");
         }
     }
 

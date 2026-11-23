@@ -10,7 +10,7 @@
     <DockPanel Margin="20">
         <TextBlock DockPanel.Dock="Top" Text="Overlapping clips" FontSize="{DynamicResource QuickClipText24}"
                    FontWeight="SemiBold" Margin="0,0,0,12" />
-        <TextBlock DockPanel.Dock="Top" Text="Select clips to combine. Hold Shift to select a range. Undo combine restores the original Gallery cards."
+        <TextBlock DockPanel.Dock="Top" Text="Hold Shift to select a range. Select up to 1,000,000 source packets across the clips, counting overlap."
                    TextWrapping="Wrap"
                    Margin="0,0,0,10" Style="{StaticResource Hint}" />
         <Grid DockPanel.Dock="Bottom" Margin="0,14,0,0">

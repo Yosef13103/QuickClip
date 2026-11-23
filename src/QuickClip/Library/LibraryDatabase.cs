@@ -4,7 +4,7 @@ namespace QuickClip.Library;
 
 internal sealed class LibraryDatabase
 {
-    internal const int SchemaVersion = 8;
+    internal const int SchemaVersion = 9;
     private const int ApplicationId = 0x51434C49; // QCLI
     private readonly string _connectionString;
     private readonly object _initializationGate = new();
@@ -162,6 +162,14 @@ internal sealed class LibraryDatabase
                     );
                     CREATE INDEX replay_union_member_clip ON replay_union_members(clip_id);
                     PRAGMA user_version=8;
+                    """);
+                version = 8;
+            }
+            if (version == 8)
+            {
+                Execute(connection, transaction, """
+                    ALTER TABLE replay_unions ADD COLUMN predecessor_id TEXT REFERENCES replay_unions(clip_id);
+                    PRAGMA user_version=9;
                     """);
             }
             transaction.Commit();

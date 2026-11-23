@@ -32,7 +32,7 @@ public partial class GalleryView
     {
         if (_released) return;
         QueueScopedReload(path);
-        ShowReplayCombinationNotice("Clips combined. Use Undo combine to restore the originals.");
+        ShowReplayCombinationNotice("Clips combined. Use Undo combine to restore the previous Gallery cards.");
     });
 
     private void UpdateOverlapButtons()
@@ -124,7 +124,7 @@ public partial class GalleryView
                 return;
             }
             await ReloadAsync(rereadIndex: true);
-            ShowStatus("Original Gallery cards restored.");
+            ShowStatus("Previous Gallery cards restored.");
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception ex)

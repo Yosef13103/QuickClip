@@ -72,9 +72,12 @@ namespace
         Read(file, &h, 1);
         Require(h.magic == Magic && h.session > 0 && h.epoch > 0 && h.startUs >= 0 &&
             h.startUs <= MaxTimelineUs && h.streams > 0 && h.streams <= MaxStreams &&
-            h.packets > 0 && h.packets <= remaining &&
-            std::filesystem::file_size(name) == sizeof(Header) + h.streams * sizeof(AVRational) + h.packets * sizeof(Timing),
-            "Packet proof is invalid or exceeds the inspection limit.");
+            h.packets > 0,
+            "Packet proof is invalid.");
+        Require(h.packets <= remaining,
+            "The selected clips exceed the 1,000,000 source packet limit (including overlap). Select fewer or shorter clips.");
+        Require(std::filesystem::file_size(name) == sizeof(Header) + h.streams * sizeof(AVRational) + h.packets * sizeof(Timing),
+            "Packet proof is incomplete.");
         remaining -= h.packets;
         proof.bases.resize(h.streams);
         proof.packets.resize(h.packets);
@@ -358,9 +361,16 @@ namespace
                         Require(stream.empty() || stream.rbegin()->first < timing.dts,
                             "Original coverage is out of order.");
                         if (stream.empty())
-                            Require(s == 0 ? timing.key && timing.timeUs == startUs :
-                                timing.duration > 0 && timing.pts - av_rescale_q(startUs, Microseconds, base) < timing.duration,
-                                "A stream cannot be decoded from the selected start.");
+                        {
+                            if (s == 0)
+                                Require(timing.key && timing.timeUs == startUs,
+                                    "A stream cannot be decoded from the selected start.");
+                            else
+                                // The snapshot omits audio packets that begin before its video keyframe.
+                                // A later first AAC packet leaves samples missing at the selected start.
+                                Require(timing.duration > 0 && timing.pts == av_rescale_q(startUs, Microseconds, base),
+                                    "The video keyframe does not have an aligned AAC start for a lossless combination.");
+                        }
                         else
                         {
                             const auto& previous = stream.rbegin()->second.timing;

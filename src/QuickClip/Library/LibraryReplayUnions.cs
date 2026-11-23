@@ -157,14 +157,15 @@ internal sealed partial class LibraryIndex
                 ("$root", rootId), ("$path", pathKey))!;
             Execute(db, tx, """
                 INSERT INTO replay_unions(clip_id,result_path,result_identity,result_created,result_modified,result_bytes,
-                    media_path,media_identity,media_created,media_modified,media_bytes,published_ticks)
-                VALUES($id,$path,$identity,$created,$modified,$bytes,$media,$mediaIdentity,$mediaCreated,$mediaModified,$mediaBytes,$now);
+                    media_path,media_identity,media_created,media_modified,media_bytes,published_ticks,predecessor_id)
+                VALUES($id,$path,$identity,$created,$modified,$bytes,$media,$mediaIdentity,$mediaCreated,$mediaModified,$mediaBytes,$now,$previous);
                 """, ("$id", id), ("$path", result.Path), ("$identity", result.Stamp.Identity),
                 ("$created", result.Stamp.Created), ("$modified", result.Stamp.Modified), ("$bytes", result.Stamp.Bytes),
                 ("$media", playback.Path), ("$mediaIdentity", playback.Stamp.Identity), ("$mediaCreated", playback.Stamp.Created),
-                ("$mediaModified", playback.Stamp.Modified), ("$mediaBytes", playback.Stamp.Bytes), ("$now", DateTime.UtcNow.Ticks));
+                ("$mediaModified", playback.Stamp.Modified), ("$mediaBytes", playback.Stamp.Bytes),
+                ("$now", DateTime.UtcNow.Ticks), ("$previous", predecessor));
             var collection = first.Row.Details.Collection?.Id;
-            if (collection is Guid shared && selection.Clips.All(clip => clip.Row.Details.Collection?.Id == shared))
+            if (previous == null && collection is Guid shared && selection.Clips.All(clip => clip.Row.Details.Collection?.Id == shared))
                 Execute(db, tx, """
                     INSERT INTO clip_collections(clip_id,collection_id)
                     SELECT c.id,d.id FROM clips c JOIN collections d ON d.id=$collection
@@ -180,36 +181,41 @@ internal sealed partial class LibraryIndex
                     VALUES($id,$original,$identity,$created,$modified,$bytes);
                     INSERT OR IGNORE INTO clip_tags(clip_id,tag_id)
                     SELECT $id,ct.tag_id FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id
-                    WHERE ct.clip_id=$original AND (t.game_id='' OR t.game_id=$game);
+                    WHERE $previous IS NULL AND ct.clip_id=$original AND (t.game_id='' OR t.game_id=$game);
                     INSERT INTO bookmarks(id,clip_id,offset_ticks,label,origin,session_id,captured_ticks,captured_offset)
                     SELECT lower(hex(randomblob(16))),$id,b.offset_ticks+$shift,b.label,b.origin,b.session_id,b.captured_ticks,b.captured_offset
                     FROM bookmarks b WHERE b.clip_id=$original AND b.offset_ticks<$length
+                        AND ($previous IS NULL OR ($shift+b.offset_ticks<$previousStart OR $shift+b.offset_ticks>=$previousEnd)
+                            AND NOT EXISTS(SELECT 1 FROM replay_union_members WHERE union_id=$previous AND clip_id=$original))
                         AND NOT EXISTS(SELECT 1 FROM bookmarks e WHERE e.clip_id=$id AND e.offset_ticks=b.offset_ticks+$shift
                             AND e.label IS b.label AND e.session_id IS b.session_id);
                     """, ("$id", id), ("$original", original), ("$identity", stamp.Identity), ("$created", stamp.Created),
                     ("$modified", stamp.Modified), ("$bytes", stamp.Bytes), ("$shift", shift),
-                    ("$length", (clip.Manifest.LastUs - clip.Manifest.FirstUs) * 10), ("$game", details.GameId));
+                    ("$length", (clip.Manifest.LastUs - clip.Manifest.FirstUs) * 10), ("$game", details.GameId),
+                    ("$previous", predecessor), ("$previousStart", (previous?.Manifest.FirstUs - manifest.FirstUs) * 10),
+                    ("$previousEnd", (previous?.Manifest.LastUs - manifest.FirstUs) * 10));
             }
             if (previous != null)
             {
-                // Flatten the union to the verified original manifests so one
-                // Undo can restore all of them, with their original draft IDs.
+                // Keep original packet membership for playback and visibility,
+                // but use the current visible card as the metadata and Undo predecessor.
                 Execute(db, tx, """
                     UPDATE replay_unions SET active=0 WHERE clip_id=$previous;
-                    UPDATE clips SET title=(SELECT title FROM clips WHERE id=$previous),
-                        title_key=(SELECT title_key FROM clips WHERE id=$previous),
-                        favorite=max(favorite,(SELECT favorite FROM clips WHERE id=$previous))
+                    UPDATE clips SET (title,title_key,title_edited,game,game_key,game_edited,game_id,favorite)=(
+                        SELECT title,title_key,title_edited,game,game_key,game_edited,game_id,favorite
+                        FROM clips WHERE id=$previous)
                     WHERE id=$id;
+                    INSERT INTO clip_collections(clip_id,collection_id)
+                    SELECT $id,collection_id FROM clip_collections WHERE clip_id=$previous;
                     INSERT OR IGNORE INTO clip_tags(clip_id,tag_id)
-                    SELECT $id,ct.tag_id FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id
-                    WHERE ct.clip_id=$previous AND (t.game_id='' OR t.game_id=$game);
+                    SELECT $id,tag_id FROM clip_tags WHERE clip_id=$previous;
                     INSERT INTO bookmarks(id,clip_id,offset_ticks,label,origin,session_id,captured_ticks,captured_offset)
                     SELECT lower(hex(randomblob(16))),$id,b.offset_ticks+$shift,b.label,b.origin,b.session_id,b.captured_ticks,b.captured_offset
                     FROM bookmarks b WHERE b.clip_id=$previous AND NOT EXISTS(
                         SELECT 1 FROM bookmarks e WHERE e.clip_id=$id AND e.offset_ticks=b.offset_ticks+$shift
                             AND e.label IS b.label AND e.session_id IS b.session_id);
-                    """, ("$id", id), ("$previous", predecessor), ("$game", details.GameId),
-                    ("$shift", (previous.FirstUs - manifest.FirstUs) * 10));
+                    """, ("$id", id), ("$previous", predecessor),
+                    ("$shift", (previous.Manifest.FirstUs - manifest.FirstUs) * 10));
             }
             // Fence scans that began before the catalog-only publication.
             Execute(db, tx, "UPDATE roots SET scan_revision=scan_revision+1 WHERE id=$id;", ("$id", rootId));
@@ -224,10 +230,33 @@ internal sealed partial class LibraryIndex
     {
         using var db = _database.Open();
         using var tx = db.BeginTransaction(deferred: false);
-        string? id = Scalar(db, tx, """
-            SELECT clip_id FROM replay_unions WHERE active=1 ORDER BY published_ticks DESC,clip_id DESC LIMIT 1;
-            """) as string;
-        if (id == null) return false;
+        var active = new List<(string Id, string? Predecessor)>();
+        using (var unions = Command(db, tx, """
+            SELECT clip_id,predecessor_id FROM replay_unions WHERE active=1 ORDER BY published_ticks DESC,clip_id DESC;
+            """))
+        using (var reader = unions.ExecuteReader())
+            while (reader.Read()) active.Add((reader.GetString(0), ReadText(reader, 1)));
+        foreach (var (id, predecessor) in active)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            using var reads = HoldUndoSources(db, tx, id, predecessor, settings, cancellation);
+            if (reads == null) continue;
+            Execute(db, tx, """
+                UPDATE replay_unions SET active=0 WHERE clip_id=$id;
+                UPDATE replay_unions SET active=1 WHERE clip_id=$previous;
+                """, ("$id", id), ("$previous", predecessor));
+            cancellation.ThrowIfCancellationRequested();
+            tx.Commit();
+            return true;
+        }
+        if (active.Count != 0)
+            throw new LibraryConflictException("The clips or footage needed to undo these combinations are unavailable.");
+        return false;
+    });
+
+    private static IDisposable? HoldUndoSources(SqliteConnection db, SqliteTransaction tx, string id,
+        string? predecessor, AppSettings settings, CancellationToken cancellation)
+    {
         using var command = Command(db, tx, """
             SELECT c.path,m.created_ticks,m.modified_ticks,m.bytes,m.file_id
             FROM replay_union_members m JOIN clips c ON c.id=m.clip_id WHERE m.union_id=$id;
@@ -235,17 +264,38 @@ internal sealed partial class LibraryIndex
         var originals = new List<MediaSource>();
         using (var reader = command.ExecuteReader())
             while (reader.Read()) originals.Add(ReadSource(reader, 0));
-        using var reads = MediaSource.HoldVerifiedReads(originals, cancellation);
         var footage = new List<MediaSource>();
-        foreach (var source in originals)
+        if (originals.Count == 0) return null;
+        if (predecessor != null)
         {
-            cancellation.ThrowIfCancellationRequested();
-            footage.AddRange(SharedReplayManifest.Read(source.Path).ResolveSources(source.Path, settings));
+            using var previous = Command(db, tx, """
+                SELECT u.result_path,u.result_created,u.result_modified,u.result_bytes,u.result_identity,
+                    u.media_path,u.media_created,u.media_modified,u.media_bytes,u.media_identity
+                FROM replay_unions u JOIN clips c ON c.id=u.clip_id JOIN roots r ON r.id=c.root_id
+                WHERE u.clip_id=$previous AND u.active=0 AND c.hidden=0 AND c.availability=0
+                    AND r.availability=0 AND c.path=u.result_path AND c.file_id=u.result_identity
+                    AND c.created_ticks=u.result_created AND c.modified_ticks=u.result_modified AND c.bytes=u.result_bytes;
+                """, ("$previous", predecessor));
+            using var reader = previous.ExecuteReader();
+            if (!reader.Read()) return null;
+            footage.Add(ReadSource(reader, 0));
+            footage.Add(ReadSource(reader, 5));
         }
-        using var sourceReads = MediaSource.HoldVerifiedReads(footage, cancellation);
-        Execute(db, tx, "UPDATE replay_unions SET active=0 WHERE clip_id=$id;", ("$id", id));
-        cancellation.ThrowIfCancellationRequested();
-        tx.Commit();
-        return true;
-    });
+        try
+        {
+            using var reads = MediaSource.HoldVerifiedReads(originals, cancellation);
+            foreach (var source in originals)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                using var handle = source.OpenVerified();
+                footage.AddRange(SharedReplayManifest.Read(LibraryFiles.StablePath(handle)).ResolveSources(source.Path, settings));
+            }
+            return MediaSource.HoldVerifiedReads(originals.Concat(footage), cancellation);
+        }
+        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
+            ex is ExportException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
 }

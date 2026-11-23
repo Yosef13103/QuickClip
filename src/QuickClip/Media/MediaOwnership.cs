@@ -129,14 +129,16 @@ internal sealed class MediaOwnership
 
     // Prevent new readers while publishing a catalog visibility change. This
     // reservation grants no filesystem mutation or deletion access.
-    internal IDisposable? TryReserveVisibility(IEnumerable<MediaSource> clips) =>
-        TryReserve([], clips.SelectMany(Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), requirePlaybackIdle: true);
+    internal IDisposable? TryReserveVisibility(IEnumerable<MediaSource> clips, IEnumerable<Guid>? replayIds = null) =>
+        TryReserve([], clips.SelectMany(Keys).Concat((replayIds ?? []).Select(ReplayKey))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), requirePlaybackIdle: true);
 
     // The existing deletion path reserves a mutation before telling viewers
     // to release. Keep these playback readers distinct from queued job reads.
-    internal IDisposable? TryAcquirePlayback(MediaSource clip)
+    internal IDisposable? TryAcquirePlayback(MediaSource clip, Guid replayId)
     {
-        string[] keys = Keys(clip).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        // A Project copy has another path and file ID, but the same replay ID.
+        string[] keys = Keys(clip).Append(ReplayKey(replayId)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         lock (_gate)
         {
             if (keys.Any(_writers.Contains)) return null;
@@ -149,6 +151,8 @@ internal sealed class MediaOwnership
                     if (--_playbackReaders[key] == 0) _playbackReaders.Remove(key);
         });
     }
+
+    private static string ReplayKey(Guid id) => $"replay:{id:N}";
 
     private IDisposable? TryReserve(string[] reads, string[] writes, bool requirePlaybackIdle = false)
     {

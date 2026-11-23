@@ -42,13 +42,21 @@ public partial class MainWindow
         token.ThrowIfCancellationRequested();
         if (_closing || System.Windows.Interop.ComponentDispatcher.IsThreadModal) return false;
         var affectedPaths = clips.Select(clip => clip.Path).ToHashSet(SavedRecordingFolders.Paths);
-        string?[] openPaths = [_galleryOpeningPath, _editor?.CurrentFile, _player?.CurrentClipPath, Gallery.ProjectPreviewPath];
+        string? projectPath = Gallery.ProjectPreviewPath;
+        string?[] openPaths = [_galleryOpeningPath, _editor?.CurrentFile, _player?.CurrentClipPath];
         var possibleAliases = openPaths.OfType<string>().Where(path =>
             !affectedPaths.Contains(path) && Recording.SharedReplayManifest.IsManifest(path)).Distinct(SavedRecordingFolders.Paths).ToArray();
         if (possibleAliases.Length != 0)
         {
             var confirmed = await Task.Run(() => possibleAliases.Where(HasSameIdentity).ToArray(), token).WaitAsync(token);
             affectedPaths.UnionWith(confirmed);
+            if (_closing || System.Windows.Interop.ComponentDispatcher.IsThreadModal) return false;
+        }
+        if (projectPath != null && Recording.SharedReplayManifest.IsManifest(projectPath) && !Matches(projectPath))
+        {
+            bool? affected = await Task.Run(() => IsAffectedProjectReplay(projectPath), token).WaitAsync(token);
+            if (affected == null) return false;
+            if (affected.Value) affectedPaths.Add(projectPath);
             if (_closing || System.Windows.Interop.ComponentDispatcher.IsThreadModal) return false;
         }
         if (Matches(_galleryOpeningPath))
@@ -63,7 +71,10 @@ public partial class MainWindow
         if (editorAffected && !await editor!.FlushForReplayCombinationAsync().WaitAsync(token)) return false;
         if (!await Gallery.FlushAutomaticReplayAnnotationsAsync(Matches).WaitAsync(token)) return false;
         token.ThrowIfCancellationRequested();
+        string? currentProjectPath = Gallery.ProjectPreviewPath;
         if (_closing || request != _pageRequest || editorAffected && editor!.CurrentFile != editorPath ||
+            currentProjectPath != null && Recording.SharedReplayManifest.IsManifest(currentProjectPath) &&
+                !SavedRecordingFolders.Paths.Equals(projectPath, currentProjectPath) && !Matches(currentProjectPath) ||
             !Gallery.ReleaseAutomaticReplayPreviews(Matches)) return false;
 
         bool playerAffected = _player?.Visibility == Visibility.Visible && Matches(_player.CurrentClipPath);
@@ -80,7 +91,6 @@ public partial class MainWindow
 
         bool HasSameIdentity(string path)
         {
-            // Projects can play a hard link to the same manifest.
             token.ThrowIfCancellationRequested();
             try
             {
@@ -88,6 +98,13 @@ public partial class MainWindow
                 return stamp.Identity != null && clips.Any(clip => clip.Stamp == stamp);
             }
             catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { return false; }
+        }
+
+        bool? IsAffectedProjectReplay(string path)
+        {
+            try { return Recording.ReplayOverlapService.IsReplayAlias(MediaSource.Capture(path), clips, token); }
+            catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
+                ex is ExportException or InvalidDataException or System.Text.Json.JsonException) { return null; }
         }
     }
 

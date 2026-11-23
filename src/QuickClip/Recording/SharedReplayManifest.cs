@@ -191,7 +191,7 @@ internal sealed record SharedReplayManifest(
         CancellationToken token = default)
     {
         var manifest = MediaSource.Capture(path);
-        var ownership = MediaOwnership.Current.TryAcquirePlayback(manifest) ??
+        var ownership = MediaOwnership.Current.TryAcquirePlayback(manifest, Id) ??
             throw new ExportException("This clip is being combined. Try opening it again.");
         try
         {
