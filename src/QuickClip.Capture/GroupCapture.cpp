@@ -4,6 +4,7 @@
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -23,6 +24,8 @@ extern "C" {
 #include <stdexcept>
 #include <string>
 
+#pragma comment(lib, "windowscodecs.lib")
+
 using Microsoft::WRL::ComPtr;
 namespace wg = winrt::Windows::Graphics;
 namespace wc = winrt::Windows::Graphics::Capture;
@@ -31,22 +34,10 @@ using winrt::check_hresult;
 
 namespace qc {
 namespace {
-constexpr int MaxWindows = 4;
-constexpr int MaxDimension = 4096;
-constexpr uint64_t MaxTotalPixels = 16000000;
+constexpr int MaxOutputSurfaces = 16;
+constexpr int SourcePoolBuffers = 2;
+constexpr int64_t CaptureRetryDelay = 10000000; // 1 second.
 using Flags = std::shared_ptr<std::atomic_bool>;
-
-bool OwnerValid(const QcGameWindow& owner, HANDLE process)
-{
-    if (!owner.handle || !IsWindow(owner.handle) || !process ||
-        WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return false;
-    DWORD pid = 0;
-    if (GetWindowThreadProcessId(owner.handle, &pid) != owner.thread || pid != owner.process) return false;
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return false;
-    return ((static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) ==
-        static_cast<uint64_t>(owner.started);
-}
 
 struct Pool {
     ComPtr<ID3D11Device> device;
@@ -55,7 +46,7 @@ struct Pool {
 AVBufferRef* Surface(void* opaque, size_t)
 {
     auto& p = *static_cast<Pool*>(opaque);
-    if (p.allocated >= 16) return nullptr;
+    if (p.allocated >= MaxOutputSurfaces) return nullptr;
     auto* descriptor = static_cast<AVD3D11FrameDescriptor*>(av_mallocz(sizeof(AVD3D11FrameDescriptor)));
     if (!descriptor) return nullptr;
     D3D11_TEXTURE2D_DESC d{};
@@ -88,26 +79,49 @@ struct Source {
     wg::SizeInt32 size{};
     ComPtr<ID3D11Texture2D> owned;
     ComPtr<ID3D11ShaderResourceView> view;
-    Flags closed = std::make_shared<std::atomic_bool>(false);
+    Flags closed;
     winrt::event_token closedToken{};
-    bool subscribed = false, have = false, wasMinimized = false;
-    int64_t freshAfter = 0;
-    ~Source()
+    bool subscribed = false, wasDrawable = false;
+    int64_t retryAt = 0;
+    DiscordFrameState frame;
+    void CloseCapture() noexcept
     {
         if (subscribed && item) item.Closed(closedToken);
-        if (session) session.Close();
-        if (pool) pool.Close();
+        try { if (session) session.Close(); } catch (const winrt::hresult_error&) {}
+        try { if (pool) pool.Close(); } catch (const winrt::hresult_error&) {}
+        subscribed = false;
+        session = nullptr;
+        pool = nullptr;
+        item = nullptr;
+        closed.reset();
+        size = {};
+        view.Reset();
+        owned.Reset();
         mirror.reset(); // WGC must close before the cloaked HWND is destroyed.
+    }
+    ~Source()
+    {
+        CloseCapture();
         if (process) CloseHandle(process);
     }
-    bool Valid() const { return OwnerValid(identity, process) && !closed->load(); }
+    bool Valid() const { return DiscordOwnerCurrent(identity, process) && DiscordWindowEligible(identity.handle); }
+    int64_t Pixels() const
+    {
+        const auto poolPixels = static_cast<int64_t>(size.Width) * size.Height;
+        return mirror ? std::max(poolPixels, mirror->Pixels()) : poolPixels;
+    }
 };
 
 int64_t Qpc100ns()
 {
-    LARGE_INTEGER q{}, frequency{};
-    QueryPerformanceCounter(&q); QueryPerformanceFrequency(&frequency);
-    return static_cast<int64_t>(static_cast<long double>(q.QuadPart) * 10000000 / frequency.QuadPart);
+    static const auto ticks = [] {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        return frequency.QuadPart;
+    }();
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    return q.QuadPart / ticks * 10000000 + q.QuadPart % ticks * 10000000 / ticks;
 }
 
 void Verify(bool condition, const char* message)
@@ -134,15 +148,19 @@ struct GroupCapture::Impl {
     winrt::com_ptr<IGraphicsCaptureItemInterop> interop;
     AVBufferRef* frames = nullptr;
     int width = 0, height = 0;
-    bool cloakedSources = false;
+    bool cloakedSources = false, wideCanvas = false;
+    int mainWidth = 60, mainSlot = -1;
+    int placeholderWidth = 0, placeholderHeight = 0;
+    ComPtr<ID3D11ShaderResourceView> placeholder;
+    std::array<std::pair<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorOutputView>>, MaxOutputSurfaces> outputs{};
     std::vector<std::unique_ptr<Source>> sources;
 
     ~Impl() { sources.clear(); av_buffer_unref(&frames); }
 
-    void Open(AVBufferRef* hwDevice, int w, int h)
+    void Open(AVBufferRef* hwDevice, int w, int h, const DiscordOptions& options)
     {
-        Verify(hwDevice && w >= 64 && h >= 64 && w <= MaxDimension && h <= MaxDimension &&
-            !(w & 7) && !(h & 1), "Invalid fixed companion canvas");
+        Verify(hwDevice && w >= 64 && h >= 64 && w <= DiscordMaxDimension && h <= DiscordMaxDimension &&
+            w * h <= DiscordCanvasPixelBudget && !(w & 7) && !(h & 1), "Invalid fixed companion canvas");
         Verify(wc::GraphicsCaptureSession::IsSupported(), "Windows Graphics Capture unsupported");
         auto* data = reinterpret_cast<AVHWDeviceContext*>(hwDevice->data);
         auto* d3d = reinterpret_cast<AVD3D11VADeviceContext*>(data->hwctx);
@@ -157,6 +175,10 @@ struct GroupCapture::Impl {
         winrtDevice = inspect.as<wd::IDirect3DDevice>();
         interop = winrt::get_activation_factory<wc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         width=w; height=h;
+        wideCanvas = options.allowWide && w > 2 * h;
+        mainWidth = options.mainWidth;
+        if (options.imagePath.empty() || !LoadPlaceholderImage(options.imagePath))
+            MakePlaceholderMessage(options.message);
         static const char shader[] = R"(
 Texture2D<float4> img : register(t0);
 SamplerState linearSampler : register(s0);
@@ -203,200 +225,324 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         Verify(frames!=nullptr,"Companion hardware frame pool allocation failed");
         auto* f=reinterpret_cast<AVHWFramesContext*>(frames->data);
         f->format=AV_PIX_FMT_D3D11;f->sw_format=AV_PIX_FMT_NV12;f->width=w;f->height=h;
-        auto* pool=new Pool();pool->device=device;pool->width=w;pool->height=h;
-        f->pool=av_buffer_pool_init2(sizeof(AVD3D11FrameDescriptor),pool,Surface,
+        auto pool=std::make_unique<Pool>();pool->device=device;pool->width=w;pool->height=h;
+        f->pool=av_buffer_pool_init2(sizeof(AVD3D11FrameDescriptor),pool.get(),Surface,
             [](void* ptr){ delete static_cast<Pool*>(ptr); });
         Verify(f->pool!=nullptr,"Companion hardware frame buffer pool allocation failed");
+        pool.release();
         static_cast<AVD3D11VAFramesContext*>(f->hwctx)->BindFlags=D3D11_BIND_RENDER_TARGET;
         Verify(av_hwframe_ctx_init(frames)>=0,"Companion hardware frames unavailable");
     }
 
-    std::unique_ptr<Source> Add(const QcGameWindow& target)
+    void UploadPlaceholder(const void* pixels, int w, int h)
     {
-        auto source=std::make_unique<Source>();
-        source->identity=target;
-        source->process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,target.process);
-        Verify(OwnerValid(target,source->process),"Companion source changed before capture");
-        HWND captureWindow = target.handle;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w; desc.Height = h;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA input{pixels, static_cast<UINT>(w * 4), 0};
+        ComPtr<ID3D11Texture2D> texture;
+        check_hresult(device->CreateTexture2D(&desc, &input, &texture));
+        check_hresult(device->CreateShaderResourceView(texture.Get(), nullptr, &placeholder));
+        placeholderWidth = w;
+        placeholderHeight = h;
+    }
+
+    bool LoadPlaceholderImage(const std::wstring& path)
+    {
+        // Only a user-supplied local file, and only one bounded decoded frame.
+        if (path.size() < 4 || path[1] != L':' || path[2] != L'\\') return false;
+        const auto drive = GetDriveTypeW(path.substr(0, 3).c_str());
+        if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) return false;
+        struct ImageFile {
+            HANDLE handle;
+            ~ImageFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+        } file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file.handle == INVALID_HANDLE_VALUE || GetFileType(file.handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file.handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > 32 * 1024 * 1024) return false;
+        std::vector<BYTE> encoded(info.nFileSizeLow);
+        DWORD read = 0;
+        if (!ReadFile(file.handle, encoded.data(), info.nFileSizeLow, &read, nullptr) || read != info.nFileSizeLow)
+            return false;
+
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> image;
+        ComPtr<IWICFormatConverter> bgra;
+        UINT w = 0, h = 0;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateStream(&stream)) ||
+            FAILED(stream->InitializeFromMemory(encoded.data(), read)) ||
+            FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+            FAILED(decoder->GetFrame(0, &image)) || FAILED(image->GetSize(&w, &h)) ||
+            !w || !h || w > 2048 || h > 2048 ||
+            FAILED(factory->CreateFormatConverter(&bgra)) ||
+            FAILED(bgra->Initialize(image.Get(), GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+            return false;
+        std::vector<BYTE> pixels(w * h * 4);
+        if (FAILED(bgra->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()))) return false;
+        UploadPlaceholder(pixels.data(), static_cast<int>(w), static_cast<int>(h));
+        return true;
+    }
+
+    void MakePlaceholderMessage(const std::wstring& message)
+    {
+        constexpr int w = 768, h = 160;
+        struct TextSurface {
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP bitmap = nullptr;
+            HFONT font = nullptr;
+            ~TextSurface()
+            {
+                if (dc) DeleteDC(dc);
+                if (bitmap) DeleteObject(bitmap);
+                if (font) DeleteObject(font);
+            }
+        } text;
+        Verify(text.dc != nullptr, "Discord placeholder text surface unavailable");
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* pixels = nullptr;
+        text.bitmap = CreateDIBSection(text.dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        text.font = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        Verify(text.bitmap && pixels && text.font, "Discord placeholder text could not be created");
+        SelectObject(text.dc, text.bitmap);
+        SelectObject(text.dc, text.font);
+        PatBlt(text.dc, 0, 0, w, h, BLACKNESS);
+        SetBkMode(text.dc, TRANSPARENT);
+        SetTextColor(text.dc, RGB(240, 240, 240));
+        RECT bounds{24, 0, w - 24, h};
+        constexpr UINT flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS;
+        RECT measured = bounds;
+        const auto length = static_cast<int>(message.size());
+        DrawTextW(text.dc, message.c_str(), length, &measured, flags | DT_CALCRECT);
+        bounds.top = std::max(0L, (h - measured.bottom) / 2);
+        Verify(DrawTextW(text.dc, message.c_str(), length, &bounds, flags) > 0 &&
+            GdiFlush(), "Discord placeholder text could not be rendered");
+        UploadPlaceholder(pixels, w, h);
+    }
+
+    static bool FitsBudget(wg::SizeInt32 size, int64_t budget)
+    {
+        return size.Width > 0 && size.Height > 0 &&
+            size.Width <= DiscordMaxDimension && size.Height <= DiscordMaxDimension &&
+            static_cast<int64_t>(size.Width) * size.Height <= budget;
+    }
+
+    void OpenSource(Source& s, int64_t budget, int64_t startupGrant)
+    {
+        HWND captureWindow = s.identity.handle;
         if (cloakedSources) {
-            RECT sourceBounds{};
-            Verify(GetWindowRect(target.handle,&sourceBounds)!=FALSE,
-                "Companion mirror source bounds unavailable");
-            const int sourceWidth=sourceBounds.right-sourceBounds.left;
-            const int sourceHeight=sourceBounds.bottom-sourceBounds.top;
-            Verify(sourceWidth >= 64 && sourceHeight >= 64 &&
-                sourceWidth <= MaxDimension && sourceHeight <= MaxDimension,
-                "Companion mirror source dimensions outside capture budget");
-            source->mirror=std::make_unique<DiscordDwmHost>();
+            RECT rect{};
+            Verify(GetWindowRect(captureWindow, &rect) &&
+                FitsBudget({rect.right - rect.left, rect.bottom - rect.top}, budget),
+                "Discord mirror source exceeds capture budget");
+            s.mirror = std::make_unique<DiscordDwmHost>();
             std::string error;
-            Verify(source->mirror->Open(target,sourceWidth,sourceHeight,error),error.c_str());
-            captureWindow=source->mirror->CaptureTarget().handle;
+            Verify(s.mirror->Open(s.identity, rect.right - rect.left, rect.bottom - rect.top, error, budget),
+                "Discord mirror source could not be opened");
+            captureWindow = s.mirror->CaptureTarget().handle;
         }
-        check_hresult(interop->CreateForWindow(captureWindow,winrt::guid_of<wc::GraphicsCaptureItem>(),winrt::put_abi(source->item)));
-        source->size=source->item.Size();
-        Verify(source->size.Width>0 && source->size.Height>0 && source->size.Width<=MaxDimension &&
-            source->size.Height<=MaxDimension,"Companion window dimensions unavailable or excessive");
-        auto closed=source->closed;
-        source->closedToken=source->item.Closed([closed](auto const&,auto const&){closed->store(true);});
-        source->subscribed=true;
-        source->pool=wc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice,
-            wg::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,2,source->size);
-        source->session=source->pool.CreateCaptureSession(source->item);
-        source->session.IsCursorCaptureEnabled(false);
-        source->freshAfter=Qpc100ns();
-        source->session.StartCapture();
-        Verify(source->Valid(),"Companion source closed during capture initialization");
-        return source;
+        check_hresult(interop->CreateForWindow(captureWindow, winrt::guid_of<wc::GraphicsCaptureItem>(), winrt::put_abi(s.item)));
+        s.size = s.item.Size();
+        Verify(FitsBudget(s.size, budget), "Discord WGC source exceeds capture budget");
+        s.closed = std::make_shared<std::atomic_bool>(false);
+        s.closedToken = s.item.Closed([closed = s.closed](auto const&, auto const&) { closed->store(true); });
+        s.subscribed = true;
+        s.pool = wc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice,
+            wg::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, SourcePoolBuffers, s.size);
+        s.session = s.pool.CreateCaptureSession(s.item);
+        s.session.IsCursorCaptureEnabled(false);
+        Verify(s.Valid() && DiscordWindowDrawable(s.identity.handle), "Discord source changed before WGC startup");
+        Verify(!startupGrant || DiscordGrantCurrent(startupGrant), "Discord startup authorization expired");
+        s.frame.Invalidate(Qpc100ns());
+        s.session.StartCapture();
     }
 
-    void Update(const std::vector<QcGameWindow>& targets)
+    void Update(const std::vector<QcGameWindow>& targets, HWND main)
     {
-        Verify(!targets.empty() && targets.size()<=MaxWindows,"Companion window count invalid");
-        uint64_t pixels=0, boundsPixels=0;
-        // Estimate sizes before WGC pool allocation; checked again against
-        // the actual frame sizes after acquisition.
-        for (const auto& target:targets) {
-            RECT bounds{};
-            Verify(GetWindowRect(target.handle,&bounds)!=FALSE,"Companion window bounds unavailable");
-            int64_t w=static_cast<int64_t>(bounds.right)-bounds.left;
-            int64_t h=static_cast<int64_t>(bounds.bottom)-bounds.top;
-            Verify(w>0 && h>0 && w<=MaxDimension && h<=MaxDimension,
-                "Companion window geometry exceeds capture budget");
-            boundsPixels+=static_cast<uint64_t>(w*h);
-            Verify(boundsPixels<=MaxTotalPixels,"Companion window group exceeds capture budget");
-        }
-        for(const auto& target:targets) {
-            Verify(target.handle && target.thread && target.process && target.started>0,
-                "Companion source identity is incomplete");
-            Verify(std::count_if(targets.begin(),targets.end(),[&](const QcGameWindow& other){
-                return other.handle==target.handle;})==1,"Duplicate companion window");
-        }
-        // Allocate newly discovered sources first; failure leaves the prior set untouched.
-        std::vector<std::unique_ptr<Source>> pending;
-        for (const auto& t:targets) {
-            auto old=std::find_if(sources.begin(),sources.end(),[&](const auto& s){
-                return s->identity.handle==t.handle;
-            });
-            if(old!=sources.end()) {
-                Verify((*old)->identity.thread==t.thread && (*old)->identity.process==t.process &&
-                    (*old)->identity.started==t.started && (*old)->Valid(),"Companion source ownership changed");
-            } else pending.push_back(Add(t));
-        }
-        // Validate the complete requested source budget before moving ownership.
-        // Rejected updates must not partly erase the existing capture group.
-        for (const auto& t:targets) {
-            auto old=std::find_if(sources.begin(),sources.end(),[&](const auto& src){
-                return src && src->identity.handle==t.handle;
-            });
-            auto newSource=std::find_if(pending.begin(),pending.end(),[&](const auto& src){
-                return src && src->identity.handle==t.handle;
-            });
-            auto* src=old!=sources.end()?old->get():newSource!=pending.end()?newSource->get():nullptr;
-            Verify(src!=nullptr,"Companion source missing during update");
-            pixels+=static_cast<uint64_t>(src->size.Width)*src->size.Height;
-            Verify(pixels<=MaxTotalPixels,"Companion windows exceed GPU capture budget");
-        }
+        // Authorization was verified at the API boundary. Release removed pools
+        // before allocating any new ones, including on a full group replacement.
         std::vector<std::unique_ptr<Source>> next;
-        for (const auto& t:targets) {
-            auto old=std::find_if(sources.begin(),sources.end(),[&](const auto& s){
-                return s && s->identity.handle==t.handle;
+        next.reserve(targets.size());
+        mainSlot = -1;
+        for (const auto& target : targets) {
+            if (target.handle == main) mainSlot = static_cast<int>(next.size());
+            auto existing = std::find_if(sources.begin(), sources.end(), [&](const auto& s) {
+                return s && SameDiscordOwner(s->identity, target);
             });
-            if(old!=sources.end()) next.push_back(std::move(*old));
-            else {
-                auto added=std::find_if(pending.begin(),pending.end(),[&](const auto& s){return s && s->identity.handle==t.handle;});
-                Verify(added!=pending.end(),"Companion selection missing");
-                next.push_back(std::move(*added));
+            if (existing != sources.end()) {
+                next.push_back(std::move(*existing));
+            } else {
+                auto source = std::make_unique<Source>();
+                source->identity = target;
+                source->process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target.process);
+                next.push_back(std::move(source));
             }
         }
-        sources=std::move(next);
+        sources = std::move(next);
     }
 
-    void Render(AVFrame* frame)
+    void ReadSource(Source& s, int64_t now, int64_t budget, int64_t startupGrant)
     {
-        Verify(!sources.empty(),"No authorized companion windows");
-        const auto now=Qpc100ns();
-        float black[4]={0,0,0,1};
-        context->ClearRenderTargetView(canvasView.Get(),black);
-        context->OMSetRenderTargets(1,canvasView.GetAddressOf(),nullptr);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(vertex.Get(),nullptr,0);
-        context->PSSetShader(pixel.Get(),nullptr,0);
-        context->PSSetSamplers(0,1,sampler.GetAddressOf());
-        unsigned live=0;
-        for (size_t i=0;i<sources.size();i++) {
-            auto& s=*sources[i];
-            if(!s.Valid()) { s.have=false;continue; }
-            ++live;
-            bool minimized=IsIconic(s.identity.handle)!=FALSE ||
-                IsWindowVisible(s.identity.handle)==FALSE;
-            // A minimized pop-out must not revoke the rest of the group if
-            // DWM temporarily stops reporting its source thumbnail geometry.
-            if(!minimized && s.mirror) {
-                std::string error;
-                Verify(s.mirror->Refresh(error), error.c_str());
-            }
-            if(minimized!=s.wasMinimized) { s.have=false; s.wasMinimized=minimized; s.freshAfter=now; }
-            for(int drain=0;drain<4;drain++) {
-                auto incoming=s.pool.TryGetNextFrame();
-                if(!incoming) break;
-                auto sz=incoming.ContentSize();
-                if(minimized||sz.Width<1||sz.Height<1||
-                    sz.Width>MaxDimension||sz.Height>MaxDimension||
-                    incoming.SystemRelativeTime().count()<s.freshAfter) continue;
-                if(sz.Width!=s.size.Width||sz.Height!=s.size.Height) {
-                    incoming.Close();s.size=sz;
-                    s.pool.Recreate(winrtDevice,wg::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,2,sz);
-                    s.owned.Reset();s.view.Reset();s.have=false;
-                    break;
-                }
-                auto surface=incoming.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                ComPtr<ID3D11Texture2D> tex;
-                check_hresult(surface->GetInterface(IID_PPV_ARGS(&tex)));
-                D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
-                if(td.Width<static_cast<UINT>(sz.Width)||td.Height<static_cast<UINT>(sz.Height)) continue;
-                if(!s.owned) {
-                    D3D11_TEXTURE2D_DESC desc{};
-                    desc.Width=sz.Width;desc.Height=sz.Height;
-                    desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
-                    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-                    check_hresult(device->CreateTexture2D(&desc,nullptr,&s.owned));
-                    check_hresult(device->CreateShaderResourceView(s.owned.Get(),nullptr,&s.view));
-                }
-                D3D11_BOX box{0,0,0,static_cast<UINT>(sz.Width),static_cast<UINT>(sz.Height),1};
-                context->CopySubresourceRegion(s.owned.Get(),0,0,0,0,tex.Get(),0,&box);
-                s.have=true;
-            }
-            if(!s.have||minimized||!s.Valid()) continue;
-            const int n=static_cast<int>(sources.size());
-            RECT tile=i==0?(n==1?RECT{0,0,width,height}:RECT{0,0,width*7/10,height}):
-                RECT{width*7/10,height*static_cast<int>(i-1)/(n-1),
-                     width,height*static_cast<int>(i)/(n-1)};
-            double scale=std::min(static_cast<double>(tile.right-tile.left)/s.size.Width,
-                                  static_cast<double>(tile.bottom-tile.top)/s.size.Height);
-            int w=std::max(2,(static_cast<int>(s.size.Width*scale)&~1));
-            int h=std::max(2,(static_cast<int>(s.size.Height*scale)&~1));
-            const int x=tile.left+(tile.right-tile.left-w)/2;
-            const int y=tile.top+(tile.bottom-tile.top-h)/2;
-            D3D11_VIEWPORT viewport{static_cast<float>(x),static_cast<float>(y),
-                static_cast<float>(w),static_cast<float>(h),0,1};
-            context->RSSetViewports(1,&viewport);
-            context->PSSetShaderResources(0,1,s.view.GetAddressOf());
-            context->Draw(3,0);
-            ID3D11ShaderResourceView* empty=nullptr;
-            context->PSSetShaderResources(0,1,&empty);
+        if (!s.pool) {
+            if (now < s.retryAt) return;
+            OpenSource(s, budget, startupGrant);
         }
-        context->OMSetRenderTargets(0,nullptr,nullptr);
-        Verify(live>0,"Companion windows closed or revoked");
-        Verify(av_hwframe_get_buffer(frames,frame,0)>=0,"Companion frame allocation failed");
-        ComPtr<ID3D11VideoProcessorOutputView> output;
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
-        desc.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
-        check_hresult(videoDevice->CreateVideoProcessorOutputView(
-            reinterpret_cast<ID3D11Texture2D*>(frame->data[0]),videoEnumerator.Get(),&desc,&output));
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable=TRUE;stream.pInputSurface=canvasInput.Get();
-        check_hresult(videoContext->VideoProcessorBlt(processor.Get(),output.Get(),0,1,&stream));
+        Verify(!s.closed->load(), "Discord WGC source closed");
+        if (s.mirror) {
+            std::string error;
+            Verify(s.mirror->Refresh(error, budget), "Discord mirror source unavailable");
+        }
+        for (int drain = 0; drain < SourcePoolBuffers; ++drain) {
+            auto incoming = s.pool.TryGetNextFrame();
+            if (!incoming) break;
+            const auto timestamp = incoming.SystemRelativeTime().count();
+            if (!s.frame.CanAccept(timestamp, Qpc100ns())) continue;
+            const auto size = incoming.ContentSize();
+            Verify(FitsBudget(size, budget), "Discord WGC source exceeds capture budget");
+            if (size.Width != s.size.Width || size.Height != s.size.Height) {
+                incoming.Close();
+                s.frame.Invalidate(Qpc100ns());
+                s.view.Reset();
+                s.owned.Reset();
+                s.pool.Recreate(winrtDevice, wg::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, SourcePoolBuffers, size);
+                s.size = size;
+                return;
+            }
+            auto surface = incoming.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            ComPtr<ID3D11Texture2D> texture;
+            check_hresult(surface->GetInterface(IID_PPV_ARGS(&texture)));
+            D3D11_TEXTURE2D_DESC td{};
+            texture->GetDesc(&td);
+            if (td.Width < static_cast<UINT>(size.Width) || td.Height < static_cast<UINT>(size.Height)) continue;
+            if (!s.owned) {
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width = size.Width; desc.Height = size.Height;
+                desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                check_hresult(device->CreateTexture2D(&desc, nullptr, &s.owned));
+                check_hresult(device->CreateShaderResourceView(s.owned.Get(), nullptr, &s.view));
+            }
+            D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.Width), static_cast<UINT>(size.Height), 1};
+            context->CopySubresourceRegion(s.owned.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+            s.frame.Accept(timestamp);
+        }
     }
+
+    int ReadSources(int64_t now, int64_t startupGrant)
+    {
+        int mask = 0, valid = 0;
+        int64_t used = 0;
+        for (const auto& s : sources) used += s->Pixels();
+        for (size_t i = 0; i < sources.size(); ++i) {
+            auto& s = *sources[i];
+            const auto previousPixels = s.Pixels();
+            const auto budget = DiscordSourcePixelBudget - used + previousPixels;
+            const bool current = s.Valid();
+            if (current) ++valid;
+            if (!current || !DiscordWindowDrawable(s.identity.handle)) {
+                if (s.wasDrawable) {
+                    s.frame.Invalidate(now);
+                    s.CloseCapture();
+                    s.retryAt = 0;
+                }
+                s.wasDrawable = false;
+            } else {
+                s.wasDrawable = true;
+                try {
+                    ReadSource(s, now, budget, startupGrant);
+                } catch (const winrt::hresult_error&) {
+                    s.CloseCapture();
+                } catch (const std::runtime_error&) {
+                    s.CloseCapture();
+                }
+                if (!s.pool && now >= s.retryAt) {
+                    s.frame.Invalidate(now);
+                    s.retryAt = now + CaptureRetryDelay;
+                }
+                if (s.pool && !s.closed->load() && s.frame.Drawable(now) &&
+                    s.Valid() && DiscordWindowDrawable(s.identity.handle))
+                    mask |= 1 << i;
+            }
+            used += s.Pixels() - previousPixels;
+        }
+        Verify(valid != 0, "Discord windows closed or revoked");
+        return mask;
+    }
+
+    void Draw(DiscordRect tile, int w, int h, ID3D11ShaderResourceView* view)
+    {
+        const auto fit = FitDiscordSource(tile, w, h);
+        const D3D11_VIEWPORT viewport{fit.x, fit.y, fit.width, fit.height, 0, 1};
+        context->RSSetViewports(1, &viewport);
+        context->PSSetShaderResources(0, 1, &view);
+        context->Draw(3, 0);
+    }
+
+    ID3D11VideoProcessorOutputView* OutputView(ID3D11Texture2D* surface)
+    {
+        for (auto& [texture, view] : outputs) {
+            if (texture == surface) return view.Get();
+            if (texture) continue;
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            check_hresult(videoDevice->CreateVideoProcessorOutputView(surface, videoEnumerator.Get(), &desc, &view));
+            texture = surface;
+            return view.Get();
+        }
+        throw std::runtime_error("Discord output surface budget exhausted");
+    }
+
+    void Render(AVFrame* frame, QcDiscordLayout& layout, int64_t startupGrant)
+    {
+        const int mask = ReadSources(Qpc100ns(), startupGrant);
+        const auto plan = PlanDiscordLayout(width, height, wideCanvas, mainWidth, mainSlot, mask);
+        layout.drawableMask = mask;
+        layout.drawableCount = plan.count;
+        layout.mainDrawable = plan.main;
+        layout.wide = plan.wide;
+        layout.width = width;
+        layout.height = height;
+        const float black[4] = {0, 0, 0, 1};
+        context->ClearRenderTargetView(canvasView.Get(), black);
+        context->OMSetRenderTargets(1, canvasView.GetAddressOf(), nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(vertex.Get(), nullptr, 0);
+        context->PSSetShader(pixel.Get(), nullptr, 0);
+        context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+        if (!mask) Draw(plan.area, placeholderWidth, placeholderHeight, placeholder.Get());
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (mask & (1 << i)) {
+                const auto& source = *sources[i];
+                Draw(plan.tiles[i], source.size.Width, source.size.Height, source.view.Get());
+            }
+        }
+        ID3D11ShaderResourceView* empty = nullptr;
+        context->PSSetShaderResources(0, 1, &empty);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        Verify(av_hwframe_get_buffer(frames, frame, 0) >= 0, "Discord frame allocation failed");
+        auto* output = OutputView(reinterpret_cast<ID3D11Texture2D*>(frame->data[0]));
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = canvasInput.Get();
+        check_hresult(videoContext->VideoProcessorBlt(processor.Get(), output, 0, 1, &stream));
+    }
+
 };
 
 void ClearWinrtFactoryCache() noexcept { winrt::clear_factory_cache(); }
@@ -404,23 +550,23 @@ void ClearWinrtFactoryCache() noexcept { winrt::clear_factory_cache(); }
 GroupCapture::GroupCapture(): impl_(std::make_unique<Impl>()) {}
 GroupCapture::~GroupCapture() = default;
 void GroupCapture::Close() { impl_.reset(); }
-bool GroupCapture::Open(AVBufferRef* device,int w,int h,std::string& error,bool cloakedSources)
+bool GroupCapture::Open(AVBufferRef* device,int w,int h,const DiscordOptions& options,std::string& error,bool cloakedSources)
 {
-    try { impl_->Open(device,w,h);impl_->cloakedSources=cloakedSources;return true; }
+    try { impl_->Open(device,w,h,options);impl_->cloakedSources=cloakedSources;return true; }
     catch(const winrt::hresult_error&) { error="Companion GPU or Windows capture initialization failed"; }
     catch(const std::exception& ex) { error=ex.what(); }
     return false;
 }
-bool GroupCapture::Update(const std::vector<QcGameWindow>& targets,std::string& error)
+bool GroupCapture::Update(const std::vector<QcGameWindow>& targets,HWND main,std::string& error)
 {
-    try { impl_->Update(targets);return true; }
+    try { impl_->Update(targets,main);return true; }
     catch(const winrt::hresult_error&) { error="Companion window capture was denied or closed"; }
     catch(const std::exception& ex) { error=ex.what(); }
     return false;
 }
-bool GroupCapture::Render(AVFrame* frame,std::string& error)
+bool GroupCapture::Render(AVFrame* frame,QcDiscordLayout& layout,std::string& error,int64_t startupGrant)
 {
-    try { impl_->Render(frame);return true; }
+    try { impl_->Render(frame,layout,startupGrant);return true; }
     catch(const winrt::hresult_error&) { error="Companion GPU frame processing failed"; }
     catch(const std::exception& ex) { error=ex.what(); }
     return false;

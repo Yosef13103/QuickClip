@@ -14,10 +14,11 @@ public:
     ~DiscordDwmHost();
     DiscordDwmHost(const DiscordDwmHost&) = delete;
     DiscordDwmHost& operator=(const DiscordDwmHost&) = delete;
-    bool Open(const QcGameWindow& source, int width, int height, std::string& error);
-    bool Refresh(std::string& error);
+    bool Open(const QcGameWindow& source, int width, int height, std::string& error, int64_t pixelBudget);
+    bool Refresh(std::string& error, int64_t pixelBudget);
     bool SameSource(const QcGameWindow& source) const;
     QcGameWindow CaptureTarget() const { return capture_; }
+    int64_t Pixels() const { return static_cast<int64_t>(width_) * height_; }
     void Close();
 private:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);

@@ -3,6 +3,7 @@
 
 #include "Audio.h"
 #include "QcGameWindow.h"
+#include "DiscordSource.h"
 #include <deque>
 #include <map>
 #include <memory>
@@ -167,7 +168,8 @@ namespace qc
     public:
         Engine(const QcConfig& config, bool endpointMode, const QcEndpointTrack* endpoints, int endpointCount,
             QcVideoOptions video, const wchar_t* displayIdentity, const QcGameWindow* game,
-            const QcGameWindow* companion = nullptr, int companionCount = 0);
+            const QcGameWindow* companion = nullptr, int companionCount = 0, HWND companionMain = nullptr,
+            const QcDiscordConfig* discord = nullptr);
         ~Engine();
         bool Start(std::string& error);
         /// Desktop records everything but `desktopExclude`'s process tree (nothing when that is 0) plus the trees of
@@ -193,7 +195,8 @@ namespace qc
         static bool TestStoppedReplayOwnership();
         /// Records `window` (a game's) instead of the monitor, at this size and bitrate; null goes back to the monitor.
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
-        bool UpdateCompanionWindows(const QcGameWindow* windows, int count);
+        bool UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main);
+        bool GetDiscordLayout(QcDiscordLayout& layout) const;
         /// Tests: makes the capture thread hang for this long, as a stuck capture call would.
         void TestFreezeVideo(int ms);
         /// Tests: counts keyframes smaller than this as a flat picture (0 = the normal limit).

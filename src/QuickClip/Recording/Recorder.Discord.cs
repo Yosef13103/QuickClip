@@ -17,6 +17,9 @@ internal sealed partial class Recorder
     private int _discordRetryDelaySeconds;
     private int _discordGate = -1;
 
+    // Settings integration supplies this value when its schema lands.
+    private static DiscordCompositionOptions ResolveDiscordComposition(AppSettings settings) => DiscordCompositionOptions.Default;
+
     // Transition-only diagnostic codes (never window titles, PIDs or call data):
     // 1 = game/desktop priority, 2 = awaiting fresh probe,
     // 3 = awaiting call evidence, 4 = window/policy ineligible,
@@ -62,17 +65,18 @@ internal sealed partial class Recorder
                 if (!AppSettings.Current.DiscordCaptureEnabled) return "Off";
                 if (!AppSettings.Current.RecordingEnabled) return "Recording master switch is off";
                 if (_observedGame != null || ManualDesktopRequested) return "Waiting for game or desktop recording";
-                if (_discordActive) return AppSettings.Current.DiscordCloakedMirror &&
-                    Environment.OSVersion.Version.Build < 20348
-                    ? $"Recording {_discordEvidence.Decision.Targets.Count} Discord windows (experimental cloaked mirror)"
-                    : $"Recording {_discordEvidence.Decision.Targets.Count} Discord windows";
+                if (_discordActive && CaptureEngine.GetDiscordLayout() is { } layout)
+                    return layout.DrawableCount == 0 ? "Recording Discord placeholder" :
+                        $"Recording {layout.DrawableCount} Discord window(s)" +
+                        (AppSettings.Current.DiscordCloakedMirror && Environment.OSVersion.Version.Build < 20348
+                            ? " (experimental cloaked mirror)" : "");
                 if (AppSettings.Current.DiscordCaptureMode is DiscordCaptureMode.Disabled ||
                     (AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.Manual && !_discordManualRequested))
                     return "Waiting for Discord";
                 return _discordEvidence.Decision.Status switch
                 {
                     DiscordGroupStatus.Unknown => "Checking Discord...",
-                    DiscordGroupStatus.TooManyWindows => "Too many Discord windows (limit 4)",
+                    DiscordGroupStatus.TooManyWindows => "Too many Discord pop-outs (limit 4)",
                     DiscordGroupStatus.Waiting when _discordEvidence.Activity == ActivityState.Joining => "Joining a call...",
                     DiscordGroupStatus.Waiting when _discordEvidence.Activity == ActivityState.Leaving => "Checking disconnection...",
                     DiscordGroupStatus.Waiting when AppSettings.Current.DiscordCaptureMode == DiscordCaptureMode.DuringCalls =>
@@ -188,7 +192,9 @@ internal sealed partial class Recorder
             });
         }
 
-        _discordEvidence.Reconcile(completion, mode, _discordManualRequested, _discordActive, GameDetector.IsCurrent);
+        var composition = ResolveDiscordComposition(settings);
+        _discordEvidence.Reconcile(completion, mode, _discordManualRequested, _discordActive,
+            GameDetector.IsCurrent, composition);
         var decision = _discordEvidence.Decision;
         if (decision.Status != DiscordGroupStatus.Eligible)
         {
@@ -209,7 +215,7 @@ internal sealed partial class Recorder
                 StopGraph();
                 return;
             }
-            if (!CaptureEngine.UpdateCompanionWindows(decision.Targets))
+            if (!CaptureEngine.UpdateCompanionWindows(decision))
             {
                 ScheduleDiscordRetry();
                 StopGraph();
@@ -238,7 +244,7 @@ internal sealed partial class Recorder
             return;
         }
         TraceDiscordGate(6);
-        StartCore(companion: decision.Targets);
+        StartCore(companion: decision, discordComposition: composition);
         _discordActive = IsRunning;
         if (!_discordActive)
         {

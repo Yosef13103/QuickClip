@@ -10,6 +10,88 @@ public sealed class DiscordGroupPolicyTests
         new(true, 1, 1, 1, 1, targets.Length, "", 30) { Targets = targets };
 
     [Fact]
+    public void Verified_main_and_four_popouts_keep_roles_and_order_when_main_is_hidden()
+    {
+        var policy = new DiscordGroupPolicy();
+        var main = Window(9);
+        var popouts = Enumerable.Range(1, 4).Select(Window).ToArray();
+        var sample = Probe([.. popouts.Reverse(), main]) with { MainCandidates = [main] };
+        DiscordGroupDecision Select(ProbeResult probe) =>
+            policy.Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown, probe, true, _ => true);
+        var initial = Select(Probe(popouts));
+        Assert.Null(initial.Main);
+        Assert.Equal(popouts, initial.Targets);
+        var group = Select(sample);
+        Assert.Equal(main, group.Main);
+        Assert.Equal(new[] { main }.Concat(popouts), group.Targets);
+        var hidden = Select(sample with { Visible = [.. popouts] });
+        Assert.Equal(group.Targets, hidden.Targets);
+        Assert.Equal(main, hidden.Main);
+        var restored = Select(Probe([main, .. popouts.Reverse()]) with { MainCandidates = [main] });
+        Assert.Equal(group.Targets, restored.Targets);
+        Assert.Equal(main, restored.Main);
+        var closed = Select(Probe(popouts));
+        Assert.Null(closed.Main);
+        Assert.Equal(popouts, closed.Targets);
+    }
+
+    [Fact]
+    public void Hidden_unseen_or_ambiguously_classified_windows_do_not_choose_a_main()
+    {
+        var policy = new DiscordGroupPolicy();
+        var main = Window(1);
+        var popout = Window(2);
+        DiscordGroupDecision Select(ProbeResult probe) =>
+            policy.Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown, probe, true, _ => true);
+        var sample = Probe(main, popout) with { MainCandidates = [main], Visible = [popout] };
+        var group = Select(sample);
+        Assert.Null(group.Main);
+        Assert.Equal(new[] { popout }, group.Targets);
+        Assert.Equal(DiscordGroupStatus.Unknown, Select(sample with { MainCandidates = [main, popout], Visible = [main, popout] }).Status);
+    }
+
+    [Fact]
+    public void Inclusion_preferences_and_initial_canvas_use_actual_drawable_roles()
+    {
+        var main = Window(5);
+        var popout = Window(1);
+        var group = new DiscordGroupDecision(DiscordGroupStatus.Eligible, [main, popout], main);
+        var options = DiscordCompositionOptions.Default;
+        Assert.Equal((2520, 1080), options.InitialCanvas(group, _ => true));
+        Assert.Equal((1920, 1080), options.InitialCanvas(group, owner => owner != main));
+        Assert.Equal((1920, 1080), options.InitialCanvas(group, owner => owner == main));
+        Assert.Equal((1920, 1080), options.InitialCanvas(group, _ => false));
+        Assert.Equal((1920, 1080), (options with { DiscordMaxLayoutAspectRatio = "16:9" }).InitialCanvas(group, _ => true));
+        Assert.Equal(40, (options with { DiscordMainWindowWidthPercent = 3 }).MainWidth);
+        Assert.Equal(80, (options with { DiscordMainWindowWidthPercent = 100 }).MainWidth);
+        Assert.Equal("Discord is minimized", options.Message);
+        Assert.Null(options.ImagePath);
+        var image = options with { DiscordPlaceholderMode = "CustomImage", DiscordPlaceholderImagePath = @"C:\fixture.png" };
+        Assert.Equal(@"C:\fixture.png", image.ImagePath);
+
+        var sample = Probe(main, popout) with { MainCandidates = [main] };
+        DiscordGroupDecision Select(DiscordCompositionOptions preference) =>
+            new DiscordGroupPolicy().Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown,
+                sample, true, _ => true, preference);
+        Assert.Equal(new[] { popout }, Select(options with { DiscordIncludeMainWindow = false }).Targets);
+        Assert.Null(Select(options with { DiscordIncludeMainWindow = false }).Main);
+        Assert.Equal(new[] { main }, Select(options with { DiscordIncludePopouts = false }).Targets);
+        Assert.Equal(DiscordGroupStatus.Waiting, Select(options with { DiscordIncludeMainWindow = false, DiscordIncludePopouts = false }).Status);
+    }
+
+    [Theory]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, false, true, true)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, true, true, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CC0000, 0, false, true, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0x80, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x40CF0000, 0, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0, 0, false, false, false)]
+    [InlineData("Other", 0x00CF0000, 0, false, false, false)]
+    public void Window_classification_uses_chrome_without_titles(string name, long style, long extended,
+        bool owned, bool eligible, bool main) =>
+        Assert.Equal((eligible, main), ActivityProbe.ClassifyWindow(name, style, extended, owned));
+
+    [Fact]
     public void Group_tracks_dynamic_windows_without_reordering_or_requiring_foreground()
     {
         var policy = new DiscordGroupPolicy();

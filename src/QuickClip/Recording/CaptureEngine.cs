@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using QuickClip.Recording.Companion;
 
 namespace QuickClip.Recording;
 
@@ -16,6 +17,13 @@ internal static partial class CaptureEngine
     }
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct GameWindow(IntPtr Handle, uint Thread, uint Process, long Started);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct DiscordConfig(int MainWidth, int AllowWide, IntPtr Message, IntPtr ImagePath, long GrantUntil);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct DiscordLayout(long Sequence, long FrameUs, int SourceRevision,
+        int DrawableMask, int DrawableCount, int MainDrawable, int Wide, int Width, int Height);
 
     private const string Dll = "QuickClipCapture.dll";
 
@@ -160,7 +168,7 @@ internal static partial class CaptureEngine
     public static string? Start(string monitorDevice, string aspect, int fps, int outWidth, int outHeight, string encoder, int videoKbps,
         int audioKbps, int bufferSeconds, bool cursor, bool splitChat, bool splitMusic, IReadOnlyList<Microphones.Input> mics,
         bool separateMics, IReadOnlyList<EndpointTrack>? endpointTracks = null, VideoOptions video = default, string? displayIdentity = null, WindowOwner? game = null,
-        IReadOnlyList<WindowOwner>? companion = null)
+        DiscordGroupDecision? companion = null, DiscordCompositionOptions? composition = null, long discordGrantUntil = 0)
     {
         var strings = new List<IntPtr>();
         IntPtr Uni(string? s) { var p = s == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(s); strings.Add(p); return p; }
@@ -203,17 +211,16 @@ internal static partial class CaptureEngine
                     Title = Uni(t.Label),
                 }).ToArray();
             int count = endpointTracks == null ? -1 : tracks.Length;
-            if (video.Backend == MonitorBackend.DiscordDwmMirror && companion is not { Count: >= 1 and <= 4 })
+            if (video.Backend == MonitorBackend.DiscordDwmMirror && companion == null)
                 return "Experimental Discord mirroring requires authorized companion windows.";
-            if (companion != null &&
-                (companion.Count is < 1 or > 4 || game != null || displayIdentity != null ||
-                 companion.Any(owner => !GameDetector.IsCurrent(owner)) ||
-                 companion.Select(owner => owner.Handle).Distinct().Count() != companion.Count))
+            if (companion != null && (game != null || displayIdentity != null || !ValidDiscordGroup(companion)))
                 return "The authorized companion window group is unavailable.";
-            int started = companion is { Count: > 0 }
-                ? qc_start_companion(ref config, tracks, count, ref video,
-                    companion.Select(owner => new GameWindow(owner.Handle, owner.ThreadId,
-                        owner.ProcessId, owner.Started)).ToArray(), companion.Count, error, error.Length)
+            composition ??= DiscordCompositionOptions.Default;
+            int started = companion != null
+                ? qc_start_discord_group(ref config, tracks, count, ref video, DiscordWindows(companion),
+                    companion.Targets.Count, companion.Main?.Handle ?? IntPtr.Zero,
+                    new(composition.MainWidth, composition.AllowWide ? 1 : 0, Uni(composition.Message),
+                        Uni(composition.ImagePath), discordGrantUntil), error, error.Length)
                 : game is { } owner
                 ? qc_start_with_source(ref config, tracks, count, ref video, displayIdentity,
                     new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started), error, error.Length)
@@ -226,12 +233,22 @@ internal static partial class CaptureEngine
         }
     }
 
-    internal static bool UpdateCompanionWindows(IReadOnlyList<WindowOwner> owners) =>
-        owners.Count is >= 1 and <= 4 &&
-        owners.Select(owner => owner.Handle).Distinct().Count() == owners.Count &&
-        owners.All(GameDetector.IsCurrent) &&
-        qc_update_companion(owners.Select(owner => new GameWindow(owner.Handle,
-            owner.ThreadId, owner.ProcessId, owner.Started)).ToArray(), owners.Count) != 0;
+    private static bool ValidDiscordGroup(DiscordGroupDecision group) =>
+        group.Status == DiscordGroupStatus.Eligible &&
+        group.Targets.Count >= 1 && group.Targets.Count <= (group.Main == null
+            ? DiscordGroupPolicy.MaxPopouts : DiscordGroupPolicy.MaxWindows) &&
+        (group.Main == null || group.Targets.Contains(group.Main.Value)) &&
+        group.Targets.Select(owner => owner.Handle).Distinct().Count() == group.Targets.Count &&
+        group.Targets.All(GameDetector.IsCurrent);
+
+    private static GameWindow[] DiscordWindows(DiscordGroupDecision group) =>
+        group.Targets.Select(owner => new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started)).ToArray();
+
+    internal static bool UpdateCompanionWindows(DiscordGroupDecision group) => ValidDiscordGroup(group) &&
+        qc_update_discord_group(DiscordWindows(group), group.Targets.Count, group.Main?.Handle ?? IntPtr.Zero) != 0;
+
+    internal static DiscordLayout? GetDiscordLayout() =>
+        qc_get_discord_layout(out var layout) != 0 ? layout : null;
 
     public static void Stop() => qc_stop();
 
@@ -368,11 +385,14 @@ internal static partial class CaptureEngine
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern void qc_video_diagnostics([Out] char[] text, int length);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern void qc_display_diagnostics([Out] char[] text, int length);
     [DllImport(Dll, CharSet = CharSet.Unicode)]
-    private static extern int qc_start_companion(ref Config config,
+    private static extern int qc_start_discord_group(ref Config config,
         [In] EndpointConfig[] endpoints, int count, ref VideoOptions video,
-        [In] GameWindow[] windows, int windowCount, [Out] char[] error, int errorLength);
+        [In] GameWindow[] windows, int windowCount, IntPtr main, in DiscordConfig composition,
+        [Out] char[] error, int errorLength);
     [DllImport(Dll)]
-    private static extern int qc_update_companion([In] GameWindow[] windows, int count);
+    private static extern int qc_update_discord_group([In] GameWindow[] windows, int count, IntPtr main);
+    [DllImport(Dll)]
+    private static extern int qc_get_discord_layout(out DiscordLayout layout);
     [DllImport(Dll)] private static extern void qc_stop();
     [DllImport(Dll)] private static extern void qc_restart_video();
     [DllImport(Dll)] private static extern void qc_set_capture_window(ulong window, int width, int height, int videoKbps);

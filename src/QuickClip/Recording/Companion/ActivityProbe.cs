@@ -8,6 +8,8 @@ internal sealed record ProbeResult(bool Complete, int Processes, int MicrophoneO
     int UdpOwners, int MatchingOwners, int? Windows, string Error, long ProbeMs)
 {
     internal WindowOwner[] Targets { get; init; } = [];
+    internal WindowOwner[] MainCandidates { get; init; } = [];
+    internal HashSet<WindowOwner>? Visible { get; init; }
     internal bool HasCompleteWindows => Complete && Windows == Targets.Length;
 }
 
@@ -18,6 +20,10 @@ internal static class ActivityProbe
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr p);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint WindowStyle(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, [Out] char[] name, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
 
@@ -118,21 +124,54 @@ internal static class ActivityProbe
         throw new InvalidOperationException("UDP table changed repeatedly");
     }
 
-    private static WindowOwner[]? ReadWindows(Dictionary<uint, long> owners)
+    internal static bool IsDrawable(WindowOwner owner) =>
+        GameDetector.IsCurrent(owner) && IsWindowVisible(owner.Handle) && !IsIconic(owner.Handle) &&
+        DwmGetWindowAttribute(owner.Handle, 14, out int cloaked, 4) == 0 && cloaked == 0;
+
+    internal static (bool Eligible, bool MainCandidate) ClassifyWindow(
+        ReadOnlySpan<char> windowClass, long style, long extendedStyle, bool owned)
+    {
+        const long child = 0x40000000, frameOrSystemMenu = 0x00CC0000, minAndMaxButtons = 0x00030000;
+        const long toolOrNonactivating = 0x08000080;
+        // Electron top-level content windows. Tool windows, child widgets and
+        // nonactivating overlays cannot enter the capture group.
+        bool eligible = windowClass.SequenceEqual("Chrome_WidgetWin_1") &&
+            (style & child) == 0 && (style & frameOrSystemMenu) != 0 &&
+            (extendedStyle & toolOrNonactivating) == 0;
+        return (eligible, eligible && !owned && (style & minAndMaxButtons) == minAndMaxButtons);
+    }
+
+    private sealed record Windows(WindowOwner[] Targets, WindowOwner[] MainCandidates, HashSet<WindowOwner> Visible);
+
+    private static Windows? ReadWindows(Dictionary<uint, long> owners)
     {
         var windows = new List<WindowOwner>();
+        var mains = new List<WindowOwner>();
+        var visible = new HashSet<WindowOwner>();
+        var windowClass = new char[64];
         bool valid = true;
         bool ok = EnumWindows((hwnd, _) =>
         {
             uint thread = GetWindowThreadProcessId(hwnd, out uint pid);
-            if (thread != 0 && owners.TryGetValue(pid, out long started) && IsWindowVisible(hwnd))
+            if (thread != 0 && owners.TryGetValue(pid, out long started))
             {
+                int length = GetClassName(hwnd, windowClass, windowClass.Length);
+                var role = ClassifyWindow(windowClass.AsSpan(0, length), WindowStyle(hwnd, -16),
+                    WindowStyle(hwnd, -20), GetWindow(hwnd, 4) != IntPtr.Zero);
+                if (!role.Eligible) return true;
+                var owner = new WindowOwner(hwnd, thread, pid, started);
                 if (DwmGetWindowAttribute(hwnd, 14, out int cloaked, 4) != 0) valid = false;
-                else if (cloaked == 0) windows.Add(new(hwnd, thread, pid, started));
+                else
+                {
+                    windows.Add(owner);
+                    if (role.MainCandidate) mains.Add(owner);
+                    if (cloaked == 0 && IsWindowVisible(hwnd)) visible.Add(owner);
+                }
             }
             return true;
         }, IntPtr.Zero);
-        return ok && valid && windows.All(GameDetector.IsCurrent) ? windows.ToArray() : null;
+        return ok && valid && windows.All(GameDetector.IsCurrent)
+            ? new(windows.ToArray(), mains.ToArray(), visible) : null;
     }
 
     public static ProbeResult Read(string edition = "Discord", bool requireCallEvidence = true)
@@ -154,8 +193,11 @@ internal static class ActivityProbe
             if (windows == null)
                 return new(false, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), null,
                     "Discord window enumeration incomplete", watch.ElapsedMilliseconds);
-            return new(true, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), windows.Length,
-                "", watch.ElapsedMilliseconds) { Targets = windows };
+            return new(true, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), windows.Targets.Length,
+                "", watch.ElapsedMilliseconds)
+            {
+                Targets = windows.Targets, MainCandidates = windows.MainCandidates, Visible = windows.Visible
+            };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
