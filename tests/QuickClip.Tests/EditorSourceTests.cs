@@ -70,6 +70,19 @@ public sealed class EditorSourceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(7, 8, true, false)] // Superseded load of the same path.
+    [InlineData(7, 7, false, false)] // A different path under the expected entry.
+    [InlineData(0, 0, true, false)] // Editor stopped or has not bound a playlist entry.
+    [InlineData(7, 7, true, true)]
+    public void Gallery_handoff_requires_the_exact_playlist_entry_and_path(
+        long expectedEntry, long actualEntry, bool samePath, bool expected)
+    {
+        string requested = Fixture("requested.mp4");
+        string loaded = samePath ? requested : Fixture("previous.mp4");
+        Assert.Equal(expected, EditorSource.MatchesPreparedFrame(expectedEntry, actualEntry, loaded, requested));
+    }
+
+    [Theory]
     [InlineData(true, false, true, true, true, true, true)]
     [InlineData(true, true, true, true, true, true, false)] // taskbar minimized
     [InlineData(false, false, true, true, true, true, false)] // hidden in tray

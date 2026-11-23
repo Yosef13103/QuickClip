@@ -77,7 +77,7 @@ public partial class MainWindow : Window
         {
             if (WhatsNew.Visibility != Visibility.Visible)
             {
-                if (e.Key == System.Windows.Input.Key.Escape && _galleryOpening != null)
+                if (e.Key == System.Windows.Input.Key.Escape && _galleryOpenVisual != null)
                 {
                     CancelGalleryOpen();
                     e.Handled = true;
@@ -107,11 +107,13 @@ public partial class MainWindow : Window
         StateChanged += (_, _) =>
         {
             if (WindowState != WindowState.Minimized) return;
+            CancelGalleryOpen();
             // Normal minimize keeps the WPF tree and native video HWND alive.
             // The Editor already queues a native repaint on restoration.
             _editor?.ExitFullscreen();
             SetFullScreen(false);
         };
+        IsVisibleChanged += (_, _) => { if (!IsVisible) CancelGalleryOpen(); };
     }
 
     public async Task OpenInEditorAsync(string path)
@@ -197,7 +199,11 @@ public partial class MainWindow : Window
         {
             if (_settings != null) return _settings;
             _settings = new SettingsView { Visibility = Visibility.Collapsed };
-            _settings.RecordingFoldersChanged += Gallery.RefreshConfiguredSources;
+            _settings.RecordingFoldersChanged += () =>
+            {
+                CancelGalleryOpen();
+                Gallery.RefreshConfiguredSources();
+            };
             Pages.Children.Add(_settings);
             return _settings;
         }

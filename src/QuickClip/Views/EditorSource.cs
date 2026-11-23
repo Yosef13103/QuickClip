@@ -11,7 +11,7 @@ internal static class EditorSource
 
     /// <summary>
     /// mpv can report a normalized path or file URI while Gallery reports a Windows path.
-    /// A delayed FileLoaded event must not reveal a *different* deleted/previous recording.
+    /// A delayed playback restart must not reveal a different deleted/previous recording.
     /// </summary>
     internal static bool MatchesLoadedPreview(string? playerPath, string? requestedPath)
     {
@@ -29,6 +29,9 @@ internal static class EditorSource
             return false;
         }
     }
+
+    internal static bool MatchesPreparedFrame(long expectedEntry, long actualEntry, string? playerPath, string requestedPath) =>
+        expectedEntry > 0 && expectedEntry == actualEntry && MatchesLoadedPreview(playerPath, requestedPath);
 
     internal static bool CanInitializePreview(bool closed, bool initializing, bool playerExists) =>
         !closed && !initializing && !playerExists;

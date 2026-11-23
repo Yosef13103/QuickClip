@@ -75,7 +75,8 @@ public partial class EditorView : UserControl
     private bool _closed;
     /// <summary>The frame rate choice "Smooth 60 fps": 60 fps with the extra frames blended into motion blur.</summary>
     private const double SmoothFps = -60;
-    private (string Clip, DateTime RecycledUtc, ClipDetails OriginalDetails)? _undo;
+    private sealed record OverwriteUndo(string Clip, DateTime RecycledUtc, ClipDetails OriginalDetails);
+    private OverwriteUndo? _undo;
     private int _timePosQueued;
     private double _mpvTimePos;
 
@@ -163,19 +164,24 @@ public partial class EditorView : UserControl
         // Recycle Bin deletion is still running. Never silently drop the newer request.
         if (_loading || _deletingMedia || _exportPreparing || _resettingDraft)
         {
-            QueueSource(path);
+            if (!_galleryPreviewStaged) QueueSource(path);
             return;
         }
         if (string.Equals(CurrentFile, path, StringComparison.OrdinalIgnoreCase))
         {
-            if (EditorSource.Check(path, _sourceStamp, out _) == EditorSourceState.Replaced && CanOpenAnother())
+            var stamp = _sourceStamp;
+            var source = await Task.Run(() => EditorSource.Check(path, stamp, out _), cancellationToken)
+                .WaitAsync(cancellationToken);
+            if (_closed || _loading || !string.Equals(CurrentFile, path, StringComparison.OrdinalIgnoreCase) ||
+                _sourceStamp != stamp) return;
+            if (source == EditorSourceState.Replaced && CanOpenAnother())
             {
                 await OpenFileAsync(path, flushCurrent: true, cancellationToken);
                 return;
             }
-            await RefreshSourceAsync();
+            await RefreshSourceAsync().WaitAsync(cancellationToken);
             if (!SourceReady) return;
-            await RefreshMetadataAsync();
+            await RefreshMetadataAsync().WaitAsync(cancellationToken);
             return;
         }
         if (!_uiReady)
@@ -612,7 +618,7 @@ public partial class EditorView : UserControl
         {
             _previewInitialization.TrySetResult(false);
             Log.Failure(DiagnosticCategory.Editor, "mpv init failed", ex);
-            if (!_closed)
+            if (!_closed && !_galleryPreviewStaged)
                 ModalDialog.Show(OwnerWindow, "The video preview could not be started:\n\n" + ex.Message, "QuickClip", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
@@ -620,7 +626,7 @@ public partial class EditorView : UserControl
         AttachSourceEvents();
         // VideoHost.Created only completes when the host is first presented.
         // Once libmpv is initialized with that real HWND, hide the idle native
-        // surface and show the WPF-owned placeholder until a verified FileLoaded.
+        // surface and show the WPF-owned placeholder until verified playback restart.
         Video.Visibility = Visibility.Hidden;
         EmptySourceHint.Visibility = Visibility.Visible;
         _ = Task.Run(() => DeletePreviews(olderThan: TimeSpan.FromDays(1)));
@@ -713,7 +719,8 @@ public partial class EditorView : UserControl
     {
         if (_deletingMedia) return false;
         if (_exportCts == null) return true;
-        ModalDialog.Show(OwnerWindow, "Please wait for the export to finish first.", "QuickClip", MessageBoxButton.OK, MessageBoxImage.Information);
+        if (!_galleryPreviewStaged)
+            ModalDialog.Show(OwnerWindow, "Please wait for the export to finish first.", "QuickClip", MessageBoxButton.OK, MessageBoxImage.Information);
         return false;
     }
 
@@ -818,12 +825,12 @@ public partial class EditorView : UserControl
                 {
                     var state = EditorSource.Check(path, null, out var opened);
                     return (state, opened);
-                }, token);
+                }, token).WaitAsync(token);
                 token.ThrowIfCancellationRequested();
                 var source = checkedSource.state;
                 stamp = checkedSource.opened;
                 if (source != EditorSourceState.Ready) throw new IOException(EditorSource.Message(source));
-                Mouse.OverrideCursor = Cursors.AppStarting;
+                if (!_galleryPreviewStaged) Mouse.OverrideCursor = Cursors.AppStarting;
                 info = await MediaInfo.ProbeAsync(path, token);
                 token.ThrowIfCancellationRequested();
                 details = await ReadMetadataAsync(path, stamp, token, info.EmbeddedCreationTime)
@@ -839,7 +846,7 @@ public partial class EditorView : UserControl
                         Log.Failure(DiagnosticCategory.Editor, "Could not read editor recovery", ex);
                     }
                 }
-                source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token);
+                source = await Task.Run(() => EditorSource.Check(path, stamp, out _), token).WaitAsync(token);
                 token.ThrowIfCancellationRequested();
                 if (source != EditorSourceState.Ready) throw new IOException(EditorSource.Message(source));
                 if (_pendingFile != null && !_replacingSource)
@@ -859,12 +866,15 @@ public partial class EditorView : UserControl
             catch (Exception ex)
             {
                 if (_pendingFile != null && !_replacingSource) return;
-                ModalDialog.Show(OwnerWindow, $"Couldn't open \"{Path.GetFileName(path)}\":\n\n{ex.Message}", "QuickClip", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (_galleryPreviewStaged)
+                    Log.Failure(DiagnosticCategory.Editor, "Could not open the staged source", ex);
+                else
+                    ModalDialog.Show(OwnerWindow, $"Couldn't open \"{Path.GetFileName(path)}\":\n\n{ex.Message}", "QuickClip", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
             finally
             {
-                Mouse.OverrideCursor = null;
+                if (!_galleryPreviewStaged) Mouse.OverrideCursor = null;
                 _openingSource = null;
                 _probingSource = false;
                 if (!opened)
@@ -875,8 +885,7 @@ public partial class EditorView : UserControl
                     TitleChanged?.Invoke();
                     if (_previewReady)
                     {
-                        Video.Visibility = Visibility.Visible;
-                        EmptySourceHint.Visibility = Visibility.Collapsed;
+                        if (!_galleryPreviewStaged) RevealNativePreview();
                     }
                     else if (_media == null)
                         EmptySourceHint.Text = "Open a video or drop it here";
@@ -905,6 +914,7 @@ public partial class EditorView : UserControl
             _undo = null;
             RevealButton.Visibility = Visibility.Collapsed;
             UndoButton.Visibility = Visibility.Collapsed;
+            if (!_galleryPreviewStaged) RestoreGalleryUndo();
             StatusText.Text = "";
 
             ShowClipTitle(details);
@@ -2255,7 +2265,7 @@ public partial class EditorView : UserControl
                     StatusText.Text = "Replacing the original…";
                     _replacingSource = true;
                     var (final, recycled) = await ReplaceOriginalAsync(staged, exportedDetails);
-                    if (recycled is { } when) _undo = (final, when, details);
+                    if (recycled is { } when) _undo = new(final, when, details);
                     return final;
                 }).Task.Unwrap(),
             });
@@ -2515,6 +2525,8 @@ public partial class EditorView : UserControl
     internal void PlayForRender() => TogglePlay();
     internal void SeekForRender(double t) => Seek(t);
     internal bool CanUndo => _undo != null;
+    internal void SetUndoReceiptForRender() =>
+        _undo = new(CurrentFile!, DateTime.UtcNow, CurrentClipDetails());
     internal void SelectQualityForRender(string quality) => Select(QualityCombo, quality);
     internal void SelectFormatForRender(string format) => Select(FormatCombo, format);
     internal void RevertForRender() => Revert_Click(this, new RoutedEventArgs());

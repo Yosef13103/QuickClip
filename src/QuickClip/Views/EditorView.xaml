@@ -122,7 +122,7 @@
         </DockPanel>
 
         <!-- Video -->
-        <Border Grid.Row="1" Grid.Column="0" Background="{DynamicResource BackgroundBrush}">
+        <Border x:Name="PreviewWell" Grid.Row="1" Grid.Column="0" Background="{DynamicResource BackgroundBrush}">
             <Grid>
                 <controls:VideoHost x:Name="Video" />
                 <!-- WPF-owned placeholder: mpv keeps its native last-frame surface alive while idle,
