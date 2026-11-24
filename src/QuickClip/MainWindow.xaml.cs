@@ -397,10 +397,13 @@ public partial class MainWindow : Window
             _recordingBadge = badge;
             string brush = RecordingStatusIcon.BrushKey(badge);
             RecDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, brush);
-            // The desktop status dot uses the accent on the neutral status panel,
-            // but the Save button itself is accent-colored. Use contrasting ink there.
+            // Keep the dot visible even when the custom surface matches its status color.
+            RecDot.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "PrimaryTextBrush");
+            RecDot.StrokeThickness = badge is RecordingBadge.Game or RecordingBadge.Desktop or RecordingBadge.Standby ? 1 : 0;
+            // Keep the recording status color on the accent-colored Save button.
+            // Use contrasting ink for its outline so the dot remains visible there.
             SaveActionDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,
-                running ? badge == RecordingBadge.Desktop ? "OnAccentBrush" : brush : "SecondaryTextBrush");
+                running ? brush : "SecondaryTextBrush");
             SaveActionDot.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,
                 running ? "OnAccentBrush" : "SecondaryTextBrush");
             SaveActionDot.StrokeThickness = running ? 1 : 0;

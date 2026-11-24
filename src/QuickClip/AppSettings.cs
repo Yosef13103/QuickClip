@@ -205,7 +205,13 @@ internal sealed class AppSettings
     {
         var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
         settings.ClipOverlay = (settings.ClipOverlay ?? new()).Migrate();
-        if (AppProfile.IsPersonal) settings.SavedCustomThemes = Themes.SavedThemes.Normalize(settings.SavedCustomThemes, settings.CustomThemeJson);
+        if (AppProfile.IsPersonal)
+        {
+            var active = Themes.ThemeResources.ReadSaved(settings.CustomThemeJson);
+            if (active != null && !active.ReadabilityWarnings().Any())
+                settings.CustomThemeJson = Themes.SavedThemes.Encode(active);
+            settings.SavedCustomThemes = Themes.SavedThemes.Normalize(settings.SavedCustomThemes, settings.CustomThemeJson);
+        }
         // V1 shared a preference between minimizing and Windows startup. Only
         // the startup behavior survives; the newer key takes precedence.
         using (var legacy = JsonDocument.Parse(json))

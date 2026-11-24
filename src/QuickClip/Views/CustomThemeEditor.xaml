@@ -8,29 +8,102 @@
         <Label Content="Theme _name" Target="{Binding ElementName=NameBox}" Padding="0,0,0,4" />
         <TextBox x:Name="NameBox" MaxLength="48" HorizontalAlignment="Left" MinWidth="240"
                  TextChanged="Name_Changed" AutomationProperties.Name="Theme name" />
-        <Label Content="_Color" Target="{Binding ElementName=ColorPicker}" Padding="0,10,0,4" />
+        <Label Content="Theme _role" Target="{Binding ElementName=ColorPicker}" Padding="0,10,0,4" />
         <WrapPanel>
             <ComboBox x:Name="ColorPicker" MinWidth="145" Margin="0,0,6,6" SelectionChanged="Color_Changed"
-                      AutomationProperties.Name="Semantic color" />
-            <Button x:Name="Swatch" MinWidth="75" Margin="0,0,6,6" Content="Pick color" Click="PickColor_Click" />
-            <TextBox x:Name="HexBox" MaxLength="7" MinWidth="90" Margin="0,0,6,6" TextChanged="Hex_Changed"
-                     AutomationProperties.Name="Hexadecimal color, number sign followed by six digits" />
-            <Button Margin="0,0,0,6" Content="Reset color" Click="ResetColor_Click" />
+                      AutomationProperties.Name="Theme role" />
+            <CheckBox x:Name="GradientToggle" Content="Linear _gradient" VerticalAlignment="Center"
+                      Margin="0,0,8,6" Visibility="Collapsed" Click="GradientToggle_Click" />
+            <Button x:Name="ResetRoleButton" Margin="0,0,0,6" Content="Reset role" Click="ResetColor_Click" />
         </WrapPanel>
-        <Border x:Name="Preview" Padding="12" CornerRadius="6" BorderThickness="1"
-                BorderBrush="{DynamicResource BorderBrush}" Margin="0,4,0,0">
+        <Label x:Name="BaseColorLabel" Content="Solid _color" Target="{Binding ElementName=HexBox}" Padding="0,4,0,4" />
+        <WrapPanel>
+            <TextBox x:Name="HexBox" MaxLength="7" MinWidth="90" Margin="0,0,6,6" TextChanged="DraftInput_Changed"
+                     AutomationProperties.LabeledBy="{Binding ElementName=BaseColorLabel}"
+                     AutomationProperties.HelpText="Number sign followed by six hexadecimal digits" />
+            <Button AutomationProperties.Name="Pick solid color" Margin="0,0,6,6" Click="PickColor_Click">
+                <StackPanel Orientation="Horizontal">
+                    <Border x:Name="Swatch" Width="12" Height="12" CornerRadius="2" Margin="0,0,7,0"
+                            BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}" />
+                    <TextBlock Text="Pick color" />
+                </StackPanel>
+            </Button>
+        </WrapPanel>
+        <StackPanel x:Name="GradientEditor" Visibility="Collapsed">
+            <WrapPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <Label Content="_Angle (°)" Target="{Binding ElementName=AngleBox}" Padding="0,4,0,4" />
+                    <TextBox x:Name="AngleBox" MinWidth="90" MaxLength="3" TextChanged="DraftInput_Changed"
+                             AutomationProperties.Name="Gradient angle in degrees"
+                             AutomationProperties.HelpText="0 points right, 90 points down. Enter 0 to 359."
+                             ToolTip="0° points right, 90° down. Enter 0–359." />
+                </StackPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <Label Content="_Stop" Target="{Binding ElementName=StopPicker}" Padding="0,4,0,4" />
+                    <ComboBox x:Name="StopPicker" MinWidth="105" SelectionChanged="Stop_Changed"
+                              AutomationProperties.Name="Gradient stop" />
+                </StackPanel>
+                <Button x:Name="AddStopButton" Content="Add stop" VerticalAlignment="Bottom" Margin="0,0,6,6" Click="AddStop_Click" />
+                <Button x:Name="RemoveStopButton" Content="Remove stop" VerticalAlignment="Bottom" Margin="0,0,6,6" Click="RemoveStop_Click" />
+            </WrapPanel>
+            <WrapPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <Label Content="_Position (%)" Target="{Binding ElementName=PositionBox}" Padding="0,4,0,4" />
+                    <TextBox x:Name="PositionBox" MinWidth="90" MaxLength="3" TextChanged="DraftInput_Changed"
+                             AutomationProperties.Name="Stop position in percent" />
+                </StackPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <Label Content="_Opacity (%)" Target="{Binding ElementName=OpacityBox}" Padding="0,4,0,4" />
+                    <TextBox x:Name="OpacityBox" MinWidth="90" MaxLength="3" TextChanged="DraftInput_Changed"
+                             AutomationProperties.Name="Stop opacity in percent"
+                             AutomationProperties.HelpText="0 shows the solid color. 100 shows the stop color."
+                             ToolTip="0% shows the solid color. 100% shows the stop color." />
+                </StackPanel>
+                <StackPanel Margin="0,0,8,6">
+                    <Label Content="Stop _color" Target="{Binding ElementName=StopHexBox}" Padding="0,4,0,4" />
+                    <TextBox x:Name="StopHexBox" MinWidth="90" MaxLength="7" TextChanged="DraftInput_Changed"
+                             AutomationProperties.Name="Stop color in hexadecimal" />
+                </StackPanel>
+                <Button x:Name="PickStopColorButton" Content="Pick stop color" VerticalAlignment="Bottom" Margin="0,0,6,6" Click="PickColor_Click" />
+            </WrapPanel>
+        </StackPanel>
+        <TextBlock Text="Preview" FontWeight="SemiBold" Margin="0,8,0,4" />
+        <Border x:Name="Preview" Padding="10" CornerRadius="6" BorderThickness="1"
+                BorderBrush="{DynamicResource BorderBrush}" Background="{DynamicResource BackgroundBrush}">
             <StackPanel>
-                <TextBlock x:Name="PreviewPrimary" Text="QuickClip Personal" FontWeight="SemiBold" />
-                <TextBlock x:Name="PreviewSecondary" Text="Waiting for a game" Margin="0,4,0,8" />
-                <Border x:Name="PreviewAccent" HorizontalAlignment="Left" CornerRadius="4" Padding="10,5">
-                    <TextBlock x:Name="PreviewAccentText" Text="Save clip" />
-                </Border>
+                <TextBlock Text="QuickClip Personal" Foreground="{DynamicResource PrimaryTextBrush}" FontWeight="SemiBold" />
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Border Background="{DynamicResource RailBrush}" Padding="8" CornerRadius="4" Margin="0,0,6,0">
+                        <TextBlock Text="Gallery" Foreground="{DynamicResource PrimaryTextBrush}" />
+                    </Border>
+                    <Border Grid.Column="1" Background="{DynamicResource PanelBrush}" Padding="8" CornerRadius="4">
+                        <StackPanel>
+                            <TextBlock Text="Replay buffer" Foreground="{DynamicResource PrimaryTextBrush}" />
+                            <Border Background="{DynamicResource CardBrush}" CornerRadius="4" Padding="7" Margin="0,6,0,0">
+                                <WrapPanel>
+                                    <TextBlock Text="Waiting for a game" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource SecondaryTextBrush}" Margin="0,2,8,2" />
+                                    <TextBlock Text="Armed" Foreground="{DynamicResource WarningBrush}" Margin="0,2,8,2" />
+                                    <Border Background="{DynamicResource AccentBrush}" CornerRadius="4" Padding="7,2">
+                                        <TextBlock Text="Save clip" Foreground="{DynamicResource OnAccentBrush}" />
+                                    </Border>
+                                </WrapPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </Grid>
             </StackPanel>
         </Border>
+        <TextBlock x:Name="HighContrastNotice" Text="Preview uses Windows High Contrast colors."
+                   Visibility="Collapsed" TextWrapping="Wrap" Margin="0,4,0,0" />
         <TextBlock x:Name="Feedback" TextWrapping="Wrap" Margin="0,7,0,0" AutomationProperties.LiveSetting="Polite" />
         <WrapPanel Margin="0,8,0,0">
             <Button x:Name="SaveButton" Content="Save custom theme" Margin="0,0,6,6" Click="Save_Click" />
-            <Button Content="Restore defaults" Margin="0,0,6,6" Click="Restore_Click" />
+            <Button x:Name="ResetDraftButton" Content="Reset entire draft" Margin="0,0,6,6" Click="Restore_Click" />
             <Button Content="Import and save JSON…" Margin="0,0,6,6" Click="Import_Click" />
             <Button x:Name="ExportButton" Content="Export JSON…" Margin="0,0,0,6" Click="Export_Click" />
         </WrapPanel>

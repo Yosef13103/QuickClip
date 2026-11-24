@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Text;
 using System.Windows;
 using System.Windows.Media;
+using QuickClip.Shell;
 
 namespace QuickClip.Themes;
 
@@ -8,20 +10,38 @@ internal sealed class ThemeResources
 {
     private readonly ResourceDictionary _resources = new();
     private readonly Dictionary<(ThemeChoice Choice, bool OverrideFluent), Dictionary<object, Brush>> _builtIns = [];
+    private AppSettings? _settings;
 
-    internal void Attach(Application application) => application.Resources.MergedDictionaries.Add(_resources);
+    internal void Attach(Application application)
+    {
+        if (application.Resources.MergedDictionaries.Contains(_resources)) return;
+        application.Resources.MergedDictionaries.Add(_resources);
+        if (!AppProfile.IsPersonal) return;
+        SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
+        application.Exit += (_, _) => SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
+
+        void OnSystemParametersChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(SystemParameters.HighContrast)) return;
+            if (application.Dispatcher.CheckAccess()) Refresh();
+            else application.Dispatcher.InvokeAsync(Refresh);
+        }
+
+        void Refresh()
+        {
+            if (_settings is { } settings) Apply(application, settings);
+        }
+    }
 
     internal void Apply(Application application, AppSettings settings)
     {
-        var choice = AppProfile.IsPersonal ? ThemeChoiceFrom(settings.Theme) : ThemeChoice.Dark;
+        _settings = settings;
         if (!AppProfile.IsPersonal)
         {
             Apply(_resources, ThemeChoice.Dark, overrideFluent: false);
             return;
         }
-        ThemeDocument? custom = choice == ThemeChoice.Custom ? ReadSaved(settings.CustomThemeJson) : null;
-        if (choice == ThemeChoice.Custom && (custom == null || ThemePalette.ReadabilityWarnings(custom.Palette).Any()))
-            choice = ThemeChoice.Dark;
+        var (choice, custom) = ResolveSavedTheme(settings);
         var mode = SystemParameters.HighContrast ? ThemeMode.System :
             choice == ThemeChoice.Light || choice == ThemeChoice.Custom &&
             ThemePalette.Contrast(custom!.Palette[ThemeColor.Background], Colors.Black) > 5
@@ -29,20 +49,24 @@ internal sealed class ThemeResources
         if (!Equals(application.ThemeMode, mode)) application.ThemeMode = mode;
         if (SystemParameters.HighContrast)
         {
-            Apply(_resources, ThemeChoice.Custom, HighContrastPalette(), overrideFluent: false);
+            Apply(_resources, ThemeChoice.Custom, HighContrastPalette(), overrideFluent: false, highContrast: true);
             return;
         }
-        Apply(_resources, choice, custom?.Palette);
+        Apply(_resources, choice, custom?.Palette, gradients: custom?.Gradients);
     }
 
+    internal void ApplyPreview(ResourceDictionary resources, ThemeDocument draft, bool highContrast) =>
+        Apply(resources, ThemeChoice.Custom, highContrast ? HighContrastPalette() : draft.Palette,
+            overrideFluent: false, gradients: highContrast ? null : draft.Gradients, highContrast: highContrast);
+
     internal void Apply(ResourceDictionary resources, ThemeChoice choice, IReadOnlyDictionary<ThemeColor, Color>? custom = null,
-        bool overrideFluent = true)
+        bool overrideFluent = true, IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null, bool highContrast = false)
     {
         var cacheKey = (choice, overrideFluent);
         if (choice != ThemeChoice.Custom && !_builtIns.ContainsKey(cacheKey))
             _builtIns.Add(cacheKey, BrushesFor(ThemePalette.Get(choice), overrideFluent));
         var brushes = choice == ThemeChoice.Custom
-            ? BrushesFor(custom ?? ThemePalette.Get(ThemeChoice.Dark), overrideFluent)
+            ? BrushesFor(custom ?? ThemePalette.Get(ThemeChoice.Dark), overrideFluent, gradients, highContrast)
             : _builtIns[cacheKey];
         foreach (object key in resources.Keys.Cast<object>().Except(brushes.Keys).ToArray()) resources.Remove(key);
         foreach (var (key, brush) in brushes)
@@ -51,6 +75,16 @@ internal sealed class ThemeResources
 
     internal static ThemeChoice ThemeChoiceFrom(string? name) =>
         Enum.TryParse(name, out ThemeChoice choice) && Enum.IsDefined(choice) ? (choice == ThemeChoice.Broadcast ? ThemeChoice.Amoled : choice) : ThemeChoice.Dark;
+
+    internal static (ThemeChoice Choice, ThemeDocument? Custom) ResolveSavedTheme(AppSettings settings)
+    {
+        var choice = ThemeChoiceFrom(settings.Theme);
+        if (choice != ThemeChoice.Custom) return (choice, null);
+        var custom = ReadSaved(settings.CustomThemeJson);
+        return custom != null && !custom.ReadabilityWarnings().Any()
+            ? (ThemeChoice.Custom, custom)
+            : (ThemeChoice.Dark, null);
+    }
 
     internal static ThemeDocument? ReadSaved(string? json)
     {
@@ -70,19 +104,35 @@ internal sealed class ThemeResources
         return brush;
     }
 
-    private static Dictionary<object, Brush> BrushesFor(IReadOnlyDictionary<ThemeColor, Color> colors, bool overrideFluent)
+    private static Dictionary<object, Brush> BrushesFor(IReadOnlyDictionary<ThemeColor, Color> colors, bool overrideFluent,
+        IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null, bool highContrast = false)
     {
         var brushes = new Dictionary<object, Brush>();
         foreach (var (key, color) in colors) brushes[key + "Brush"] = Frozen(color);
+        var solidControls = new Dictionary<ThemeColor, Brush>();
+        if (gradients != null)
+            foreach (var (role, gradient) in gradients)
+            {
+                var key = role + "Brush";
+                solidControls.Add(role, brushes[key]);
+                brushes[key] = gradient.CreateBrush(colors[role]);
+            }
         void Map(ThemeColor token, params object[] keys)
         {
             foreach (object key in keys) brushes[key] = brushes[token + "Brush"];
+        }
+        void MapControl(ThemeColor token, params object[] keys)
+        {
+            var brush = solidControls.GetValueOrDefault(token) ?? brushes[token + "Brush"];
+            foreach (object key in keys) brushes[key] = brush;
         }
         Map(ThemeColor.Surface, "PanelBrush");
         Map(ThemeColor.ElevatedSurface, "CardBrush");
         Map(ThemeColor.Sidebar, "RailBrush");
         Map(ThemeColor.SecondaryText, "SubtleText");
-        Map(ThemeColor.Danger, "RecordingRed");
+        foreach (var badge in new[] { RecordingBadge.Game, RecordingBadge.Desktop, RecordingBadge.Standby })
+            brushes[RecordingStatusIcon.BrushKey(badge)] = highContrast
+                ? brushes["PrimaryTextBrush"] : Frozen(RecordingStatusIcon.ColorFor(badge));
         brushes["ModalScrimBrush"] = Frozen(Color.FromArgb(140, 0, 0, 0));
         var danger = colors[ThemeColor.Danger];
         // Move away from the chosen foreground to keep destructive states readable.
@@ -95,7 +145,7 @@ internal sealed class ThemeResources
         brushes["SwitchThumbBrush"] = OnColor(colors[ThemeColor.Accent]);
         brushes["SwitchHoverThumbBrush"] = OnColor(colors[ThemeColor.AccentHover]);
         Map(ThemeColor.SecondaryText, "SwitchOffThumbBrush", "SwitchOutlineBrush");
-        Map(ThemeColor.ElevatedSurface, "SwitchOffBrush");
+        MapControl(ThemeColor.ElevatedSurface, "SwitchOffBrush");
         Map(ThemeColor.Surface, "InternalSidebarBrush");
         // Main rail selection should be distinct even when rail and page are light.
         Map(ThemeColor.Accent, "RailSelectedBrush");
@@ -123,8 +173,8 @@ internal sealed class ThemeResources
         Map(ThemeColor.SecondaryText, "TextFillColorSecondaryBrush", "TextFillColorTertiaryBrush", "ScrollBarThumbFill");
         Map(ThemeColor.Disabled, "TextFillColorDisabledBrush", "AccentFillColorDisabledBrush",
             "ButtonForegroundDisabled", "ComboBoxForegroundDisabled");
-        Map(ThemeColor.Surface, "ControlFillColorDefaultBrush", "ComboBoxBackground", "TextBoxBackground", "ButtonBackground");
-        Map(ThemeColor.ElevatedSurface, "ControlFillColorSecondaryBrush", "ControlFillColorInputActiveBrush",
+        MapControl(ThemeColor.Surface, "ControlFillColorDefaultBrush", "ComboBoxBackground", "TextBoxBackground", "ButtonBackground");
+        MapControl(ThemeColor.ElevatedSurface, "ControlFillColorSecondaryBrush", "ControlFillColorInputActiveBrush",
             "ComboBoxDropDownBackground", "TextBoxBackgroundFocused", "ScrollBarTrackFill",
             "ComboBoxItemBackground", "MenuFlyoutPresenterBackground", "MenuFlyoutItemBackground",
             "ButtonBackgroundPointerOver", "ComboBoxBackgroundPointerOver");

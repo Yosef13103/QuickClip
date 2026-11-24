@@ -92,12 +92,73 @@ public sealed class FrontendWindowAcceptanceTests(ITestOutputHelper output)
             const string inlineName = "New Inline Theme";
             var editor = view.CustomEditor;
             editor.LoadDraft(new ThemeDocument(inlineName, ThemePalette.Get(ThemeChoice.Dark)));
+            editor.ColorPicker.SelectedItem = ThemeColor.Background;
+            editor.GradientToggle.IsChecked = true;
+            editor.GradientToggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            editor.AngleBox.Text = "270";
+            editor.AddStopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            editor.PositionBox.Text = "65";
+            editor.StopHexBox.Text = "#111820";
+            editor.OpacityBox.Text = "70";
+            if (!SystemParameters.HighContrast)
+            {
+                var preview = Assert.IsType<LinearGradientBrush>(editor.Preview.Background);
+                Assert.Equal(.65, preview.GradientStops[1].Offset);
+                Assert.Equal(1, preview.StartPoint.Y, 10);
+            }
+            editor.PositionBox.Text = "100";
+            Assert.False(editor.SaveButton.IsEnabled);
+            Assert.False(editor.ExportButton.IsEnabled);
+            editor.PositionBox.Text = "65";
+            editor.GradientToggle.IsChecked = false;
+            editor.GradientToggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Assert.IsType<SolidColorBrush>(editor.Preview.Background);
+            editor.GradientToggle.IsChecked = true;
+            editor.GradientToggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            Assert.Equal(3, editor.StopPicker.Items.Count);
+            Assert.Equal("270", editor.AngleBox.Text);
+            Assert.True(editor.SaveButton.IsEnabled, editor.Feedback.Text);
             editor.SaveButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await VerifyThemePopupAsync(view.ThemePicker, inlineName, "Renamed Fixture", duplicate);
             string exported = Path.Combine(fixture.FullName, "export.json");
             editor.ExportTheme(exported);
+            ThemeDocument exportedTheme;
             using (var stream = File.OpenRead(exported))
-                Assert.Equal(inlineName, ThemeDocument.Read(stream).Name);
+                exportedTheme = ThemeDocument.Read(stream);
+            Assert.Equal(inlineName, exportedTheme.Name);
+            Assert.Equal(new ThemeGradientStop(65, Color.FromRgb(0x11, 0x18, 0x20), 70),
+                exportedTheme.Gradients[ThemeColor.Background].Stops[1]);
+            Assert.Equal(SavedThemes.Encode(exportedTheme), profile.CustomThemeJson);
+            if (!SystemParameters.HighContrast)
+                Assert.IsType<LinearGradientBrush>(window.FindResource("BackgroundBrush"));
+
+            string broken = Path.Combine(fixture.FullName, "broken.json");
+            File.WriteAllText(broken, SavedThemes.Encode(exportedTheme).Replace("\"angle\": 270", "\"angle\": 999"));
+            var savedLibrary = profile.SavedCustomThemes;
+            editor.ImportTheme(broken);
+            Assert.Equal(inlineName, editor.NameBox.Text);
+            Assert.Equal("270", editor.AngleBox.Text);
+            Assert.Same(savedLibrary, profile.SavedCustomThemes);
+            string validImport = Path.Combine(fixture.FullName, "valid.json");
+            File.WriteAllText(validImport, SavedThemes.Encode(exportedTheme with { Name = "Blocked import" }));
+            using (new FileStream(AppSettings.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                editor.ImportTheme(validImport);
+            Assert.Equal(inlineName, editor.NameBox.Text);
+            Assert.Equal(SavedThemes.Encode(exportedTheme), profile.CustomThemeJson);
+            Assert.Same(savedLibrary, profile.SavedCustomThemes);
+
+            editor.ColorPicker.SelectedItem = ThemeColor.Danger;
+            Assert.Equal(Visibility.Collapsed, editor.GradientToggle.Visibility);
+            editor.ColorPicker.SelectedItem = ThemeColor.Background;
+            editor.RemoveStopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(2, editor.StopPicker.Items.Count);
+            Assert.False(editor.RemoveStopButton.IsEnabled);
+            editor.ResetRoleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(editor.GradientToggle.IsChecked);
+            Assert.Equal(inlineName, editor.NameBox.Text);
+            editor.ResetDraftButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("Custom", editor.NameBox.Text);
+            Assert.Equal(SavedThemes.Encode(exportedTheme), profile.CustomThemeJson);
             Assert.True(view.RemoveTheme(app, inlineName));
             Assert.Equal(nameof(ThemeChoice.Dark), profile.Theme);
             Assert.DoesNotContain(AppSettings.Parse(File.ReadAllText(AppSettings.FilePath)).SavedCustomThemes,

@@ -114,15 +114,8 @@ internal sealed class MpvPlayer : IDisposable
     {
         if (!AppProfile.IsPersonal) return "#282828";
         if (SystemParameters.HighContrast) return ThemePalette.Hex(SystemColors.WindowColor);
-        var theme = ThemeResources.ThemeChoiceFrom(settings.Theme);
-        if (theme == ThemeChoice.Custom)
-        {
-            var custom = ThemeResources.ReadSaved(settings.CustomThemeJson);
-            return custom != null && !ThemePalette.ReadabilityWarnings(custom.Palette).Any()
-                ? ThemePalette.Hex(custom.Palette[ThemeColor.Surface])
-                : ThemePalette.Hex(ThemePalette.Get(ThemeChoice.Dark)[ThemeColor.Surface]);
-        }
-        return ThemePalette.Hex(ThemePalette.Get(theme)[ThemeColor.Surface]);
+        var (choice, custom) = ThemeResources.ResolveSavedTheme(settings);
+        return ThemePalette.Hex((custom?.Palette ?? ThemePalette.Get(choice))[ThemeColor.Surface]);
     }
 
     internal void RefreshTheme()

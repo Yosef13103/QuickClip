@@ -1,5 +1,6 @@
+using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -12,6 +13,10 @@ namespace QuickClip.Views;
 public partial class CustomThemeEditor : UserControl
 {
     private Dictionary<ThemeColor, Color> _draft = new(ThemePalette.Get(ThemeChoice.Dark));
+    private Dictionary<ThemeColor, ThemeGradient> _gradients = [];
+    private readonly Dictionary<ThemeColor, ThemeGradient> _disabledGradients = [];
+    private readonly ThemeResources _previewResources = new();
+    private static readonly string[] StopNames = Enumerable.Range(1, ThemeGradient.MaxStops).Select(i => $"Stop {i}").ToArray();
     private readonly int[] _customSwatches = new int[16];
     private bool _updating;
     private bool _initialized;
@@ -20,18 +25,36 @@ public partial class CustomThemeEditor : UserControl
     public CustomThemeEditor()
     {
         InitializeComponent();
-        Loaded += (_, _) =>
+        Loaded += Editor_Loaded;
+        Unloaded += Editor_Unloaded;
+    }
+
+    private void Editor_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (!AppProfile.IsPersonal || Application.Current is not App) return;
+        if (!_initialized)
         {
-            if (_initialized || !AppProfile.IsPersonal || Application.Current is not App) return;
-            _initialized = true;
             ColorPicker.ItemsSource = ThemePalette.Colors;
             ColorPicker.SelectedIndex = 0;
+            _initialized = true;
             LoadDraft(ThemeResources.ReadSaved(AppSettings.Current.CustomThemeJson) ?? DefaultTheme());
-        };
+        }
+        else UpdatePreview();
+        SystemParameters.StaticPropertyChanged += SystemParameters_Changed;
+    }
+
+    private void Editor_Unloaded(object sender, RoutedEventArgs e) =>
+        SystemParameters.StaticPropertyChanged -= SystemParameters_Changed;
+
+    private void SystemParameters_Changed(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(SystemParameters.HighContrast)) return;
+        if (Dispatcher.CheckAccess()) UpdatePreview();
+        else Dispatcher.InvokeAsync(() => { if (IsLoaded) UpdatePreview(); });
     }
 
     private static ThemeDocument DefaultTheme() => new("Custom", ThemePalette.Get(ThemeChoice.Dark));
-    private ThemeDocument Draft => new(NameBox.Text, _draft);
+    private ThemeDocument Draft => new(NameBox.Text, _draft) { Gradients = _gradients };
 
     internal void LoadDraft(ThemeDocument theme)
     {
@@ -40,65 +63,196 @@ public partial class CustomThemeEditor : UserControl
         try
         {
             _draft = new(theme.Palette);
+            _gradients = new(theme.Gradients);
+            _disabledGradients.Clear();
             NameBox.Text = theme.Name;
-            HexBox.Text = ThemePalette.Hex(_draft[(ThemeColor)ColorPicker.SelectedItem]);
+        }
+        finally { _updating = false; }
+        RefreshRole();
+    }
+
+    private void Color_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initialized && !_updating && ReferenceEquals(e.OriginalSource, ColorPicker)) RefreshRole();
+    }
+
+    private void Name_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (_initialized && !_updating) UpdateFeedback(ReadInputs(out _, out _));
+    }
+
+    private void DraftInput_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (!_initialized || _updating || ColorPicker.SelectedItem is not ThemeColor role) return;
+        if (ReadInputs(out var color, out var gradient) is { } error)
+        {
+            UpdateFeedback(error);
+            return;
+        }
+        _draft[role] = color;
+        if (gradient != null) _gradients[role] = gradient;
+        UpdatePreview();
+    }
+
+    private string? ReadInputs(out Color color, out ThemeGradient? gradient)
+    {
+        gradient = null;
+        color = default;
+        if (ColorPicker.SelectedItem is not ThemeColor role) return "Select a theme role.";
+        if (!ThemePalette.TryParseColor(HexBox.Text, out color)) return "Enter a solid color in #RRGGBB format.";
+        if (!_gradients.TryGetValue(role, out var current)) return null;
+
+        int index = StopPicker.SelectedIndex;
+        if (index < 0 || index >= current.Stops.Length) return "Select a gradient stop.";
+        var stops = current.Stops;
+        int min = index == 0 ? 0 : stops[index - 1].Position + 1;
+        int max = index == stops.Length - 1 ? 100 : stops[index + 1].Position - 1;
+        if (!TryNumber(AngleBox, 0, ThemeGradient.MaxAngle, out int angle)) return "Enter a whole angle from 0 to 359°.";
+        if (!TryNumber(PositionBox, min, max, out int position)) return $"Enter a whole stop position from {min} to {max}%.";
+        if (!TryNumber(OpacityBox, 0, 100, out int opacity)) return "Enter a whole stop opacity from 0 to 100%.";
+        if (!ThemePalette.TryParseColor(StopHexBox.Text, out var stopColor)) return "Enter a stop color in #RRGGBB format.";
+        gradient = new ThemeGradient(angle, stops.SetItem(index, new(position, stopColor, opacity)));
+        return null;
+    }
+
+    private static bool TryNumber(TextBox box, int min, int max, out int value) =>
+        int.TryParse(box.Text, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value >= min && value <= max;
+
+    private void RefreshRole(int stopIndex = 0)
+    {
+        if (ColorPicker.SelectedItem is not ThemeColor role) return;
+        _updating = true;
+        try
+        {
+            HexBox.Text = ThemePalette.Hex(_draft[role]);
+            bool hasGradient = _gradients.TryGetValue(role, out var gradient);
+            GradientToggle.Visibility = ThemeGradient.Supports(role) ? Visibility.Visible : Visibility.Collapsed;
+            GradientToggle.IsChecked = hasGradient;
+            GradientEditor.Visibility = hasGradient ? Visibility.Visible : Visibility.Collapsed;
+            if (gradient != null)
+            {
+                AngleBox.Text = gradient.Angle.ToString(CultureInfo.InvariantCulture);
+                if (StopPicker.Items.Count != gradient.Stops.Length)
+                    StopPicker.ItemsSource = StopNames[..gradient.Stops.Length];
+                StopPicker.SelectedIndex = stopIndex;
+                ShowStop(gradient.Stops[stopIndex]);
+            }
         }
         finally { _updating = false; }
         UpdatePreview();
     }
 
-    private void Color_Changed(object sender, SelectionChangedEventArgs e)
+    private void ShowStop(ThemeGradientStop stop)
     {
-        if (!_initialized || _updating || ColorPicker.SelectedItem is not ThemeColor color) return;
-        HexBox.Text = ThemePalette.Hex(_draft[color]);
-        UpdatePreview();
+        PositionBox.Text = stop.Position.ToString(CultureInfo.InvariantCulture);
+        OpacityBox.Text = stop.Opacity.ToString(CultureInfo.InvariantCulture);
+        StopHexBox.Text = ThemePalette.Hex(stop.Color);
     }
 
-    private void Name_Changed(object sender, TextChangedEventArgs e)
+    private void Stop_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (_initialized && !_updating) UpdatePreview();
-    }
-
-    private void Hex_Changed(object sender, TextChangedEventArgs e)
-    {
-        if (!_initialized || _updating || ColorPicker.SelectedItem is not ThemeColor color) return;
-        if (ThemePalette.TryParseColor(HexBox.Text, out var value)) _draft[color] = value;
-        UpdatePreview();
+        if (_updating || !ReferenceEquals(e.OriginalSource, StopPicker) || ColorPicker.SelectedItem is not ThemeColor role ||
+            !_gradients.TryGetValue(role, out var gradient) || StopPicker.SelectedIndex < 0) return;
+        _updating = true;
+        try { ShowStop(gradient.Stops[StopPicker.SelectedIndex]); }
+        finally { _updating = false; }
+        UpdateFeedback(ReadInputs(out _, out _));
     }
 
     private void UpdatePreview()
     {
-        var color = (ThemeColor)ColorPicker.SelectedItem;
-        Swatch.BorderBrush = ThemeResources.Frozen(_draft[color]);
-        Swatch.BorderThickness = new Thickness(3);
-        Preview.Background = ThemeResources.Frozen(_draft[ThemeColor.Surface]);
-        PreviewPrimary.Foreground = ThemeResources.Frozen(_draft[ThemeColor.PrimaryText]);
-        PreviewSecondary.Foreground = ThemeResources.Frozen(_draft[ThemeColor.SecondaryText]);
-        var accent = _draft[ThemeColor.Accent];
-        PreviewAccent.Background = ThemeResources.Frozen(accent);
-        PreviewAccentText.Foreground = ThemePalette.Contrast(accent, Colors.Black) >= ThemePalette.Contrast(accent, Colors.White)
-            ? Brushes.Black : Brushes.White;
-
-        string? invalid = null;
-        try { Draft.Validate(); }
-        catch (InvalidDataException ex) { invalid = ex.Message; }
-        if (!ThemePalette.TryParseColor(HexBox.Text, out _)) invalid = "Enter a color in #RRGGBB format.";
-        string[] warnings = ThemePalette.ReadabilityWarnings(_draft).ToArray();
-        Feedback.Text = invalid ?? (warnings.Length == 0 ? "" : string.Join(" ", warnings.Take(3)));
-        SaveButton.IsEnabled = invalid == null && warnings.Length == 0;
-        ExportButton.IsEnabled = invalid == null;
+        if (ColorPicker.SelectedItem is not ThemeColor role) return;
+        bool highContrast = SystemParameters.HighContrast;
+        Swatch.Background = ThemeResources.Frozen(_draft[role]);
+        _previewResources.ApplyPreview(Preview.Resources, Draft, highContrast);
+        HighContrastNotice.Visibility = highContrast ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFeedback(ReadInputs(out _, out _));
     }
 
-    private void ResetColor_Click(object sender, RoutedEventArgs e) =>
-        HexBox.Text = ThemePalette.Hex(ThemePalette.Get(ThemeChoice.Dark)[(ThemeColor)ColorPicker.SelectedItem]);
+    private void UpdateFeedback(string? invalid)
+    {
+        bool validInputs = invalid == null;
+        invalid = ValidateDraft(invalid);
+        var warnings = Draft.ReadabilityWarnings().Take(3).ToArray();
+        Feedback.Text = invalid ?? string.Join(" ", warnings);
+        SaveButton.IsEnabled = invalid == null && warnings.Length == 0;
+        ExportButton.IsEnabled = invalid == null;
+        if (ColorPicker.SelectedItem is ThemeColor role && _gradients.TryGetValue(role, out var gradient))
+        {
+            AddStopButton.IsEnabled = validInputs && gradient.Stops.Length < ThemeGradient.MaxStops;
+            RemoveStopButton.IsEnabled = validInputs && gradient.Stops.Length > ThemeGradient.MinStops;
+        }
+    }
+
+    private string? ValidateDraft(string? invalid)
+    {
+        if (invalid != null) return invalid;
+        try { Draft.Validate(); return null; }
+        catch (InvalidDataException ex) { return ex.Message; }
+    }
+
+    private void GradientToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (ColorPicker.SelectedItem is not ThemeColor role || !ThemeGradient.Supports(role)) return;
+        if (GradientToggle.IsChecked == true)
+        {
+            Color shade = _draft[role == ThemeColor.ElevatedSurface ? ThemeColor.Surface : ThemeColor.ElevatedSurface];
+            if (!_disabledGradients.Remove(role, out var gradient))
+                gradient = new ThemeGradient(90, [new(0, _draft[role], 100), new(100, shade, 35)]);
+            _gradients[role] = gradient;
+        }
+        else if (_gradients.Remove(role, out var gradient)) _disabledGradients[role] = gradient;
+        RefreshRole();
+    }
+
+    private void AddStop_Click(object sender, RoutedEventArgs e)
+    {
+        if (!AddStopButton.IsEnabled || ColorPicker.SelectedItem is not ThemeColor role) return;
+        var gradient = _gradients[role];
+        var stops = gradient.Stops;
+        int largestGap = 1, insertion = 0, position = 0;
+        for (int i = 0; i <= stops.Length; i++)
+        {
+            int left = i == 0 ? -1 : stops[i - 1].Position;
+            int right = i == stops.Length ? 101 : stops[i].Position;
+            if (right - left <= largestGap) continue;
+            largestGap = right - left;
+            insertion = i;
+            position = left + largestGap / 2;
+        }
+        var adjacent = stops[Math.Max(0, insertion - 1)];
+        _gradients[role] = gradient with { Stops = stops.Insert(insertion, adjacent with { Position = position }) };
+        RefreshRole(insertion);
+        StopPicker.Focus();
+    }
+
+    private void RemoveStop_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RemoveStopButton.IsEnabled || ColorPicker.SelectedItem is not ThemeColor role || StopPicker.SelectedIndex < 0) return;
+        var gradient = _gradients[role];
+        var stops = gradient.Stops.RemoveAt(StopPicker.SelectedIndex);
+        _gradients[role] = gradient with { Stops = stops };
+        RefreshRole(Math.Min(StopPicker.SelectedIndex, stops.Length - 1));
+        StopPicker.Focus();
+    }
+
+    private void ResetColor_Click(object sender, RoutedEventArgs e)
+    {
+        if (ColorPicker.SelectedItem is not ThemeColor role) return;
+        _draft[role] = ThemePalette.Get(ThemeChoice.Dark)[role];
+        _gradients.Remove(role);
+        _disabledGradients.Remove(role);
+        RefreshRole();
+    }
 
     private void Restore_Click(object sender, RoutedEventArgs e) => LoadDraft(DefaultTheme());
 
     private void PickColor_Click(object sender, RoutedEventArgs e)
     {
         var window = Window.GetWindow(this);
-        if (window == null) return;
-        var value = _draft[(ThemeColor)ColorPicker.SelectedItem];
+        if (window == null || ColorPicker.SelectedItem is not ThemeColor role) return;
+        bool stop = ReferenceEquals(sender, PickStopColorButton);
+        var value = stop ? _gradients[role].Stops[StopPicker.SelectedIndex].Color : _draft[role];
         var pin = GCHandle.Alloc(_customSwatches, GCHandleType.Pinned);
         try
         {
@@ -109,7 +263,7 @@ public partial class CustomThemeEditor : UserControl
                 Flags = 3, // CC_RGBINIT | CC_FULLOPEN
             };
             if (ChooseColorDialog(ref picker))
-                HexBox.Text = ThemePalette.Hex(Color.FromRgb((byte)picker.RgbResult, (byte)(picker.RgbResult >> 8), (byte)(picker.RgbResult >> 16)));
+                (stop ? StopHexBox : HexBox).Text = ThemePalette.Hex(Color.FromRgb((byte)picker.RgbResult, (byte)(picker.RgbResult >> 8), (byte)(picker.RgbResult >> 16)));
         }
         finally { pin.Free(); }
     }
@@ -120,11 +274,11 @@ public partial class CustomThemeEditor : UserControl
         SaveTheme(Draft);
     }
 
-    private void SaveTheme(ThemeDocument theme)
+    private void SaveTheme(ThemeDocument theme, bool imported = false)
     {
-        if (ThemePalette.ReadabilityWarnings(theme.Palette).Any())
+        if (theme.ReadabilityWarnings().FirstOrDefault() is { } warning)
         {
-            Feedback.Text = "Loaded as a draft only. Improve the palette contrast before it can appear in saved themes.";
+            Feedback.Text = $"Theme could not be saved. {warning}";
             return;
         }
         var settings = AppSettings.Current;
@@ -149,13 +303,14 @@ public partial class CustomThemeEditor : UserControl
             settings.SavedCustomThemes = previousLibrary;
             settings.CustomThemeJson = previous;
             settings.Theme = previousChoice;
-            Feedback.Text = "QuickClip could not save the palette.";
+            Feedback.Text = "QuickClip could not save the theme.";
             return;
         }
         // The owning AppearanceSettings applies and refreshes under its selection
         // guard. A theme switch may recreate the ComboBox's template.
         operation?.Complete();
         Saved?.Invoke();
+        if (imported) LoadDraft(theme);
         Feedback.Text = "Theme stored in your QuickClip library.";
     }
 
@@ -168,12 +323,12 @@ public partial class CustomThemeEditor : UserControl
 
     internal void ImportTheme(string path)
     {
+        if (!_initialized || Application.Current is not App) return;
         try
         {
             ThemeDocument theme;
             using (var stream = File.OpenRead(path)) theme = ThemeDocument.Read(stream);
-            LoadDraft(theme);
-            if (Application.Current is App) SaveTheme(theme);
+            SaveTheme(theme, imported: true);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -190,6 +345,11 @@ public partial class CustomThemeEditor : UserControl
 
     internal void ExportTheme(string path)
     {
+        if (ValidateDraft(ReadInputs(out _, out _)) is { } invalid)
+        {
+            Feedback.Text = invalid;
+            return;
+        }
         if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
         {
             Feedback.Text = "Choose a .json file for the theme.";
@@ -198,8 +358,13 @@ public partial class CustomThemeEditor : UserControl
         string? staged = null;
         try
         {
-            staged = Path.Combine(Path.GetDirectoryName(path)!, $".{Guid.NewGuid():N}.tmp");
-            using (var stream = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None)) Draft.Write(stream);
+            path = Path.GetFullPath(path);
+            string temporary = Path.Combine(Path.GetDirectoryName(path)!, $".{Guid.NewGuid():N}.tmp");
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                staged = temporary;
+                Draft.Write(stream);
+            }
             File.Move(staged, path, overwrite: true);
             staged = null;
             Feedback.Text = "Theme exported.";

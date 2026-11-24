@@ -21,12 +21,12 @@ internal static class RecordingStatusIcon
     {
         RecordingBadge.Game => "RecordingRed",
         RecordingBadge.Companion => "AccentBrush",
-        RecordingBadge.Desktop => "AccentBrush",
-        RecordingBadge.Standby => "WarningBrush",
+        RecordingBadge.Desktop => "RecordingDesktopBrush",
+        RecordingBadge.Standby => "RecordingStandbyBrush",
         _ => "SecondaryTextBrush"
     };
 
-    private static Color ColorFor(RecordingBadge badge) => badge switch
+    internal static Color ColorFor(RecordingBadge badge) => badge switch
     {
         RecordingBadge.Game => Color.FromRgb(239, 72, 85),
         RecordingBadge.Desktop => Color.FromRgb(67, 169, 255),
