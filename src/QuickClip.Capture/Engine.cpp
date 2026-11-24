@@ -1525,9 +1525,11 @@ namespace qc
 
     bool Engine::UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main)
     {
+        const bool placeholderOnly = count == 0 && !main;
         if (!shared_->companionMode || shared_->stop || shared_->videoSourceLost ||
-            !ValidateDiscordGroup(windows, count, main)) return false;
-        std::vector<QcGameWindow> next(windows, windows + count), previous;
+            (!placeholderOnly && !ValidateDiscordGroup(windows, count, main))) return false;
+        std::vector<QcGameWindow> next, previous;
+        if (!placeholderOnly) next.assign(windows, windows + count);
         {
             std::lock_guard lock(shared_->companionLock);
             const auto& current = shared_->companionWindows;
@@ -1535,7 +1537,7 @@ namespace qc
                 std::equal(next.begin(), next.end(), current.begin(), SameDiscordOwner)) return true;
             previous = current;
         }
-        if (!VerifyDiscordPublishers(windows, count, previous)) return false;
+        if (!placeholderOnly && !VerifyDiscordPublishers(windows, count, previous)) return false;
         std::scoped_lock lock(shared_->videoLock, shared_->companionLock);
         if (shared_->stop || shared_->videoSourceLost) return false;
         shared_->companionWindows = std::move(next);

@@ -106,7 +106,9 @@ void Bounds()
     assert(DiscordStandardWidth(1080) == 1920 && DiscordMaximumWidth(1080) == 2560);
     assert(DiscordStandardWidth(900) == 1600 && DiscordMaximumWidth(900) == 2128);
     assert(DiscordSourceFitsBudget(3840, 1080, DiscordSourcePixelBudget));
-    assert(!DiscordSourceFitsBudget(4097, 720, DiscordSourcePixelBudget));
+    assert(DiscordSourceFitsBudget(5120, 1440, DiscordSourcePixelBudget));
+    assert(!DiscordSourceFitsBudget(8193, 720, DiscordSourcePixelBudget));
+    assert(!DiscordSourceFitsBudget(5120, 1440, 5120LL * 1440 - 1));
     assert(!DiscordSourceFitsBudget(0, 720, DiscordSourcePixelBudget));
     assert(!DiscordSourceFitsBudget(3840, 1080, 3840 * 1080 - 1));
 }

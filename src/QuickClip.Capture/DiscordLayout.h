@@ -6,7 +6,8 @@
 namespace qc {
 inline constexpr int DiscordMaxPopouts = 4;
 inline constexpr int DiscordMaxSources = DiscordMaxPopouts + 1;
-inline constexpr int DiscordMaxDimension = 4096;
+inline constexpr int DiscordMaxDimension = 4096; // Encoder canvas and placeholder.
+inline constexpr int DiscordMaxSourceDimension = 8192; // Individual WGC inputs; total pixels bounded below.
 inline constexpr int64_t DiscordSourcePixelBudget = 16000000;
 inline constexpr int DiscordCanvasPixelBudget = 2560 * 1080;
 inline constexpr int DiscordMainWidthMinimum = 60;
@@ -19,7 +20,7 @@ inline constexpr int DiscordMaximumWidth(int height) { return height * 2560 / (1
 
 inline bool DiscordSourceFitsBudget(int width, int height, int64_t pixelBudget)
 {
-    return width > 0 && height > 0 && width <= DiscordMaxDimension && height <= DiscordMaxDimension &&
+    return width > 0 && height > 0 && width <= DiscordMaxSourceDimension && height <= DiscordMaxSourceDimension &&
         static_cast<int64_t>(width) * height <= pixelBudget;
 }
 

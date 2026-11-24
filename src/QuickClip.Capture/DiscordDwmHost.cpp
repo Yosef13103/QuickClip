@@ -1,4 +1,5 @@
 #include "DiscordDwmHost.h"
+#include "DiscordLayout.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -6,7 +7,7 @@
 namespace qc {
 namespace {
 constexpr wchar_t HostClass[] = L"QuickClipDiscordDwmMirrorHost";
-constexpr int MaxDimension = 4096;
+constexpr int MaxDimension = DiscordMaxSourceDimension; // Same pixel-bounded limit as WGC inputs.
 
 int64_t StartTime(HANDLE process)
 {

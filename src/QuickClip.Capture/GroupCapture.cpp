@@ -416,7 +416,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
 
     int ReadSources(int64_t now, int64_t startupGrant)
     {
-        int mask = 0, valid = 0;
+        int mask = 0;
         int64_t used = 0;
         for (const auto& s : sources) used += s->Pixels();
         for (size_t i = 0; i < sources.size(); ++i) {
@@ -424,7 +424,6 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             const auto previousPixels = s.Pixels();
             const auto budget = DiscordSourcePixelBudget - used + previousPixels;
             const bool current = s.Valid();
-            if (current) ++valid;
             if (!current || !DiscordWindowDrawable(s.identity.handle)) {
                 s.Hide(now);
             } else {
@@ -445,7 +444,9 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             }
             used += s.Pixels() - previousPixels;
         }
-        Verify(valid != 0, "Discord windows closed or revoked");
+        // An authorized session may temporarily have no surviving HWNDs. Draw only
+        // the placeholder until a fresh group arrives or managed authorization expires;
+        // never convert a stale window into a new capture target.
         // Opening or resizing another source can take time. Recheck every
         // candidate just before planning the frame and discard newly hidden sources.
         const auto renderNow = Qpc100ns();

@@ -303,6 +303,79 @@ public sealed class DiscordGroupPolicyTests
     }
 
     [Fact]
+    public void Closed_last_window_during_verified_session_keeps_placeholder_until_expiry()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var initial = Probe(Window(1));
+        evidence.Reconcile((initial, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, false, _ => true);
+        Assert.Single(evidence.Decision.Targets);
+
+        clock.Advance(1);
+        var closed = Probe();
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, true, _ => false);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+        Assert.Empty(evidence.Decision.Targets);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+
+        clock.Advance(1);
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, true, _ => false);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+
+        clock.Advance(4);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+    }
+
+    [Fact]
+    public void Closed_last_window_keeps_verified_call_only_while_call_evidence_remains()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var current = Probe(Window(1));
+        evidence.Reconcile((current, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, false, _ => true);
+        clock.Advance(2);
+        evidence.Reconcile((current, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, false, _ => true);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+
+        clock.Advance(1);
+        var closed = Probe();
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, true, _ => false);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+
+        clock.Advance(1);
+        evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
+            DiscordCaptureMode.DuringCalls, false, true, _ => false);
+        Assert.True(evidence.Decision.PlaceholderOnly); // Leaving debounce.
+        clock.Advance(4);
+        evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
+            DiscordCaptureMode.DuringCalls, false, true, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+    }
+
+    [Fact]
+    public void Closed_window_never_starts_a_new_placeholder_capture()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        evidence.Reconcile((Probe(), clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, false, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+    }
+
+    [Fact]
     public void Changed_selection_revokes_before_a_fresh_probe_and_cannot_add_back_sources()
     {
         var clock = new ProbeClock();

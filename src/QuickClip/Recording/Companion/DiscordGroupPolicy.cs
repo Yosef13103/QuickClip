@@ -2,7 +2,8 @@ namespace QuickClip.Recording.Companion;
 
 internal enum DiscordCaptureMode { Disabled, DuringCalls, WhileOpen, Manual }
 internal enum DiscordGroupStatus { Disabled, GamePriority, Waiting, Unknown, TooManyWindows, Eligible }
-internal sealed record DiscordGroupDecision(DiscordGroupStatus Status, IReadOnlyList<WindowOwner> Targets, WindowOwner? Main = null);
+internal sealed record DiscordGroupDecision(DiscordGroupStatus Status, IReadOnlyList<WindowOwner> Targets,
+    WindowOwner? Main = null, bool PlaceholderOnly = false);
 
 // Pure policy; authorization and observation are separate, and this never starts capture.
 // Preserve a stable primary window and existing pop-out order across observations.
@@ -137,7 +138,8 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     internal bool MaySave(long? saveEvidence, Func<WindowOwner, bool> stillCurrent, Func<bool> sourceLost) =>
         IsCurrent(saveEvidence) && IsCurrent(_verifiedAt) &&
         Decision is { Status: DiscordGroupStatus.Eligible } decision &&
-        decision.Targets.Count > 0 && decision.Targets.All(stillCurrent) &&
+        (decision.Targets.Count > 0 || decision.PlaceholderOnly) &&
+        decision.Targets.All(stillCurrent) &&
         !sourceLost() && IsCurrent(_verifiedAt) && IsCurrent(saveEvidence);
 
     internal void Reset(long? discardThrough = null)
@@ -182,6 +184,18 @@ internal sealed class DiscordEvidence(TimeProvider clock)
 
             next = _group.Decide(true, mode, true, false, manualRequested,
                 Activity, sample, complete, stillCurrent, options);
+            // A previously authorized Discord session can outlive its last HWND.
+            // Only a fresh complete probe confirming Discord still running may
+            // renew a placeholder-only state. Never start capture from no windows.
+            if (capturing && previous.Status == DiscordGroupStatus.Eligible &&
+                (previous.Targets.Count > 0 || previous.PlaceholderOnly) &&
+                IsCurrent(_verifiedAt) && complete && sample.Processes > 0 &&
+                sample.Targets.Length == 0 && next.Status == DiscordGroupStatus.Waiting &&
+                (options.DiscordIncludeMainWindow || options.DiscordIncludePopouts) &&
+                (mode is DiscordCaptureMode.WhileOpen ||
+                 mode == DiscordCaptureMode.Manual && manualRequested ||
+                 mode == DiscordCaptureMode.DuringCalls && Activity is ActivityState.LikelyConnected or ActivityState.Leaving))
+                next = new(DiscordGroupStatus.Eligible, [], PlaceholderOnly: true);
             if (next.Status == DiscordGroupStatus.Eligible && IsCurrent(probe.SubmittedAt))
             {
                 _verifiedAt = probe.SubmittedAt;

@@ -233,10 +233,11 @@ internal static partial class CaptureEngine
         }
     }
 
-    private static bool ValidDiscordGroup(DiscordGroupDecision group) =>
+    private static bool ValidDiscordGroup(DiscordGroupDecision group, bool allowPlaceholder = false) =>
         group.Status == DiscordGroupStatus.Eligible &&
-        group.Targets.Count >= 1 && group.Targets.Count <= (group.Main == null
-            ? DiscordGroupPolicy.MaxPopouts : DiscordGroupPolicy.MaxWindows) &&
+        ((allowPlaceholder && group.PlaceholderOnly && group.Targets.Count == 0 && group.Main == null) ||
+         (!group.PlaceholderOnly && group.Targets.Count >= 1 && group.Targets.Count <= (group.Main == null
+            ? DiscordGroupPolicy.MaxPopouts : DiscordGroupPolicy.MaxWindows))) &&
         (group.Main == null || group.Targets.Contains(group.Main.Value)) &&
         group.Targets.Select(owner => owner.Handle).Distinct().Count() == group.Targets.Count &&
         group.Targets.All(GameDetector.IsCurrent);
@@ -244,7 +245,7 @@ internal static partial class CaptureEngine
     private static GameWindow[] DiscordWindows(DiscordGroupDecision group) =>
         group.Targets.Select(owner => new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started)).ToArray();
 
-    internal static bool UpdateCompanionWindows(DiscordGroupDecision group) => ValidDiscordGroup(group) &&
+    internal static bool UpdateCompanionWindows(DiscordGroupDecision group) => ValidDiscordGroup(group, allowPlaceholder: true) &&
         qc_update_discord_group(DiscordWindows(group), group.Targets.Count, group.Main?.Handle ?? IntPtr.Zero) != 0;
 
     internal static DiscordLayout? GetDiscordLayout() =>
