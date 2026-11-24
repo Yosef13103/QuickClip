@@ -1070,15 +1070,20 @@ namespace qc
                     }
                     if (s->FixedGameWindow() || window)
                     {
-                        if (ok && !pipe.BuildWindow(*s, window, windowWidth, windowHeight, device, error))
+                        if (ok && s->FixedGameWindow() && ProbeWindowItemRefusal(window))
                         {
                             ok = false;
-                            if (s->FixedGameWindow())
-                            {
-                                s->windowCaptureUnavailable = verifySource(true);
-                                error = s->windowCaptureUnavailable ? "Windows Graphics Capture could not open the game window." :
-                                    GameWindowError(s->videoLoss);
-                            }
+                            s->windowCaptureUnavailable = verifySource(true);
+                            error = s->windowCaptureUnavailable ? "Windows Graphics Capture could not open the game window." :
+                                GameWindowError(s->videoLoss);
+                        }
+                        else if (ok && !pipe.BuildWindow(*s, window, windowWidth, windowHeight, device, error))
+                        {
+                            ok = false;
+                            // FFmpeg graph failure does not identify the stage (item, conversion, sink,
+                            // configuration). Never widen capture scope on an ambiguous failure.
+                            if (s->FixedGameWindow() && !verifySource(true))
+                                error = GameWindowError(s->videoLoss);
                         }
                     }
                     else ok = ok && pipe.Build(*s, monitor, area, device, kbps, error);

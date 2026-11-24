@@ -43,6 +43,10 @@ public sealed class CaptureSourcePolicyTests
     [InlineData("Window occluded")]
     [InlineData("Window identity changed")]
     [InlineData("Encoder failed")]
+    [InlineData("Video conversion failed")]
+    [InlineData("Graph configuration failed")]
+    [InlineData("Sink failed")]
+    [InlineData("Access denied")]
     public void Fallback_choice_does_not_widen_scope_on_source_loss_or_encoder_failure(string error)
     {
         var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.AllowDisplayFallback, () => null, backend =>

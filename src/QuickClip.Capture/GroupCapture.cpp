@@ -401,6 +401,19 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
 
 void ClearWinrtFactoryCache() noexcept { winrt::clear_factory_cache(); }
 
+bool ProbeWindowItemRefusal(HWND window) noexcept
+{
+    try {
+        auto interop = winrt::get_activation_factory<wc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        wc::GraphicsCaptureItem item{nullptr};
+        const HRESULT hr = interop->CreateForWindow(window, winrt::guid_of<wc::GraphicsCaptureItem>(), winrt::put_abi(item));
+        return WindowItemRefusal(hr);
+    } catch (...) {
+        // Activation, allocation or apartment failures are not a window refusal.
+        return false;
+    }
+}
+
 GroupCapture::GroupCapture(): impl_(std::make_unique<Impl>()) {}
 GroupCapture::~GroupCapture() = default;
 void GroupCapture::Close() { impl_.reset(); }
