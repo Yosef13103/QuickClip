@@ -326,6 +326,10 @@ public partial class MainWindow
         if (layer.InputHitTest(cancelPoint) is not DependencyObject hit ||
             hit != visual.ActionForRender && !visual.ActionForRender.IsAncestorOf(hit))
             throw new InvalidOperationException("The slow-open Cancel button did not receive hit tests.");
+        // The cover must own the keyboard, not the Gallery card beneath it.
+        await WaitUntilAsync(() => visual.ActionForRender.IsKeyboardFocused);
+        if (card.IsKeyboardFocusWithin || !visual.ActionForRender.IsKeyboardFocused)
+            throw new InvalidOperationException("The loading cover did not take keyboard focus from the Gallery.");
         await Task.Delay(TimeSpan.FromSeconds(3));
         AssertGallery();
         heartbeat.Stop();
@@ -351,14 +355,25 @@ public partial class MainWindow
         editor.SetUndoReceiptForRender();
 
         await ShowPageAsync(Gallery);
-        var cancelled = StartHold(second, FindCard(Gallery, Gallery.DraftCardForRender(second)));
+        var origin = FindCard(Gallery, Gallery.DraftCardForRender(second));
+        bool originFocused = origin?.Focus() == true && origin.IsKeyboardFocused;
+        var cancelled = StartHold(second, origin);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await WaitUntilAsync(() => _galleryOpenVisual?.FeedbackForRender == true);
         if (_galleryOpenVisual!.LoadingForRender != true || editor.PreviewVisibleForRender)
             throw new InvalidOperationException("Cancelled open did not retain safe loading presentation.");
+        await WaitUntilAsync(() => _galleryOpenVisual.ActionForRender.IsKeyboardFocused);
         Click(_galleryOpenVisual.ActionForRender);
         await cancelled;
         AssertGallery();
+        // Cancel returns keyboard focus to the card that opened it (only assertable when the
+        // scratch window could take focus; record that honestly rather than skipping silently).
+        if (originFocused)
+        {
+            if (!origin!.IsKeyboardFocused)
+                throw new InvalidOperationException("Cancelling the loading cover did not restore Gallery card focus.");
+        }
+        else timings.Add("Focus restore not asserted: the scratch window could not focus the Gallery card.");
 
         var escaped = StartHold(second);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));

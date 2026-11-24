@@ -140,7 +140,7 @@ public partial class App : Application
             Dispatcher.BeginInvoke(async () =>
             {
                 try { await window.RenderPagesAsync(render["--render=".Length..], file); }
-                catch (Exception ex) { Log.Essential(DiagnosticCategory.General, "render failed", ex); }
+                catch (Exception ex) { Log.Essential(DiagnosticCategory.General, "render failed", ex, crash: true); // crash:true adds up to six QuickClip frame names (no paths/messages) }
                 Quit();
             }, DispatcherPriority.ApplicationIdle);
             return;
