@@ -20,23 +20,34 @@ public partial class EditorView
 
     private TaskCompletionSource<bool>? _previewInitialization;
     private TaskCompletionSource<bool>? _preparedPreview;
-    private bool _galleryPreviewStaged;
+    private bool _galleryPreviewStaged, _galleryStartAtTrim;
     private (OverwriteUndo Undo, FileStamp Stamp)? _galleryUndo;
 
-    internal void BeginGalleryPreview()
+    internal void BeginGalleryPreview(bool startAtTrim = false)
     {
         _galleryPreviewStaged = true;
+        _galleryStartAtTrim = startAtTrim;
+        if (!_paused) _player?.SetProperty("pause", true);
+        _paused = true;
         if (Video.Hwnd != IntPtr.Zero) Video.Visibility = Visibility.Hidden;
         if (_undo is { } undo && _sourceStamp is { } stamp) _galleryUndo = (undo, stamp);
     }
 
-    internal void EndGalleryPreview(bool present)
+    internal void EndGalleryPreview(bool present, bool autoplay = false)
     {
-        _galleryPreviewStaged = false;
+        bool start = _galleryStartAtTrim && autoplay;
+        _galleryPreviewStaged = _galleryStartAtTrim = false;
         if (present)
         {
             RestoreGalleryUndo();
             RevealNativePreview();
+            // Only the committed, verified and visible source may start playing.
+            if (start && IsVisible && !_pagePreviewSuspended && SourceReady && _previewReady &&
+                _player?.SetProperty("pause", false) == true)
+            {
+                _paused = false;
+                PlayButton.Content = PauseGlyph;
+            }
         }
         else SuspendPagePreview();
     }
@@ -57,15 +68,24 @@ public partial class EditorView
     internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        using var init = Log.Begin(DiagnosticCategory.Editor, "Editor preview initialization");
         if (!await EnsurePreviewInitializedAsync().WaitAsync(token)) return false;
+        init?.Complete();
+        init?.Dispose();
         var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _preparedPreview = ready;
         try
         {
+            using var sourceOpen = Log.Begin(DiagnosticCategory.Editor, "Editor open source");
             await OpenAsync(path, token);
             token.ThrowIfCancellationRequested();
             if (!SourceReady || !EditorSource.MatchesLoadedPreview(CurrentFile, path)) return false;
-            return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token);
+            sourceOpen?.Complete();
+            sourceOpen?.Dispose();
+            using var frame = Log.Begin(DiagnosticCategory.Editor, "Editor await prepared first frame");
+            bool prepared = _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token);
+            if (prepared) frame?.Complete();
+            return prepared;
         }
         finally { _preparedPreview = null; }
     }
@@ -463,9 +483,9 @@ public partial class EditorView
     }
 
     private async Task<ClipDetails?> ReadMetadataAsync(string path, FileStamp stamp, CancellationToken token = default,
-        DateTimeOffset? embeddedCreationTime = null)
+        DateTimeOffset? embeddedCreationTime = null, Task<ClipDetails?>? indexed = null)
     {
-        var details = await PersonalLibrary.Current.ReadAsync(path, token);
+        var details = await (indexed ?? PersonalLibrary.Current.ReadAsync(path, token));
         var folder = _settings.ClipsFolder;
         var embedded = embeddedCreationTime ?? (SavedRecordingFolders.Paths.Equals(CurrentFile, path) ? _media?.EmbeddedCreationTime : null);
         return await Task.Run(() =>

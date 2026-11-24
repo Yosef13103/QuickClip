@@ -17,7 +17,6 @@ public partial class MainWindow
 {
     private Func<string, CancellationToken, Task>? _galleryPresentationGate;
     private TimeSpan? _galleryPresentationTimeout;
-    private bool _galleryPresentationReduceMotion;
 
     private async Task VerifyEditorDraftAsync(string dir, string? editorFile, string phase)
     {
@@ -35,6 +34,42 @@ public partial class MainWindow
         Log.Event(DiagnosticCategory.Editor, "Draft smoke waiting for Gallery");
         await WaitForAsync(() => Gallery.DraftCardForRender(editorFile) != null, "Gallery did not load the fixture.");
         Log.Event(DiagnosticCategory.Editor, "Draft smoke opening Editor");
+        // Existing deterministic presentation fixtures deliberately use paused playback.
+        AppSettings.Current.GalleryEditorAutoplay = false;
+        if (phase == "autoplay")
+        {
+            var editorUnderTest = EditorPage;
+            await OpenGalleryCardAsync(editorFile, null);
+            if (!editorUnderTest.PreviewReadyForRender || !editorUnderTest.PausedForRender)
+                throw new InvalidOperationException("Opted-out Gallery preview did not remain paused.");
+            editorUnderTest.SetTrimStartForRender(1);
+            editorUnderTest.SetTrimForRender(4);
+            editorUnderTest.SeekForRender(2);
+            await WaitForAsync(() => Math.Abs(editorUnderTest.PositionForRender - 2) < .15, "Fixture seek did not settle.");
+            if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not persist the fixture draft.");
+            AppSettings.Current.GalleryEditorAutoplay = true;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _galleryPresentationGate = async (_, token) => { entered.TrySetResult(); await release.Task.WaitAsync(token); };
+            var pending = OpenGalleryCardAsync(editorFile, null);
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                if (!editorUnderTest.PausedForRender || editorUnderTest.PreviewVisibleForRender)
+                    throw new InvalidOperationException("Staged preview played or exposed a frame.");
+                _galleryOpenVisual!.PauseWhenReadyForRender();
+            }
+            finally { release.TrySetResult(); _galleryPresentationGate = null; }
+            await pending;
+            if (!editorUnderTest.IsVisible || !editorUnderTest.PausedForRender || Math.Abs(editorUnderTest.PositionForRender - 1) > .2)
+                throw new InvalidOperationException("Pause while loading or trim start was not respected.");
+            if (!await ShowPageAsync(Gallery)) throw new InvalidOperationException("Could not leave the paused preview.");
+            await OpenGalleryCardAsync(editorFile, null);
+            await WaitForAsync(() => !editorUnderTest.PausedForRender && editorUnderTest.PositionForRender > 1.05,
+                "Autoplay did not start after verified handoff.");
+            File.WriteAllText(Path.Combine(dir, "editor-draft-autoplay.txt"), "Passed: opt-out, hidden pause, saved trim start, pause while loading, autoplay.");
+            return;
+        }
         if (phase == "init-retry")
         {
             var editorUnderTest = EditorPage;
@@ -64,9 +99,8 @@ public partial class MainWindow
             if (!Gallery.IsVisible || GalleryNav.IsChecked != true || EditorNav.IsChecked == true)
                 throw new InvalidOperationException("Gallery lost its rail selection before the preview was ready.");
             UpdateLayout();
-            if (SystemParameters.ClientAreaAnimation &&
-                _galleryOpenVisual?.PosterForRender.IsEmpty != false)
-                throw new InvalidOperationException("Gallery card transition was not attached.");
+            if (_galleryOpenVisual?.LoadingForRender != true || EditorPage.PreviewVisibleForRender)
+                throw new InvalidOperationException("Loading destination missing or native preview exposed.");
             SaveVisual(Path.Combine(dir, "gallery-opening.png"));
             await opening;
             long openMs = watch.ElapsedMilliseconds;
@@ -222,9 +256,6 @@ public partial class MainWindow
         var earlierGalleryFolder = AppSettings.Current.ClipsFolder;
 
         static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-        static bool Near(Rect first, Rect second) => !first.IsEmpty && !second.IsEmpty &&
-            Math.Abs(first.X - second.X) < 2 && Math.Abs(first.Y - second.Y) < 2 &&
-            Math.Abs(first.Width - second.Width) < 2 && Math.Abs(first.Height - second.Height) < 2;
         static async Task WaitUntilAsync(Func<bool> predicate)
         {
             for (int i = 0; i < 180 && !predicate(); i++) await Task.Delay(16);
@@ -278,22 +309,17 @@ public partial class MainWindow
             }, Dispatcher);
         var slow = StartHold(second, card);
         var visual = _galleryOpenVisual!;
-        var origin = visual.PosterForRender;
         await WaitUntilAsync(() => visual.FeedbackForRender);
         timings.Add($"Slow open: visible progress {watch.ElapsedMilliseconds} ms");
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         AssertGallery();
-        if (SystemParameters.ClientAreaAnimation)
-        {
-            await WaitUntilAsync(() => Near(visual.TargetForRender, visual.PosterForRender));
-            if (Near(origin, visual.PosterForRender))
-                throw new InvalidOperationException("The poster did not move toward the Editor preview.");
-            var target = visual.TargetForRender;
-            Width -= 140;
-            UpdateLayout();
-            await WaitUntilAsync(() => !Near(target, visual.TargetForRender) && Near(visual.TargetForRender, visual.PosterForRender));
-            timings.Add($"Poster origin {origin}, destination {target}, resized destination {visual.TargetForRender}");
-        }
+        if (!visual.LoadingForRender || editor.PreviewVisibleForRender)
+            throw new InvalidOperationException("Pending destination exposed native preview.");
+        var target = visual.LoadingBoundsForRender;
+        Width -= 140;
+        UpdateLayout();
+        await WaitUntilAsync(() => visual.LoadingForRender && visual.LoadingBoundsForRender.Width < target.Width);
+        timings.Add($"Loading destination {target}, resized destination {visual.LoadingBoundsForRender}");
         var layer = AdornerLayer.GetAdornerLayer(Pages);
         var cancelPoint = visual.ActionForRender.TranslatePoint(
             new Point(visual.ActionForRender.ActualWidth / 2, visual.ActionForRender.ActualHeight / 2), layer);
@@ -325,16 +351,14 @@ public partial class MainWindow
         editor.SetUndoReceiptForRender();
 
         await ShowPageAsync(Gallery);
-        _galleryPresentationReduceMotion = true;
         var cancelled = StartHold(second, FindCard(Gallery, Gallery.DraftCardForRender(second)));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await WaitUntilAsync(() => _galleryOpenVisual?.FeedbackForRender == true);
-        if (!_galleryOpenVisual!.PosterForRender.IsEmpty)
-            throw new InvalidOperationException("Reduced motion rendered a moving poster.");
+        if (_galleryOpenVisual!.LoadingForRender != true || editor.PreviewVisibleForRender)
+            throw new InvalidOperationException("Cancelled open did not retain safe loading presentation.");
         Click(_galleryOpenVisual.ActionForRender);
         await cancelled;
         AssertGallery();
-        _galleryPresentationReduceMotion = false;
 
         var escaped = StartHold(second);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -395,7 +419,7 @@ public partial class MainWindow
         if (_galleryOpenVisual?.RetryForRender.IsVisible != true)
             throw new InvalidOperationException("An unavailable clip did not offer retry.");
 
-        timings.Add("Passed resize, rapid A/B/A, detached-card fallback, reduced motion, Cancel, Esc, rail, minimize, source revocation, timeout/retry and missing clip.");
+        timings.Add("Passed fixed loading layout/resize, rapid A/B/A, detached-card fallback, Cancel, Esc, rail, minimize, source revocation, timeout/retry and missing clip.");
         File.WriteAllLines(Path.Combine(dir, "gallery-transition.txt"), timings);
     }
 

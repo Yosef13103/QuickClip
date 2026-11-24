@@ -25,6 +25,7 @@ internal sealed class AppSettings
     public int AudioBitrate { get; set; } = 192;
     public bool MergeAudio { get; set; }                         // no longer remembered: the editor always starts unmerged
     public bool Loop { get; set; } = !AppProfile.IsPersonal;
+    public bool GalleryEditorAutoplay { get; set; } = AppProfile.IsPersonal;
     public string? LastFolder { get; set; }
     public string? SoundFolder { get; set; }                     // where the editor last added a sound from
 

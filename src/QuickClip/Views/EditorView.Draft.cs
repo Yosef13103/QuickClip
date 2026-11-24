@@ -196,12 +196,19 @@ public partial class EditorView
         return true;
     }
 
+    private void SetGalleryPreviewStart()
+    {
+        if (!_galleryPreviewStaged || !_galleryStartAtTrim) return;
+        _timeline.SetPosition(Math.Max(0, _timeline.In));
+        UpdateTimeText();
+    }
+
     private void SetPreviewStart() => _player?.SetProperty("start",
         _timeline.Position > 0 ? Fmt.Num(_timeline.Position, "0.######") : "none");
 
     private void QueueEditDraft()
     {
-        if (_defaultEditDraft == null || _closed || _loading || _deletingMedia || _resettingDraft ||
+        if (_defaultEditDraft == null || _closed || _galleryPreviewStaged || _loading || _deletingMedia || _resettingDraft ||
             _leavingClip || _exportCts != null || !IsVisible || !SourceReady) return;
         if (_editWrite != null) _editChangedDuringWrite = true;
         _draftTimer.Stop();

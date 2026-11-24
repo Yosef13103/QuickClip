@@ -26,11 +26,11 @@ internal sealed class MpvPlayer : IDisposable
 
     /// <param name="wid">Window to render into, or zero for no embedding.</param>
     /// <param name="overrides">Options applied after the defaults (used by tests for headless playback).</param>
-    public MpvPlayer(IntPtr wid, IReadOnlyDictionary<string, string>? overrides = null)
-        : this(wid, overrides, mpv_initialize, mpv_terminate_destroy) { }
+    public MpvPlayer(IntPtr wid, IReadOnlyDictionary<string, string>? overrides = null, string? initialLetterboxColor = null)
+        : this(wid, overrides, mpv_initialize, mpv_terminate_destroy, initialLetterboxColor) { }
 
     internal MpvPlayer(IntPtr wid, IReadOnlyDictionary<string, string>? overrides,
-        Func<IntPtr, int> initialize, Action<IntPtr> destroyFailedContext)
+        Func<IntPtr, int> initialize, Action<IntPtr> destroyFailedContext, string? initialLetterboxColor = null)
     {
         _ctx = mpv_create();
         if (_ctx == IntPtr.Zero)
@@ -38,7 +38,7 @@ internal sealed class MpvPlayer : IDisposable
 
         try
         {
-            _letterboxColor = Configure(wid, overrides);
+            _letterboxColor = Configure(wid, overrides, initialLetterboxColor);
             Check(initialize(_ctx), "mpv_initialize");
 
             Observe("time-pos", MpvFormat.Double);
@@ -61,7 +61,7 @@ internal sealed class MpvPlayer : IDisposable
         }
     }
 
-    private string Configure(IntPtr wid, IReadOnlyDictionary<string, string>? overrides)
+    private string Configure(IntPtr wid, IReadOnlyDictionary<string, string>? overrides, string? initialLetterboxColor)
     {
         // mpv wants the HWND as an unsigned 32-bit value.
         if (wid != IntPtr.Zero)
@@ -88,7 +88,7 @@ internal sealed class MpvPlayer : IDisposable
         // mpv gpu-next owns the native letterbox surface, not WPF.
         // Use the palette's surface color without touching video pixels or exports.
         SetOption("border-background", "color");
-        var letterboxColor = ThemeLetterboxColor(AppSettings.Current);
+        var letterboxColor = initialLetterboxColor ?? ThemeLetterboxColor(AppSettings.Current);
         SetOption("background-color", letterboxColor);
         SetOption("demuxer-max-back-bytes", "200MiB");
         // The volume mixer shows the audio stream under these (by default "<file> - mpv").

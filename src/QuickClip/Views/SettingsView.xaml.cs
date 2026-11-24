@@ -284,6 +284,7 @@ public partial class SettingsView : UserControl
         try
         {
             var s = AppSettings.Current;
+            GalleryAutoplayCheck.IsChecked = s.GalleryEditorAutoplay;
             RecordingCheck.IsChecked = s.RecordingEnabled;
             EndpointModeCheck.IsChecked = s.UseAudioEndpoints;
             ShowEndpointMode();

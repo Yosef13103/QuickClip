@@ -16,8 +16,17 @@ public partial class SettingsView
             return;
         }
 
+        GalleryAutoplayCheck.Visibility = GalleryAutoplayHint.Visibility = Visibility.Visible;
+        GalleryAutoplayCheck.IsChecked = AppSettings.Current.GalleryEditorAutoplay;
         SizeChanged += (_, _) => UpdateSectionsWidth();
         ShowScale((AppSettings.Current.InterfaceScale ?? new()).Normalize());
+    }
+
+    private void GalleryAutoplay_Click(object sender, RoutedEventArgs e)
+    {
+        if (!AppProfile.IsPersonal || _loading) return;
+        AppSettings.Current.GalleryEditorAutoplay = GalleryAutoplayCheck.IsChecked == true;
+        AppSettings.Current.Save();
     }
 
     private void UpdateSectionsWidth()

@@ -605,6 +605,8 @@ public partial class EditorView : UserControl
             await EnsurePreviewInitializedAsync();
     }
 
+    private Task<MpvPlayer>? _previewConstruction;
+
     private Task<bool> EnsurePreviewInitializedAsync()
     {
         if (_closed) return Task.FromResult(false);
@@ -630,8 +632,27 @@ public partial class EditorView : UserControl
             }
             IReadOnlyDictionary<string, string>? options = _pagePreviewSuspended
                 ? new Dictionary<string, string> { ["force-window"] = "no" } : null;
-            _player = PreviewPlayerFactory is { } create
-                ? create(Video.Hwnd, options) : new MpvPlayer(Video.Hwnd, options);
+            IntPtr hwnd = Video.Hwnd;
+            MpvPlayer player;
+            if (PreviewPlayerFactory is { } create)
+                player = create(hwnd, options);
+            else
+            {
+                // Native construction must not block WPF painting or input.
+                // Snapshot the WPF-dependent theme before crossing threads.
+                string color = MpvPlayer.ThemeLetterboxColor(AppSettings.Current);
+                _previewConstruction = Task.Run(() => new MpvPlayer(hwnd, options, color));
+                player = await _previewConstruction;
+            }
+            if (_closed || Video.Hwnd != hwnd)
+            {
+                await Task.Run(player.Dispose);
+                attempt.TrySetResult(false);
+                return;
+            }
+            _player = player;
+            if (_pagePreviewSuspended)
+                _player.SetProperty("force-window", false);
             _previewAudio = new PreviewAudio(_player);
             _player.PropertyChanged += OnMpvProperty;
             _player.EventReceived += OnMpvEvent;
@@ -641,10 +662,11 @@ public partial class EditorView : UserControl
         {
             attempt.TrySetResult(false);
             Log.Failure(DiagnosticCategory.Editor, "mpv init failed", ex);
-            if (!_closed && !_galleryPreviewStaged)
+            if (!_closed && !_galleryPreviewStaged && !_pagePreviewSuspended)
                 ModalDialog.Show(OwnerWindow, "The video preview could not be started:\n\n" + ex.Message, "QuickClip", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+        finally { _previewConstruction = null; }
         AttachSourceEvents();
         // VideoHost.Created only completes when the host is first presented.
         // Once libmpv is initialized with that real HWND, hide the idle native
@@ -685,7 +707,11 @@ public partial class EditorView : UserControl
         if (!await TryLeaveClipAsync(closing: true)) return false;
         _draftTimer.Stop();
         _closed = true;
-        _previewInitialization?.TrySetResult(false);
+        // Keep the parent HWND alive until any unpublished native context is disposed.
+        if (_previewConstruction != null && _previewInitialization is { } initializing)
+            await initializing.Task;
+        else
+            _previewInitialization?.TrySetResult(false);
         ReleaseFullscreenOverlay();
         _fullscreenControlsTimer.Stop();
         Loaded -= OnLoaded;
@@ -854,12 +880,23 @@ public partial class EditorView : UserControl
                 stamp = checkedSource.opened;
                 if (source != EditorSourceState.Ready) throw new IOException(EditorSource.Message(source));
                 if (!_galleryPreviewStaged) Mouse.OverrideCursor = Cursors.AppStarting;
-                info = await MediaInfo.ProbeAsync(path, token);
+                // The index lookup does not depend on ffprobe output. Both
+                // tasks settle before using the verified metadata or source.
+                var mediaTask = ProbeMediaForEditorAsync(path, token);
+                var indexTask = ReadIndexForEditorAsync(path, token);
+                await Task.WhenAll(mediaTask, indexTask);
+                info = await mediaTask;
                 token.ThrowIfCancellationRequested();
-                details = await ReadMetadataAsync(path, stamp, token, info.EmbeddedCreationTime)
+                using var metadata = Log.Begin(DiagnosticCategory.Editor, "Editor metadata read");
+                details = await ReadMetadataAsync(path, stamp, token, info.EmbeddedCreationTime, indexTask)
                     ?? throw new IOException("The recording changed while opening it.");
                 token.ThrowIfCancellationRequested();
+                metadata?.Complete();
+                metadata?.Dispose();
+                using var draft = Log.Begin(DiagnosticCategory.Editor, "Editor draft read");
                 storedDraft = await ReadEditDraftAsync(path, stamp);
+                draft?.Complete();
+                draft?.Dispose();
                 token.ThrowIfCancellationRequested();
                 if (AppProfile.IsPersonal)
                 {
@@ -987,6 +1024,7 @@ public partial class EditorView : UserControl
                 ReactivateNativePreview();
                 _player.Command("stop");
                 _player.SetList("audio-files", []);
+                SetGalleryPreviewStart();
                 SetPreviewStart();
                 ConfigurePreviewAudio();
                 _player.SetProperty("pause", true);
@@ -1018,6 +1056,22 @@ public partial class EditorView : UserControl
             if (_sourceSuspended && !ClipDeletion.Current.Busy) await RefreshSourceAsync();
             await OpenPendingFileAsync();
         }
+    }
+
+    private static async Task<MediaInfo> ProbeMediaForEditorAsync(string path, CancellationToken token)
+    {
+        using var operation = Log.Begin(DiagnosticCategory.Editor, "Editor media probe");
+        var info = await MediaInfo.ProbeAsync(path, token);
+        operation?.Complete();
+        return info;
+    }
+
+    private static async Task<ClipDetails?> ReadIndexForEditorAsync(string path, CancellationToken token)
+    {
+        using var operation = Log.Begin(DiagnosticCategory.Editor, "Editor index read");
+        var details = await PersonalLibrary.Current.ReadAsync(path, token);
+        operation?.Complete();
+        return details;
     }
 
     /// <summary>Finds the video's keyframes: a trimmed clip can be copied rather than re-encoded when it starts on one.</summary>
@@ -1234,8 +1288,9 @@ public partial class EditorView : UserControl
         _player.Command("stop"); // the new track setup only fits the reloaded file
         _player.SetList("audio-files", sounds);
         ConfigurePreviewAudio();
+        SetGalleryPreviewStart();
         SetPreviewStart();
-        _player.SetProperty("pause", _paused);
+        _player.SetProperty("pause", _galleryPreviewStaged || _paused);
         _eof = false;
         LoadNativePreview(_media.Path);
     }
@@ -1374,7 +1429,7 @@ public partial class EditorView : UserControl
                 bool wasEof = _eof;
                 _eof = value is true;
                 // Loop a selection that runs to the end of the file (mpv's A-B loop can't cross EOF).
-                if (_previewReady && _eof && !wasEof && _appliedLoop.HasValue && _media != null && _timeline.Out >= _timeline.Duration - 0.05)
+                if (!_galleryPreviewStaged && _previewReady && _eof && !wasEof && _appliedLoop.HasValue && _media != null && _timeline.Out >= _timeline.Duration - 0.05)
                 {
                     Seek(_timeline.In);
                     _player?.SetProperty("pause", false);
@@ -2494,6 +2549,8 @@ public partial class EditorView : UserControl
     internal double PreviewDurationForRender => _timeline.Duration;
     internal bool SavePreviewForRender(string path) => _player?.Command("screenshot-to-file", path, "window") == true;
     internal double TrimEndForRender => _timeline.Out;
+    internal bool PausedForRender => _paused;
+    internal void SetTrimStartForRender(double start) => _timeline.SetIn(start);
     internal void SetTrimForRender(double end) => _timeline.SetOut(end);
     internal bool ViewingForRender => _viewMode;
     internal bool VerifyFullscreenLayoutForRender() =>
