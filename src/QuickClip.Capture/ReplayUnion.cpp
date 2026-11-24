@@ -13,16 +13,25 @@
 #include <string_view>
 
 extern "C" {
+#include <libavutil/intreadwrite.h>
 #include <libavutil/sha.h>
 }
 
 namespace
 {
     constexpr int MaxPackets = 1'000'000;
-    constexpr int MaxStreams = 18; // Video, the generated Full Mix and up to 16 endpoint tracks.
+    constexpr int MaxStreams = 1 + qc::PacketRing::MaxAudioStreams;
+    constexpr int AacFrameSamples = 1024;
+    constexpr int AacSampleRate = 48'000;
+    constexpr int64_t MaxHistoryUs = 2LL * AacFrameSamples * 1'000'000 / AacSampleRate + 2;
+    constexpr int MaxHistoryPacketBytes = 4096;
+    constexpr int MaxHistoryPackets = 2 * (MaxStreams - 1);
     constexpr int64_t MaxTimelineUs = 604'800'000'000;
     constexpr AVRational Microseconds{1, 1'000'000};
-    constexpr uint64_t Magic = 0x32304e554c504351ULL;
+    constexpr uint64_t LegacyMagic = 0x32304e554c504351ULL;
+    constexpr uint64_t Magic = 0x33304e554c504351ULL;
+    constexpr char SourcePacketLimit[] =
+        "The selected clips exceed the 1,000,000 source packet limit (including overlap). Select fewer or shorter clips.";
     using Cancel = int(__stdcall*)();
     using Digest = std::array<uint8_t, 32>;
 
@@ -53,9 +62,15 @@ namespace
 
     struct Proof
     {
+        struct HistoryPacket
+        {
+            Timing timing;
+            std::vector<uint8_t> payload;
+        };
         Header header{};
         std::vector<AVRational> bases;
         std::vector<Timing> packets;
+        std::vector<HistoryPacket> history;
     };
 
     template<typename T> void Read(std::ifstream& file, T* data, size_t size)
@@ -70,14 +85,16 @@ namespace
         Proof proof;
         auto& h = proof.header;
         Read(file, &h, 1);
-        Require(h.magic == Magic && h.session > 0 && h.epoch > 0 && h.startUs >= 0 &&
+        Require((h.magic == Magic || h.magic == LegacyMagic) && h.session > 0 && h.epoch > 0 && h.startUs >= 0 &&
             h.startUs <= MaxTimelineUs && h.streams > 0 && h.streams <= MaxStreams &&
             h.packets > 0,
             "Packet proof is invalid.");
-        Require(h.packets <= remaining,
-            "The selected clips exceed the 1,000,000 source packet limit (including overlap). Select fewer or shorter clips.");
-        Require(std::filesystem::file_size(name) == sizeof(Header) + h.streams * sizeof(AVRational) + h.packets * sizeof(Timing),
-            "Packet proof is incomplete.");
+        Require(h.packets <= remaining, SourcePacketLimit);
+        const auto regularSize = sizeof(Header) + h.streams * sizeof(AVRational) + h.packets * sizeof(Timing);
+        const auto fileSize = std::filesystem::file_size(name);
+        Require(fileSize >= regularSize && fileSize - regularSize <=
+            (h.magic == Magic ? sizeof(int32_t) + MaxHistoryPackets *
+                (sizeof(Timing) + sizeof(int32_t) + MaxHistoryPacketBytes) : 0), "Packet proof size is invalid.");
         remaining -= h.packets;
         proof.bases.resize(h.streams);
         proof.packets.resize(h.packets);
@@ -93,6 +110,32 @@ namespace
                 "Original packet timing or decode order is unsupported.");
             const auto time = av_rescale_q(p.pts, proof.bases[p.stream], Microseconds);
             Require(std::abs(time - p.timeUs) <= 1, "Original packet timestamps disagree.");
+        }
+        if (h.magic == Magic)
+        {
+            int32_t count;
+            Read(file, &count, 1);
+            Require(count >= 0 && count <= 2 * (h.streams - 1), "Packet proof audio history is invalid.");
+            Require(count <= remaining, SourcePacketLimit);
+            remaining -= count;
+            std::array<int, MaxStreams> seen{};
+            for (int i = 0; i < count; ++i)
+            {
+                Timing p;
+                int32_t size;
+                Read(file, &p, 1);
+                Read(file, &size, 1);
+                Require(p.stream > 0 && p.stream < h.streams && ++seen[p.stream] <= 2 &&
+                    p.timeUs >= h.startUs - MaxHistoryUs && p.timeUs < h.startUs &&
+                    p.dts == p.pts && p.pts >= -AacFrameSamples && p.pts <= MaxTimelineUs &&
+                    p.duration == AacFrameSamples && p.sequence == 0 && p.key == 1 &&
+                    av_cmp_q(proof.bases[p.stream], AVRational{1, AacSampleRate}) == 0 &&
+                    std::abs(av_rescale_q(p.pts, proof.bases[p.stream], Microseconds) - p.timeUs) <= 1 &&
+                    size > 0 && size <= MaxHistoryPacketBytes, "Packet proof audio history is invalid.");
+                auto& history = proof.history.emplace_back(Proof::HistoryPacket{p, std::vector<uint8_t>(size)});
+                Read(file, history.payload.data(), size);
+            }
+            Require(file.peek() == std::char_traits<char>::eof(), "Packet proof contains unexpected data.");
         }
         return proof;
     }
@@ -161,6 +204,11 @@ namespace
     bool HasDiscardPadding(const std::array<uint8_t, 16>& skip)
     {
         return std::any_of(skip.begin(), skip.begin() + 8, [](uint8_t byte) { return byte != 0; });
+    }
+
+    int64_t AudioDecodeStart(int64_t origin)
+    {
+        return origin - origin % AacFrameSamples - AacFrameSamples;
     }
 
     bool Compatible(const AVStream* a, const AVStream* b)
@@ -233,14 +281,17 @@ namespace
             const auto s = p->stream_index;
             Require(s >= 0 && s < static_cast<int>(next.size()) && next[s] != kept[s].end(),
                 "Combined replay contains an unexpected packet.");
+            const bool first = next[s] == kept[s].begin();
             const auto& expected = (next[s]++)->second;
             const auto base = bases[s];
             const int64_t pts = expected.timing.pts - av_rescale_q(startUs, Microseconds, base);
             const auto outputBase = media->streams[s]->time_base;
+            const auto skip = OriginalSkipSamples(p);
             Require(p->pts != AV_NOPTS_VALUE && p->dts == p->pts &&
                 av_compare_ts(pts, base, p->pts, outputBase) == 0 &&
                 (s == 0 || av_compare_ts(expected.timing.duration, base, p->duration, outputBase) == 0) &&
-                !HasDiscardPadding(OriginalSkipSamples(p)) &&
+                AV_RL32(skip.data()) == (s && first ? -pts : 0) && AV_RL32(skip.data() + 4) == 0 &&
+                !!(p->flags & AV_PKT_FLAG_DISCARD) == (s && pts + expected.timing.duration <= 0) &&
                 hasher.Hash(p) == expected.digest, "Combined replay changed encoded data or exact timing.");
             av_packet_unref(holder.packet);
             if ((++count & 255) == 0) Check(cancelled);
@@ -279,6 +330,10 @@ namespace
         Input reference(sources.front().path, "matroska");
         auto* original = reference.format;
         Require(original->nb_streams == bases.size(), "The original stream layout changed.");
+        Require(bases.size() == 1 || destination, "AAC history must be packed with a playback edit.");
+        for (const auto& source : sources)
+            Require(bases.size() == 1 || source.proof.header.magic == Magic,
+                "An original replay lacks verified AAC decoder history. The clips remain separate.");
         Output output;
         if (destination)
         {
@@ -290,6 +345,8 @@ namespace
                 auto* b = avformat_new_stream(output.format, nullptr);
                 Require(b && avcodec_parameters_copy(b->codecpar, a->codecpar) >= 0, "Could not copy replay stream parameters.");
                 b->codecpar->codec_tag = 0;
+                if (s > 0 && b->codecpar->codec_id == AV_CODEC_ID_AAC)
+                    b->codecpar->frame_size = AacFrameSamples;
                 b->time_base = bases[s];
                 b->avg_frame_rate = a->avg_frame_rate;
                 b->disposition = a->disposition;
@@ -304,6 +361,10 @@ namespace
             }
             AVDictionary* options = nullptr;
             av_dict_set_int(&options, "movie_timescale", scale, 0);
+            // Negative audio timestamps are decoder pre-roll. The edit list
+            // presents sample zero with the first video frame.
+            output.format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+            av_dict_set_int(&options, "use_editlist", 1, 0);
             int ret = avio_open(&output.format->pb, qc::Narrow(destination).c_str(), AVIO_FLAG_WRITE);
             if (ret >= 0) ret = avformat_write_header(output.format, &options);
             av_dict_free(&options);
@@ -311,8 +372,53 @@ namespace
         }
 
         std::vector<std::map<int64_t, KeptPacket>> kept(bases.size());
+        std::vector<int64_t> origins;
+        for (auto base : bases) origins.push_back(av_rescale_q(startUs, Microseconds, base));
         Hasher hasher;
         Packet holder;
+        auto keep = [&](AVPacket* p, const Timing& timing, AVRational savedBase)
+        {
+            const int s = timing.stream;
+            const auto base = bases[s];
+            const auto origin = origins[s];
+            const auto firstPts = s == 0 ? origin : AudioDecodeStart(origin);
+            if (timing.pts < firstPts || timing.timeUs > toUs) return;
+            const auto digest = hasher.Hash(p);
+            auto& stream = kept[s];
+            const auto found = stream.find(timing.dts);
+            if (found != stream.end())
+            {
+                Require(SameTiming(found->second.timing, timing) && found->second.digest == digest,
+                    "Encoded packets in the overlap disagree.");
+                return;
+            }
+            Require(stream.empty() || stream.rbegin()->first < timing.dts, "Original coverage is out of order.");
+            if (stream.empty())
+                Require(s == 0 ? timing.key && timing.timeUs == startUs : timing.pts == firstPts,
+                    "An original stream lacks decoder history at the selected start.");
+            else
+            {
+                const auto& previous = stream.rbegin()->second.timing;
+                Require(s == 0 ? timing.sequence == previous.sequence + 1 &&
+                    timing.timeUs - previous.timeUs <= 250'000 :
+                    timing.dts - previous.dts == previous.duration,
+                    "A stream has missing original packet or audio sample coverage.");
+            }
+            Require((s == 0 || timing.duration == AacFrameSamples) && !HasDiscardPadding(timing.skipSamples),
+                "Original AAC frame length or discard padding cannot be joined safely.");
+            stream.emplace_hint(stream.end(), timing.dts, KeptPacket{ timing, digest });
+            if (!output.format) return;
+            // Matroska demux padding can differ by snapshot. Apply only the
+            // final MP4 edit to the sample boundaries from capture.
+            av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
+            p->pts = timing.pts - origin;
+            p->dts = timing.dts - origin;
+            p->duration = timing.duration > 0 ? timing.duration : av_rescale_q(p->duration, savedBase, base);
+            p->pos = -1;
+            p->stream_index = s;
+            av_packet_rescale_ts(p, base, output.format->streams[s]->time_base);
+            Require(av_interleaved_write_frame(output.format, p) >= 0, "Replay packet muxing failed.");
+        };
         for (const auto& source : sources)
         {
             Check(cancelled);
@@ -328,8 +434,20 @@ namespace
                 auto* b = input.format->streams[s];
                 Require(av_cmp_q(proof.bases[s], bases[s]) == 0 && av_cmp_q(a->time_base, b->time_base) == 0 &&
                     a->disposition == b->disposition && TrackTitle(a) == TrackTitle(b) && Compatible(a, b) &&
-                    (s == 0 ? a->codecpar->codec_type == AVMEDIA_TYPE_VIDEO : a->codecpar->codec_id == AV_CODEC_ID_AAC),
+                    (s == 0 ? a->codecpar->codec_type == AVMEDIA_TYPE_VIDEO :
+                        a->codecpar->codec_id == AV_CODEC_ID_AAC && a->codecpar->sample_rate == AacSampleRate &&
+                        av_cmp_q(bases[s], AVRational{1, AacSampleRate}) == 0 &&
+                        a->codecpar->extradata_size >= 2 && (a->codecpar->extradata[0] >> 3) == 2),
                     "Replay stream configuration, original timebase or track identity changed.");
+            }
+            for (const auto& history : proof.history)
+            {
+                auto* p = holder.packet;
+                Require(av_new_packet(p, static_cast<int>(history.payload.size())) >= 0, "Could not read AAC decoder history.");
+                memcpy(p->data, history.payload.data(), history.payload.size());
+                p->flags = AV_PKT_FLAG_KEY;
+                keep(p, history.timing, bases[history.timing.stream]);
+                av_packet_unref(p);
             }
             int read, visited = 0;
             while ((read = av_read_frame(input.format, holder.packet)) >= 0)
@@ -348,56 +466,7 @@ namespace
                     !av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, &sideSize) &&
                     !av_packet_get_side_data(p, AV_PKT_DATA_PARAM_CHANGE, &sideSize),
                     "Original muxed packets disagree with capture timing.");
-                if (timing.timeUs >= startUs && timing.timeUs <= toUs)
-                {
-                    const auto digest = hasher.Hash(p);
-                    auto& stream = kept[s];
-                    const auto found = stream.find(timing.dts);
-                    if (found != stream.end())
-                        Require(SameTiming(found->second.timing, timing) && found->second.digest == digest,
-                            "Encoded packets in the overlap disagree.");
-                    else
-                    {
-                        Require(stream.empty() || stream.rbegin()->first < timing.dts,
-                            "Original coverage is out of order.");
-                        if (stream.empty())
-                        {
-                            if (s == 0)
-                                Require(timing.key && timing.timeUs == startUs,
-                                    "A stream cannot be decoded from the selected start.");
-                            else
-                                // The snapshot omits audio packets that begin before its video keyframe.
-                                // A later first AAC packet leaves samples missing at the selected start.
-                                Require(timing.duration > 0 && timing.pts == av_rescale_q(startUs, Microseconds, base),
-                                    "The video keyframe does not have an aligned AAC start for a lossless combination.");
-                        }
-                        else
-                        {
-                            const auto& previous = stream.rbegin()->second.timing;
-                            Require(s == 0 ? timing.sequence == previous.sequence + 1 &&
-                                timing.timeUs - previous.timeUs <= 250'000 :
-                                previous.duration > 0 && timing.dts - previous.dts == previous.duration,
-                                "A stream has missing original packet or audio sample coverage.");
-                        }
-                        stream.emplace_hint(stream.end(), timing.dts, KeptPacket{ timing, digest });
-                        Require(!HasDiscardPadding(timing.skipSamples),
-                            "Discard padding in the original encoded timeline cannot be joined safely.");
-                        if (output.format)
-                        {
-                            // Source-specific Matroska demux padding can differ
-                            // across overlapping snapshots. Use captured encoder
-                            // sample boundaries, never their per-file trim.
-                            av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
-                            const auto origin = av_rescale_q(startUs, Microseconds, base);
-                            p->pts = timing.pts - origin;
-                            p->dts = timing.dts - origin;
-                            p->duration = timing.duration > 0 ? timing.duration : av_rescale_q(p->duration, savedBase, base);
-                            p->pos = -1;
-                            av_packet_rescale_ts(p, base, output.format->streams[s]->time_base);
-                            Require(av_interleaved_write_frame(output.format, p) >= 0, "Replay packet muxing failed.");
-                        }
-                    }
-                }
+                keep(p, timing, savedBase);
                 av_packet_unref(holder.packet);
                 if ((++visited & 255) == 0) Check(cancelled);
             }
@@ -425,20 +494,33 @@ namespace
 }
 
 void qc::WriteReplayUnionProof(const wchar_t* path, int64_t session, int64_t epoch,
-    int64_t startUs, const std::vector<PacketRing::Entry>& packets, const std::vector<AVRational>& bases) noexcept
+    int64_t startUs, const std::vector<PacketRing::Entry>& packets, const std::vector<AVRational>& bases,
+    const ReplayUnionAudioHistory& history) noexcept
 {
     if (packets.empty() || packets.size() > MaxPackets || bases.empty() || bases.size() > MaxStreams) return;
     try
     {
         std::vector<Timing> timing;
         timing.reserve(packets.size());
+        const auto describe = [](const PacketRing::Entry& e) {
+            return Timing{e.timeUs, e.sequence, e.packet->pts, e.packet->dts, e.packet->duration,
+                e.stream, e.key, OriginalSkipSamples(e.packet)};
+        };
         for (const auto& e : packets)
         {
             if (!e.packet || e.stream < 0 || e.stream >= static_cast<int>(bases.size()) ||
                 (e.stream == 0 && e.source != epoch)) return;
-            timing.push_back({ e.timeUs, e.sequence, e.packet->pts, e.packet->dts, e.packet->duration,
-                e.stream, e.key, OriginalSkipSamples(e.packet) });
+            timing.push_back(describe(e));
         }
+        std::array<const PacketRing::Entry*, MaxHistoryPackets> retained{};
+        int32_t count = 0;
+        for (const auto& track : history.entries)
+            for (const auto& entry : track)
+                if (entry.packet && entry.stream < static_cast<int>(bases.size()) &&
+                    entry.timeUs >= startUs - MaxHistoryUs && entry.packet->duration == AacFrameSamples &&
+                    entry.packet->size > 0 && entry.packet->size <= MaxHistoryPacketBytes)
+                    retained[count++] = &entry;
+        if (packets.size() + count > MaxPackets) return;
         const Header header{ Magic, session, epoch, startUs, static_cast<int32_t>(bases.size()), static_cast<int32_t>(packets.size()) };
         const auto file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return;
@@ -447,8 +529,15 @@ void qc::WriteReplayUnionProof(const wchar_t* path, int64_t session, int64_t epo
             return WriteFile(file, bytes, static_cast<DWORD>(size), &written, nullptr) && written == size;
         };
         // Incomplete writes are rejected by the size check when the proof is read.
-        if (write(&header, sizeof header) && write(bases.data(), bases.size() * sizeof(AVRational)))
-            write(timing.data(), timing.size() * sizeof(Timing));
+        if (write(&header, sizeof header) && write(bases.data(), bases.size() * sizeof(AVRational)) &&
+            write(timing.data(), timing.size() * sizeof(Timing)) && write(&count, sizeof count))
+            for (int i = 0; i < count; ++i)
+            {
+                const auto& entry = *retained[i];
+                const auto p = describe(entry);
+                const int32_t size = entry.packet->size;
+                if (!write(&p, sizeof p) || !write(&size, sizeof size) || !write(entry.packet->data, size)) break;
+            }
         CloseHandle(file);
     }
     catch (...) { /* Proof is optional; the independent replay save still succeeds. */ }
@@ -470,9 +559,10 @@ extern "C" __declspec(dllexport) int qc_combine_shared_replay(
 
 // Generated-media fixture. Exercise the same PacketRing snapshot, Matroska
 // timestamp rebase and proof writer without initializing any acquisition.
-extern "C" __declspec(dllexport) int qc_test_write_replay_slice(const wchar_t* reference, const wchar_t* destination,
+// AAC masters use the capture encoder's LC profile with PNS disabled.
+static int WriteGeneratedReplaySlice(const wchar_t* reference, const wchar_t* destination,
     const wchar_t* proofPath, int64_t fromUs, int64_t toUs, int64_t epoch, int64_t* startUs, int64_t* endUs,
-    wchar_t* error, int errorLength)
+    wchar_t* error, int errorLength, int64_t switchUs)
 {
     try
     {
@@ -488,15 +578,21 @@ extern "C" __declspec(dllexport) int qc_test_write_replay_slice(const wchar_t* r
         {
             auto* p = holder.packet;
             Require(++count < MaxPackets && p->pts != AV_NOPTS_VALUE, "Fixture packet limit exceeded.");
+            // A continuous MP4 master has a startup edit. Capture receives
+            // those same encoder packets before any container adds the edit.
+            if (p->stream_index > 0 && p->pts == -AacFrameSamples)
+                av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
             int64_t time = av_rescale_q_rnd(p->pts, in->streams[p->stream_index]->time_base, Microseconds, AV_ROUND_DOWN);
             auto* copy = av_packet_clone(p);
             if (!copy) throw std::bad_alloc();
-            ring.Push(copy, p->stream_index, time, (p->flags & AV_PKT_FLAG_KEY) != 0, p->stream_index == 0 ? epoch : 0);
+            const auto videoEpoch = switchUs >= 0 && time < switchUs ? epoch - 1 : epoch;
+            ring.Push(copy, p->stream_index, time, (p->flags & AV_PKT_FLAG_KEY) != 0, p->stream_index == 0 ? videoEpoch : 0);
             av_packet_unref(p);
         }
         Require(ret == AVERROR_EOF, "Fixture media could not be read.");
         QcReplaySpan span{};
-        auto entries = ring.Snapshot(fromUs, toUs, *startUs, &span);
+        qc::ReplayUnionAudioHistory history;
+        auto entries = ring.Snapshot(fromUs, toUs, *startUs, &span, nullptr, 0, 0, nullptr, epoch, &history.entries);
         struct Cleanup
         {
             std::vector<qc::PacketRing::Entry>& entries;
@@ -524,7 +620,7 @@ extern "C" __declspec(dllexport) int qc_test_write_replay_slice(const wchar_t* r
         }
         Require(avio_open(&output.format->pb, qc::Narrow(destination).c_str(), AVIO_FLAG_WRITE) >= 0 &&
             avformat_write_header(output.format, nullptr) >= 0, "Could not open fixture Matroska.");
-        qc::WriteReplayUnionProof(proofPath, 123, epoch, *startUs, entries, bases);
+        qc::WriteReplayUnionProof(proofPath, 123, epoch, *startUs, entries, bases, history);
         for (const auto& entry : entries)
         {
             auto* p = entry.packet;
@@ -545,4 +641,20 @@ extern "C" __declspec(dllexport) int qc_test_write_replay_slice(const wchar_t* r
         if (error && errorLength > 0) wcsncpy_s(error, errorLength, qc::Widen(ex.what()).c_str(), _TRUNCATE);
         return 0;
     }
+}
+
+extern "C" __declspec(dllexport) int qc_test_write_replay_slice(const wchar_t* reference, const wchar_t* destination,
+    const wchar_t* proofPath, int64_t fromUs, int64_t toUs, int64_t epoch, int64_t* startUs, int64_t* endUs,
+    wchar_t* error, int errorLength)
+{
+    return WriteGeneratedReplaySlice(reference, destination, proofPath, fromUs, toUs, epoch,
+        startUs, endUs, error, errorLength, -1);
+}
+
+extern "C" __declspec(dllexport) int qc_test_write_replay_slice_after_switch(const wchar_t* reference, const wchar_t* destination,
+    const wchar_t* proofPath, int64_t fromUs, int64_t toUs, int64_t epoch, int64_t* startUs, int64_t* endUs,
+    wchar_t* error, int errorLength, int64_t switchUs)
+{
+    return WriteGeneratedReplaySlice(reference, destination, proofPath, fromUs, toUs, epoch,
+        startUs, endUs, error, errorLength, switchUs);
 }

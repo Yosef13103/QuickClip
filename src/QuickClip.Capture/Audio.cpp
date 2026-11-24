@@ -15,6 +15,7 @@
 
 extern "C" {
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
 #include <libavutil/tx.h>
 #include <libswresample/swresample.h>
 }
@@ -1027,16 +1028,21 @@ namespace qc
 
     bool AudioEncoder::Open(int bitrateKbps, std::string& error)
     {
-        const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        const AVCodec* codec = avcodec_find_encoder_by_name("aac");
         if (!codec) { error = "AAC encoder not available"; return false; }
         ctx_ = avcodec_alloc_context3(codec);
+        if (!ctx_) { error = "Could not allocate the AAC encoder"; return false; }
         ctx_->sample_fmt = AV_SAMPLE_FMT_FLTP;
         ctx_->sample_rate = SampleRate;
         av_channel_layout_default(&ctx_->ch_layout, Channels);
         ctx_->bit_rate = static_cast<int64_t>(bitrateKbps) * 1000;
         ctx_->time_base = AVRational{ 1, SampleRate };
         ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        int ret = avcodec_open2(ctx_, codec, nullptr);
+        ctx_->profile = AV_PROFILE_AAC_LOW;
+        // PNS carries decoder random state across packets. LC without PNS
+        // lets a replay start with bounded overlap-add history.
+        int ret = av_opt_set_int(ctx_->priv_data, "aac_pns", 0, 0);
+        if (ret >= 0) ret = avcodec_open2(ctx_, codec, nullptr);
         if (ret < 0) { error = "Opening the AAC encoder failed: " + AvError(ret); return false; }
 
         frame_ = av_frame_alloc();

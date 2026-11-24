@@ -73,7 +73,8 @@ internal partial class ReplayOverlapWindow : Window
             if (selected.Any(clip => _invalidated.Contains(clip.Media.Path)))
                 throw new InvalidDataException("A selected clip was removed. Select the available clips or search again.");
             Selection = ReplayOverlap.Select(selected, cap);
-            SelectionSummary.Text = $"Combined duration  {Fmt.CompactDuration((Selection.LastUs - Selection.FirstUs) / 1_000_000d)} · {Selection.Clips.Length} clips";
+            SelectionSummary.Text = $"Combined duration  {Fmt.CompactDuration((Selection.LastUs - Selection.FirstUs) / 1_000_000d)}" +
+                $" · {Selection.Clips.Length} clips · {Selection.SourcePackets:N0} / {ReplayOverlap.MaxSourcePackets:N0} source packets";
             CombineButton.IsEnabled = true;
         }
         catch (InvalidDataException ex) { SelectionSummary.Text = ex.Message; }

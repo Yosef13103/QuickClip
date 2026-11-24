@@ -66,7 +66,8 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             // Only open the packet proofs for clips in an actual interval component.
             var possible = ReplayOverlap.Find(candidates).SelectMany(group => group.Clips).ToArray();
             var sealedSelections = catalog.VerifyUnionSelections(possible.Select(clip => clip.Manifest).ToArray(), token);
-            return ReplayOverlap.Find(possible.Where(clip => sealedSelections.ContainsKey(clip.Manifest)));
+            return ReplayOverlap.Find(possible.Where(clip => sealedSelections.ContainsKey(clip.Manifest))
+                .Select(clip => clip with { PacketSources = sealedSelections[clip.Manifest] }));
         }, token).ConfigureAwait(false);
     }
 
@@ -115,6 +116,8 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             var packetSources = allSources.DistinctBy(source => source.Source.Id).ToArray();
             if (packetSources.Length > SharedReplayManifest.MaxSlices)
                 throw new SharedTimelinePlanner.SliceLimitException();
+            if (ReplayOverlap.CountSourcePackets(packetSources) > ReplayOverlap.MaxSourcePackets)
+                throw new ExportException(ReplayOverlap.SourcePacketLimitMessage);
 
             var media = packetSources.Select(source => source.Source.Media).ToArray();
             var proofs = packetSources.Select(source => source.Proof).ToArray();
@@ -142,7 +145,7 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             string? staging = null;
             try
             {
-                if (media.Length > 1)
+                if (media.Length > 1 || packetSources[0].HasAudio)
                 {
                     (checkFreeSpace ?? MediaProcessing.CheckFreeSpace)(sourceDirectory, media.Sum(source => source.Stamp.Bytes));
                     staging = ClipNaming.ReserveStagingPath(stablePool, ".mp4");

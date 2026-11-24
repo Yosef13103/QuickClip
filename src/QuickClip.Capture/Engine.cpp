@@ -49,7 +49,11 @@ namespace qc
                 sourceFirstKeyUs_ = -1;
             }
             // Keep the epoch boundary even after its first keyframe ages out.
-            if (key && sourceFirstKeyUs_ < 0) sourceFirstKeyUs_ = timeUs;
+            if (key && sourceFirstKeyUs_ < 0)
+            {
+                sourceFirstKeyUs_ = timeUs;
+                sourceFirstKeyStartsSession_ = sequence_ == 1;
+            }
         }
         // Keep a little more than the window so a keyframe at or before its start is always there.
         int64_t cutoff = newestVideoUs_ - windowUs_ - 2000000;
@@ -83,7 +87,7 @@ namespace qc
 
     std::vector<PacketRing::Entry> PacketRing::Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
         QcReplaySpan* span, QcReplayAnchor* anchors, int count, int64_t boundedFrameUs,
-        bool* shortenedAtSessionStart, int64_t requiredSource)
+        bool* shortenedAtSessionStart, int64_t requiredSource, AudioHistory* audioHistory)
     {
         std::lock_guard guard(lock_);
         if (requiredSource && (requiredSource != latestSource_ || sourceFirstKeyUs_ < 0)) return {};
@@ -117,9 +121,11 @@ namespace qc
             return entry.stream == 0 && entry.timeUs >= start && entry.timeUs <= toUs && entry.source != requiredSource;
         })) return {};
         std::map<int64_t, int64_t> offsets;
+        AudioHistory retained{};
         for (int i = 0; i < count; ++i) offsets.emplace(anchors[i].sequence, -1);
         if (span) *span = { start, start, latest - firstKey, -1, 0, 0 };
         for (const auto& e : entries_)
+        {
             if (e.timeUs >= start && e.timeUs <= toUs)
             {
                 result.push_back({ av_packet_clone(e.packet), e.stream, e.timeUs, e.key, e.sequence, e.source });
@@ -132,6 +138,23 @@ namespace qc
                 }
                 if (auto offset = offsets.find(e.sequence); offset != offsets.end()) offset->second = e.timeUs - start;
             }
+            else if (audioHistory && e.timeUs < start && e.stream > 0 && e.stream <= MaxAudioStreams &&
+                (sourceFirstKeyStartsSession_ || e.timeUs >= sourceFirstKeyUs_))
+            {
+                auto& history = retained[e.stream - 1];
+                // Capture submits each audio stream in encoder order.
+                history[0] = history[1];
+                history[1] = e;
+            }
+        }
+        if (audioHistory)
+            for (size_t s = 0; s < retained.size(); ++s)
+                for (size_t i = 0; i < retained[s].size(); ++i)
+                {
+                    auto e = retained[s][i];
+                    if (e.packet) e.packet = av_packet_clone(e.packet);
+                    (*audioHistory)[s][i] = e;
+                }
         for (int i = 0; i < count; ++i) anchors[i].offsetUs = offsets.at(anchors[i].sequence);
         return result;
     }
@@ -186,6 +209,7 @@ namespace qc
         newestVideoUs_ = -1;
         latestSource_ = 0;
         sourceFirstKeyUs_ = -1;
+        sourceFirstKeyStartsSession_ = false;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1801,6 +1825,7 @@ namespace qc
         }
         int64_t startUs = 0;
         std::vector<PacketRing::Entry> entries;
+        ReplayUnionAudioHistory history;
         std::shared_ptr<StreamInfo> video;
         {
             // A size change clears the ring under the same lock. Snapshot matching stream parameters and packets.
@@ -1814,7 +1839,7 @@ namespace qc
                     // correct decode/seek of the exact logical slice. Ordinary
                     // bounded Replay requests still begin at the next keyframe.
                     bounded && (requestedFromUs < 0 || roundStartForward) ? 1'000'000 / shared_->fps : 0,
-                    shortenedAtSessionStart, requiredSource);
+                    shortenedAtSessionStart, requiredSource, packetProof && requiredSource > 0 ? &history.entries : nullptr);
         }
         if (entries.empty())
         {
@@ -1880,7 +1905,7 @@ namespace qc
         av_dict_free(&options);
 
         if (ret >= 0 && packetProof && matroska && requiredSource > 0)
-            WriteReplayUnionProof(packetProof, shared_->replaySession, requiredSource, startUs, entries, sourceBase);
+            WriteReplayUnionProof(packetProof, shared_->replaySession, requiredSource, startUs, entries, sourceBase, history);
 
         for (auto& e : entries)
         {

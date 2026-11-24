@@ -49,6 +49,26 @@ public sealed class ReplayOverlapTests
         Assert.Equal(300_000_000, ReplayOverlap.Select(clips.Skip(113), 600).LastUs);
     }
 
+    [Fact]
+    public void Selection_counts_overlap_in_distinct_sources_but_counts_shared_files_once()
+    {
+        var session = Guid.NewGuid();
+        // 600 seconds at 60 fps and 17 AAC tracks, plus one pre-roll packet per track.
+        const int sourcePackets = 600 * 60 + 17 * (600 * 48_000 / 1024 + 1);
+        var a = Clip(session, 1, 0, 600);
+        var b = Clip(session, 1, 300, 900);
+        var first = Source(a);
+        a = a with { PacketSources = [first] };
+        b = b with { PacketSources = [Source(b)] };
+        var error = Assert.Throws<InvalidDataException>(() => ReplayOverlap.Select([a, b], 3600));
+        Assert.Equal(ReplayOverlap.SourcePacketLimitMessage, error.Message);
+        Assert.Equal(sourcePackets, ReplayOverlap.Select([a, b with { PacketSources = [first] }], 3600).SourcePackets);
+
+        ReplaySegmentCatalog.PacketSource Source(ReplayOverlap.Candidate clip) =>
+            new(new(clip.Manifest.Id, session, clip.Manifest.FirstUs, clip.Manifest.LastUs, 1, 1, 96, 64, clip.Media),
+                clip.Media, sourcePackets, true);
+    }
+
     private static ReplayOverlap.Candidate Clip(Guid session, long epoch, long start, long end)
     {
         var details = new ClipDetails(DateTimeOffset.UnixEpoch, "Fixture") { IndexId = Guid.NewGuid() };

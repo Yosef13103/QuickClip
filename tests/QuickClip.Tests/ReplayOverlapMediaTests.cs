@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
 using QuickClip.Gallery;
 using QuickClip.Library;
 using QuickClip.Media;
@@ -85,13 +87,12 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.True(File.Exists(combined.Path) && File.Exists(packed));
         Assert.False(await index.UndoReplayUnionAsync(settings, default));
 
-        // Two saves with coverage in the same physical source use zero-copy playback.
+        // A single physical AAC source still needs its saved decoder history.
         var oneSource = Assert.Single(await service.FindAsync([a.Path, contained.Path], default));
         await service.CombineAsync(oneSource, settings, 600, default);
         var sharedResult = (await index.ReadGalleryAsync(rootId, null))
             .Single(row => SharedReplayManifest.IsCombinedPath(row.Path));
-        Assert.Equal(a.Manifest.VerifiedPaths(root).Single(),
-            SharedReplayManifest.Read(sharedResult.Path).VerifiedPaths(root).Single());
+        Assert.EndsWith(".mp4", SharedReplayManifest.Read(sharedResult.Path).VerifiedPaths(root).Single());
         Assert.True(await index.UndoReplayUnionAsync(settings, default));
 
         // Failure after file publication rolls back the catalog. Reindex must
@@ -123,25 +124,59 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.False(next.Manifest.IsCombined);
     }
 
-    [Fact]
-    public async Task Keyframe_inside_an_AAC_packet_is_rejected_before_a_lossy_union_can_publish()
+    [Theory]
+    [InlineData(48, 1_600_000, 3_200_000, 4_800_000, 6_400_000)]
+    [InlineData(48, 3_200_000, 4_800_000, 6_400_000, 8_000_000)]
+    [InlineData(30, 1_000_000, 2_000_000, 3_000_000, 4_000_000)]
+    [InlineData(30, 2_000_000, 3_000_000, 4_000_000, 5_000_000)]
+    [InlineData(31, 1_033_333, 2_066_666, 3_100_000, 4_133_333)]
+    public async Task Mid_session_union_matches_uninterrupted_decode(int gop, long start, long secondStart, long firstEnd, long end)
     {
-        var (master, _) = await GenerateAsync("unaligned-aac", audio: true);
-        string reference = media.Out("unaligned-first-128.pcm");
-        // 48,000 is inside the packet starting at 47,104. The next packet
-        // starts at 48,128. Decode those leading samples from the continuous source.
-        await MediaFixture.Run(["-i", master, "-map", "0:a:0", "-af", "atrim=start_sample=48000:end_sample=48128",
-            "-c:a", "pcm_s32le", "-f", "s32le", reference]);
-        Assert.Equal(128 * sizeof(int), new FileInfo(reference).Length);
-        Assert.Contains(await File.ReadAllBytesAsync(reference), sample => sample != 0);
+        string name = $"mid-{start}";
+        var (master, _) = await GenerateAsync(name, audio: true, gop: gop, stereoNoise: true);
+        string[] clips = [media.Out($"{name}-first.mkv"), media.Out($"{name}-second.mkv")];
+        Assert.Equal((start, firstEnd), Snapshot(master, clips[0], start, firstEnd));
+        Assert.Equal((secondStart, end), Snapshot(master, clips[1], secondStart, end));
+        string[] proofs = clips.Select(SharedReplayStore.ProofPath).ToArray();
+        var originals = clips.Concat(proofs).Select(MediaSource.Capture).ToArray();
+        var originalHashes = originals.Select(original => SHA256.HashData(File.ReadAllBytes(original.Path))).ToArray();
+        string output = media.Out($"{name}-union.mp4");
+        Assert.Equal(start, ReplayOverlapService.VerifyOrPack(clips, proofs, 17, start, end, output, default));
+        await MatchDecodedAsync(master, output, end, start, channels: 2);
+        await MatchPacketsAsync(master, output, start, end);
 
-        string[] clips = [media.Out("unaligned-a.mkv"), media.Out("unaligned-b.mkv")];
-        Snapshot(master, clips[0], 1_000_000, 3_000_000);
-        Snapshot(master, clips[1], 2_000_000, 4_000_000);
-        var error = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack(clips,
-            clips.Select(SharedReplayStore.ProofPath).ToArray(), 17, 1_000_000, 4_000_000,
-            media.Out("unaligned-union.mp4"), default));
-        Assert.Contains("aligned AAC start", error.Message);
+        string switched = media.Out($"{name}-switch.mkv");
+        Snapshot(master, switched, secondStart, end, epoch: 18);
+        var error = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack([clips[0], switched],
+            [proofs[0], SharedReplayStore.ProofPath(switched)], 17, start, end, media.Out("mid-rejected.mp4"), default));
+        Assert.Contains("source changed", error.Message);
+        for (int i = 0; i < originals.Length; i++)
+        {
+            originals[i].Verify();
+            Assert.Equal(originalHashes[i], SHA256.HashData(await File.ReadAllBytesAsync(originals[i].Path)));
+        }
+    }
+
+    [Fact]
+    public async Task Decoder_history_stays_inside_the_active_source_after_a_switch()
+    {
+        var (master, _) = await GenerateAsync("source-handoff", audio: true);
+        var first = media.Out("handoff-first.mkv");
+        var next = media.Out("handoff-next.mkv");
+        const long switchUs = 2_000_000;
+        Snapshot(master, first, switchUs, 4_000_000, switchUs: switchUs);
+        Snapshot(master, next, 3_000_000, 5_000_000, switchUs: switchUs);
+        var proofs = new[] { first, next }.Select(SharedReplayStore.ProofPath).ToArray();
+        var error = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack([first, next], proofs,
+            17, switchUs, 5_000_000, media.Out("handoff-rejected.mp4"), default));
+        Assert.Contains("lacks decoder history", error.Message);
+
+        var later = media.Out("handoff-later.mkv");
+        Snapshot(master, later, 4_000_000, 6_000_000, switchUs: switchUs);
+        string output = media.Out("handoff-joined.mp4");
+        Assert.Equal(3_000_000, ReplayOverlapService.VerifyOrPack([next, later],
+            [proofs[1], SharedReplayStore.ProofPath(later)], 17, 3_000_000, 6_000_000, output, default));
+        await MatchDecodedAsync(master, output, 6_000_000, 3_000_000);
     }
 
     [Theory]
@@ -219,7 +254,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     }
 
     private async Task<(string Path, long LastVideoUs)> GenerateAsync(string name, bool audio,
-        string videoProfile = "high", int audioTracks = 4)
+        string videoProfile = "high", int audioTracks = 4, int gop = 30, bool stereoNoise = false)
     {
         string master = media.Out(name + ".mp4");
         var args = new List<string> { "-f", "lavfi", "-i", audio ?
@@ -228,38 +263,60 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
             ["QuickClip Full Mix", .. Enumerable.Range(1, audioTracks - 1).Select(i => $"Endpoint {i}")];
         if (audio)
             for (int i = 0; i < roles.Length; i++)
-                args.AddRange(["-f", "lavfi", "-i", $"sine=frequency={439 + 247 * i}:sample_rate=48000:duration=9"]);
+                args.AddRange(["-f", "lavfi", "-i", stereoNoise ?
+                    $"anoisesrc=color=pink:sample_rate=48000:duration=9:seed={31 + i * 13}" :
+                    $"sine=frequency={439 + 247 * i}:sample_rate=48000:duration=9"]);
         args.AddRange(["-map", "0:v"]);
         if (audio)
             for (int i = 0; i < roles.Length; i++)
                 args.AddRange(["-map", $"{i + 1}:a", $"-metadata:s:a:{i}", $"handler_name={roles[i]}"]);
-        // Keep the AAC encoder's first packet at PTS zero, as on a capture clock.
-        if (audio) args.AddRange(["-af", "asetpts=PTS+1024"]);
-        args.AddRange(["-c:v", "libx264", "-profile:v", videoProfile, "-g", audio ? "30" : "10", "-sc_threshold", "0", "-bf", "0",
-            "-threads", "2", "-video_track_timescale", audio ? "30" : "10", "-c:a", "aac", master]);
+        if (stereoNoise) args.AddRange(["-af", "pan=stereo|c0=c0|c1=0.75*c0"]);
+        if (audio) args.AddRange(["-c:a", "aac", "-aac_pns", "0"]);
+        args.AddRange(["-c:v", "libx264", "-profile:v", videoProfile, "-g", audio ? gop.ToString() : "10", "-sc_threshold", "0", "-bf", "0",
+            "-threads", "2", "-video_track_timescale", audio ? "30" : "10", master]);
         await MediaFixture.Run(args.ToArray());
         return (master, audio ? 8_966_666 : 299_900_000);
     }
 
-    internal static (long First, long Last) Snapshot(string master, string path, long first, long last, long epoch = 17)
+    internal static (long First, long Last) Snapshot(string master, string path, long first, long last, long epoch = 17,
+        long switchUs = -1)
     {
         CaptureEngine.Initialize();
         var error = new char[1024];
-        Assert.True(qc_test_write_replay_slice(master, path, SharedReplayStore.ProofPath(path), first, last,
-            epoch, out long start, out long end, error, error.Length) != 0, new string(error).TrimEnd('\0'));
+        string proof = SharedReplayStore.ProofPath(path);
+        int saved = switchUs < 0
+            ? qc_test_write_replay_slice(master, path, proof, first, last, epoch, out long start, out long end, error, error.Length)
+            : qc_test_write_replay_slice_after_switch(master, path, proof, first, last, epoch, out start, out end, error, error.Length, switchUs);
+        Assert.True(saved != 0, new string(error).TrimEnd('\0'));
         return (start, end);
     }
 
-    private async Task MatchDecodedAsync(string reference, string result, long endUs)
+    internal static void RemoveHistory(string proof)
+    {
+        byte[] bytes = File.ReadAllBytes(proof);
+        int streams = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(32));
+        int packets = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(36));
+        int offset = 40 + 8 * streams + 64 * packets;
+        Assert.True(BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset)) > 0);
+        bytes.AsSpan(offset, sizeof(int)).Clear();
+        File.WriteAllBytes(proof, bytes[..(offset + sizeof(int))]);
+    }
+
+    private async Task MatchDecodedAsync(string reference, string result, long endUs, long startUs = 0, int channels = 1)
     {
         var frames = await FrameHashesAsync(reference);
         Assert.Equal(270, frames.Length);
-        Assert.Equal(frames, await FrameHashesAsync(result));
+        int startFrame = (int)Math.Round(startUs * 30 / 1_000_000d);
+        int endFrame = (int)Math.Round(endUs * 30 / 1_000_000d);
+        Assert.Equal(frames[startFrame..(endFrame + 1)], await FrameHashesAsync(result));
         var info = await MediaInfo.ProbeAsync(result);
+        Assert.Equal(0, info.StartTime);
         Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, info.Audio.Select(a => a.Title));
         const int frameSamples = 1024;
         long packets = endUs * 48_000 / (1_000_000L * frameSamples) + 1;
-        int bytes = checked((int)(packets * frameSamples * sizeof(int)));
+        long startSample = (long)Math.Round(startUs * 48_000 / 1_000_000d);
+        int offset = checked((int)(startSample * channels * sizeof(int)));
+        int bytes = checked((int)((packets * frameSamples - startSample) * channels * sizeof(int)));
         for (int i = 0; i < info.Audio.Count; i++)
         {
             var first = media.Out($"expected-{i}.pcm");
@@ -269,7 +326,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
             byte[] expected = await File.ReadAllBytesAsync(first);
             byte[] actual = await File.ReadAllBytesAsync(second);
             Assert.Equal(bytes, actual.Length);
-            Assert.True(expected.AsSpan(0, bytes).SequenceEqual(actual), $"Track {i} PCM differs from the continuous source.");
+            Assert.True(expected.AsSpan(offset, bytes).SequenceEqual(actual), $"Track {i} PCM differs from the continuous source.");
         }
     }
 
@@ -282,7 +339,39 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
             .Select(line => line[(line.LastIndexOf(',') + 1)..].Trim()).ToArray();
     }
 
+    private static async Task MatchPacketsAsync(string reference, string result, long startUs, long endUs)
+    {
+        var expected = await ReadAsync(reference);
+        var actual = await ReadAsync(result);
+        Assert.Equal(expected.Keys.Order(), actual.Keys.Order());
+        for (int stream = 0; stream < expected.Count; stream++)
+        {
+            // The master uses one tick per video frame and one per audio sample.
+            long first = (long)Math.Round(startUs * (stream == 0 ? 30 : 48_000) / 1_000_000d);
+            long last = (long)Math.Round(endUs * (stream == 0 ? 30 : 48_000) / 1_000_000d);
+            if (stream != 0) first = (first / 1024 - 1) * 1024;
+            Assert.Equal(expected[stream].Where(packet => packet.Pts >= first && packet.Pts <= last).Select(packet => packet.Hash),
+                actual[stream].Select(packet => packet.Hash));
+        }
+
+        static async Task<Dictionary<int, (long Pts, string Hash)[]>> ReadAsync(string path)
+        {
+            using var list = JsonDocument.Parse(await WaveBContinuityFixture.RunAsync("ffprobe.exe", [
+                "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                "-show_entries", "packet=stream_index,pts,data_hash", "-of", "json", path
+            ]));
+            return list.RootElement.GetProperty("packets").EnumerateArray()
+                .GroupBy(packet => packet.GetProperty("stream_index").GetInt32())
+                .ToDictionary(track => track.Key, track => track.Select(packet =>
+                    (packet.GetProperty("pts").GetInt64(), packet.GetProperty("data_hash").GetString()!)).ToArray());
+        }
+    }
+
     [DllImport("QuickClipCapture.dll", CharSet = CharSet.Unicode)]
     private static extern int qc_test_write_replay_slice(string master, string path, string proof, long fromUs,
         long toUs, long epoch, out long startUs, out long endUs, [Out] char[] error, int errorLength);
+
+    [DllImport("QuickClipCapture.dll", CharSet = CharSet.Unicode)]
+    private static extern int qc_test_write_replay_slice_after_switch(string master, string path, string proof, long fromUs,
+        long toUs, long epoch, out long startUs, out long endUs, [Out] char[] error, int errorLength, long switchUs);
 }

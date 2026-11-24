@@ -103,7 +103,7 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
     [InlineData("save cancelled")]
     [InlineData("different epoch")]
     [InlineData("different session")]
-    [InlineData("unaligned AAC start")]
+    [InlineData("missing AAC history")]
     [InlineData("restart")]
     public async Task Unsafe_previous_clip_leaves_new_save_independent(string scenario)
     {
@@ -114,7 +114,9 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
                 diskChecked = true;
                 throw new IOException("Synthetic insufficient disk space.");
             } : null);
-        var a = scenario == "unaligned AAC start" ? run.Save(1, 3) : run.Save(0, 2);
+        bool missingHistory = scenario == "missing AAC history";
+        var a = missingHistory ? run.Save(1, 3, removeHistory: true) : run.Save(0, 2);
+        var source = missingHistory ? MediaSource.Capture(a.Manifest.VerifiedPaths(run.Settings.ClipsFolder).Single()) : null;
         run.Send(a);
         await run.Queue.WhenIdle();
         using var lease = scenario == "viewer retained lease"
@@ -136,9 +138,11 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
             File.Delete(SharedReplayStore.ProofPath(a.Manifest.VerifiedPaths(run.Settings.ClipsFolder).Single()));
         if (scenario == "internal delete")
             run.Queue.Invalidate([a.Media.Path]); // File still exists, just as it can after Undo.
-        var next = scenario == "unaligned AAC start" ? run.Save(2, 4) :
+        var next = missingHistory ? run.Save(2, 4) :
             run.Save(1, 3, scenario == "different epoch" ? 18 : 17,
                 scenario == "different session" ? Guid.NewGuid() : null);
+        var nextSources = missingHistory ?
+            next.Manifest.VerifiedPaths(run.Settings.ClipsFolder).Select(MediaSource.Capture).ToArray() : [];
         var queue = scenario == "restart" ? run.NewQueue() : run.Queue;
         queue.Saved(next with { Cancellation = cancellation.Token }, queue.Version);
         await queue.WhenIdle();
@@ -146,6 +150,12 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
         Assert.Contains(rows, row => row.Path == next.Media.Path);
         Assert.DoesNotContain(rows, row => SharedReplayManifest.IsCombinedPath(row.Path));
         Assert.False(SharedReplayManifest.Read(next.Media.Path).IsCombined);
+        if (missingHistory)
+        {
+            Assert.Contains(rows, row => row.Path == a.Media.Path);
+            source!.Verify();
+            foreach (var retained in nextSources) retained.Verify();
+        }
         if (scenario == "low disk") Assert.True(diskChecked);
         if (moved != null)
         {
@@ -329,7 +339,7 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
     {
         var root = Directory.CreateDirectory(Path.Combine(fixture.DirectoryPath, $"r{Interlocked.Increment(ref _runId)}")).FullName;
         var master = Path.Combine(root, "master.mp4");
-        await fixture.WriteWindowAsync(master, WaveBContinuityFixture.Union, aac: true, keepAacPriming: true);
+        await fixture.WriteWindowAsync(master, WaveBContinuityFixture.Union, aac: true);
         return new(root, master, mode, checkFreeSpace);
     }
 
@@ -364,7 +374,8 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
         internal Task<bool> IndexRecordedAsync(ReplayAutoConsolidation.Save save) =>
             _service.IndexRecordedAsync(save, Settings, default);
 
-        internal ReplayAutoConsolidation.Save Save(int first, int last, long epoch = 17, Guid? alternateSession = null)
+        internal ReplayAutoConsolidation.Save Save(int first, int last, long epoch = 17, Guid? alternateSession = null,
+            bool removeHistory = false)
         {
             var session = alternateSession ?? Session;
             long start = first * 1_000_000L, end = Math.Min(last * 1_000_000L, 3_960_000);
@@ -372,6 +383,8 @@ public sealed class ReplayAutoConsolidationTests(WaveBContinuityFixture fixture)
                 $"Save {first}", DateTimeOffset.UnixEpoch.AddSeconds(first), "Fixture", (path, range) =>
                 {
                     var span = ReplayOverlapMediaTests.Snapshot(Master, path, range.FirstUs, range.LastUs, epoch);
+                    if (removeHistory)
+                        ReplayOverlapMediaTests.RemoveHistory(SharedReplayStore.ProofPath(path));
                     return new(path, "Fixture", session, 2, null, TimeSpan.Zero, ReplayMarkers.Time(span.First),
                         ReplayMarkers.Time(span.Last), epoch, epoch, null, []) { VideoOutput = new(96, 64, 25) };
                 }, () => true, _gate);

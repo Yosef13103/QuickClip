@@ -10,7 +10,7 @@
     <DockPanel Margin="20">
         <TextBlock DockPanel.Dock="Top" Text="Overlapping clips" FontSize="{DynamicResource QuickClipText24}"
                    FontWeight="SemiBold" Margin="0,0,0,12" />
-        <TextBlock DockPanel.Dock="Top" Text="Hold Shift to select a range. Select up to 1,000,000 source packets across the clips, counting overlap."
+        <TextBlock DockPanel.Dock="Top" Text="Hold Shift to select a range. The source packet limit counts overlapping footage in each original file."
                    TextWrapping="Wrap"
                    Margin="0,0,0,10" Style="{StaticResource Hint}" />
         <Grid DockPanel.Dock="Bottom" Margin="0,14,0,0">
@@ -21,7 +21,7 @@
             <StackPanel>
                 <TextBlock x:Name="SelectionSummary" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
                 <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
-                    <Label Target="{Binding ElementName=DurationCap}" Content="_Maximum seconds" Padding="0,4,8,4" />
+                    <Label Target="{Binding ElementName=DurationCap}" Content="_Maximum output seconds" Padding="0,4,8,4" />
                     <TextBox x:Name="DurationCap" Width="70" MaxLength="4" TextChanged="SelectionChanged" />
                 </StackPanel>
             </StackPanel>

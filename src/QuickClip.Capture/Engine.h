@@ -1,6 +1,8 @@
 // Replay-buffer recorder: GPU screen capture + encode, audio tracks, packets kept in RAM, saved on demand.
 #pragma once
 
+#include <array>
+
 #include "Audio.h"
 #include "QcGameWindow.h"
 #include <deque>
@@ -129,6 +131,10 @@ namespace qc
             int64_t source;
         };
 
+        static constexpr int MaxAudioStreams = 17;
+        // At most the packet containing the video start and its predecessor.
+        using AudioHistory = std::array<std::array<Entry, 2>, MaxAudioStreams>;
+
         explicit PacketRing(int64_t windowUs) : windowUs_(windowUs) {}
         ~PacketRing() { Clear(); }
 
@@ -136,7 +142,8 @@ namespace qc
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
-            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0);
+            int64_t boundedFrameUs = 0, bool* shortenedAtSessionStart = nullptr, int64_t requiredSource = 0,
+            AudioHistory* audioHistory = nullptr);
         void Position(QcReplayPosition& position, int64_t* sourceStartUs = nullptr);
         void Stats(int64_t& bytes, double& seconds);
         bool TryMemoryStats(QcReplayMemoryStats& stats);
@@ -150,6 +157,7 @@ namespace qc
         int64_t newestVideoUs_ = -1;
         int64_t latestSource_ = 0;
         int64_t sourceFirstKeyUs_ = -1;
+        bool sourceFirstKeyStartsSession_ = false;
         int64_t sequence_ = 0; // keep increasing even when incompatible video clears the ring
     };
 

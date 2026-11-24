@@ -9,7 +9,9 @@ public partial class SettingsView
     private static string OverlapLimitInstructions =>
         $"Enter a whole number from {AppSettings.MinimumCombinedReplaySeconds} to {AppSettings.MaximumCombinedReplaySecondsLimit}. " +
         $"The default is {AppSettings.DefaultCombinedReplaySeconds} seconds (10 minutes). " +
-        "Joins also have a 1,000,000 source packet limit, counting overlap.";
+        "Joins also have a 1,000,000 source packet limit. At 60 fps with 17 audio tracks, " +
+        "that covers about 19 minutes 27 seconds of source footage before counting overlap. " +
+        "Saves above either limit stay separate.";
 
     private void SetUpReplayOverlapChoices()
     {

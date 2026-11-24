@@ -89,16 +89,15 @@ public sealed class WaveBContinuityFixture : IAsyncLifetime
         ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-bf", "0", "-g", "25", "-threads:v", "1", "-pix_fmt", "yuv420p"];
 
     /// <summary>Writes an independently encoded excerpt. Use MKV for PCM and MP4 for AAC.</summary>
-    internal async Task WriteWindowAsync(string path, Interval interval, bool aac = false, bool keepAacPriming = false)
+    internal async Task WriteWindowAsync(string path, Interval interval, bool aac = false)
     {
         CheckInterval(interval);
         string video = $"trim=start_frame={interval.Start * FramesPerSecond}:end_frame={interval.End * FramesPerSecond}";
         string audio = $"atrim=start_sample={interval.Start * SampleRate}:end_sample={interval.End * SampleRate}";
-        string audioClock = keepAacPriming ? "asetpts=N/SR/TB+1024" : "asetpts=N/SR/TB";
         await RunFfmpegAsync([
             "-i", ReferencePath, "-map", "0:v:0", "-map", "0:a",
-            "-vf", video + ",setpts=PTS-STARTPTS", "-af", audio + "," + audioClock,
-            .. LosslessVideo, .. aac ? ["-c:a", "aac", "-b:a", "192k"] : new[] { "-c:a", "pcm_s16le" },
+            "-vf", video + ",setpts=PTS-STARTPTS", "-af", audio + ",asetpts=N/SR/TB",
+            .. LosslessVideo, .. aac ? ["-c:a", "aac", "-aac_pns", "0", "-b:a", "192k"] : new[] { "-c:a", "pcm_s16le" },
             .. TrackMetadata(aac ? "handler_name" : "title"), path
         ]);
     }

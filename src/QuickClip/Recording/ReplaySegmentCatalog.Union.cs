@@ -7,7 +7,7 @@ namespace QuickClip.Recording;
 
 internal sealed partial class ReplaySegmentCatalog
 {
-    internal sealed record PacketSource(Source Source, MediaSource Proof);
+    internal sealed record PacketSource(Source Source, MediaSource Proof, int PacketCount, bool HasAudio);
 
     /// <summary>Match manifest intervals to the exact selection saved by Recorder, then
     /// bind each source and its packet timing to their independently recorded file stamps.</summary>
@@ -75,15 +75,35 @@ internal sealed partial class ReplaySegmentCatalog
             if (!ClipLibrary.IsSourcePoolPath(media.Path) ||
                 !SavedRecordingFolders.Paths.Equals(proof.Path, SharedReplayStore.ProofPath(media.Path)))
                 return null;
+            int streams, packets;
             try
             {
                 media.Verify();
-                proof.Verify();
+                using var input = new FileStream(proof.OpenVerified(), FileAccess.Read);
+                using var proofReader = new BinaryReader(input);
+                // Keep in sync with ReplayUnion.cpp. Read only the header
+                // and history count, then let native validate the full proof.
+                ulong version = proofReader.ReadUInt64();
+                if (version is not (0x32304e554c504351UL or 0x33304e554c504351UL)) return null;
+                input.Position = 32;
+                streams = proofReader.ReadInt32();
+                packets = proofReader.ReadInt32();
+                if (streams is < 1 or > 18 || packets <= 0) return null;
+                long timingEnd = 40L + 8L * streams + 64L * packets;
+                if (version == 0x33304e554c504351UL)
+                {
+                    if (input.Length < timingEnd + sizeof(int)) return null;
+                    input.Position = timingEnd;
+                    int history = proofReader.ReadInt32();
+                    if (history < 0 || history > 2 * (streams - 1) || packets > int.MaxValue - history) return null;
+                    packets += history;
+                }
+                else if (input.Length != timingEnd) return null;
             }
-            catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { return null; }
+            catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException or EndOfStreamException) { return null; }
             return new(new(id, Guid.ParseExact(reader.GetString(0), "N"), reader.GetInt64(1),
                 reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt32(5),
-                reader.GetInt32(6), media), proof);
+                reader.GetInt32(6), media), proof, packets, streams > 1);
         }
     }
 

@@ -8,17 +8,25 @@ internal static class ReplayOverlap
 {
     internal const int DefaultLimitSeconds = 600;
     internal const int MaxClips = 128;
+    internal const int MaxSourcePackets = 1_000_000;
+    internal const string SourcePacketLimitMessage =
+        "The selected clips exceed the 1,000,000 source packet limit, including overlap. Select fewer or shorter clips.";
 
     internal sealed record Candidate(LibraryIndex.GalleryRow Row, MediaSource Media, SharedReplayManifest Manifest)
     {
         internal string Title => Row.Details.Title ?? Path.GetFileNameWithoutExtension(Row.Path);
+        internal ReplaySegmentCatalog.PacketSource[] PacketSources { get; init; } = [];
     }
 
     internal sealed record Group(Candidate[] Clips)
     {
         internal long FirstUs => Clips[0].Manifest.FirstUs;
         internal long LastUs => Clips.Max(clip => clip.Manifest.LastUs);
+        internal long SourcePackets => CountSourcePackets(Clips.SelectMany(clip => clip.PacketSources));
     }
+
+    internal static long CountSourcePackets(IEnumerable<ReplaySegmentCatalog.PacketSource> sources) =>
+        sources.DistinctBy(source => source.Source.Id).Sum(source => (long)source.PacketCount);
 
     internal static Group[] Find(IEnumerable<Candidate> candidates)
     {
@@ -58,7 +66,9 @@ internal static class ReplayOverlap
         }
         if (end - first.FirstUs > Math.Clamp(limitSeconds, 30, 3600) * 1_000_000L)
             throw new InvalidDataException("The selected footage exceeds the combined duration limit.");
-        return new(clips);
+        var group = new Group(clips);
+        if (group.SourcePackets > MaxSourcePackets) throw new InvalidDataException(SourcePacketLimitMessage);
+        return group;
     }
 
     private static IOrderedEnumerable<Candidate> Chronological(IEnumerable<Candidate> clips) =>
