@@ -4,6 +4,8 @@ BLOCKED
 
 The generated-frame handoff passed on Windows 10 22H2 with an RTX 3070. Game Capture remains blocked by the local toolchain and the pinned module's target identity, frame freshness and startup behavior. The active task board has no Wave 3 entry. This research stays on its dedicated branch. [Wave 3 capture research plan](../../docs/wave3-capture-research-plan.md)
 
+The follow-up implements a generated-metadata admission prototype, identifies the required pinned producer changes and records the offline build blocker and Media Foundation PiP comparison. [Exact-target follow-up](HOOK-ADAPTER.md)
+
 ## Reproduce the synthetic handoff
 
 QuickClip base `aa1d67604f02ccd07080226b33490b736a08f586`. OBS source `fe1ed7955f300efd17fc59f65938388e43d8bb06`. Use the existing workspace's pinned QuickClip `deps` and the local capture research directory, relocated from `.local/wave3-obs-poc` to `6. Research/Capture`. The script verifies archives and stages a fresh private runtime per run. It uses MSVC x64, PowerShell 7, the existing QuickClip FFmpeg `63/61` runtime, and a D3D11 adapter with H.264 NVENC.
