@@ -738,10 +738,11 @@
         "Draft #88 final WPF regression passed Gallery card staging, truthful rail, source-verified playback restart, rapid source switching and fullscreen client layout.",
         "Generated-media WPF source switching includes a superseded media probe; owner timing and GPU behavior remain pending.",
         "The local Gallery-to-Editor candidate adds a WPF poster transition with progress, cancel, and retry. Generated-media presentation covers exact preview identity, rapid changes, resize, reduced motion, and source revocation. See private .quickclip-local/agent/evidence/gallery-transition/REPORT.md. Physical display and mixed-DPI handoff remain pending.",
+        "An isolated whole-card follow-up from e52f96d5 moves the realized card, reveals Editor chrome while the native preview is hidden, and reverses to the realized card when available. The exact follow-up commit and generated-fixture comparisons are in .quickclip-local/agent/evidence/whole-card-transition/REPORT.md.",
         "docs/owner-field-polish.md#local-regression-evidence"
       ],
       "blocker": null,
-      "next_action": "Verify motion and native handoff on owner hardware across mixed-DPI displays."
+      "next_action": "Get owner visual acceptance for forward and reverse motion, native handoff, and keyboard focus on a physical display, including mixed DPI."
     },
     {
       "id": "W2-F03",

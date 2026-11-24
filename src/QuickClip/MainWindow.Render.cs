@@ -58,21 +58,37 @@ public partial class MainWindow
             UpdateLayout();
             var item = Gallery.DraftCardForRender(editorFile);
             var card = FindCard(Gallery, item) ?? throw new InvalidOperationException("Gallery card was not realized.");
+            var cardBounds = GalleryOpenVisual.BoundsIn(Pages, card);
+            long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
             var watch = Stopwatch.StartNew();
             var opening = OpenGalleryCardAsync(editorFile, card);
             long feedbackMs = watch.ElapsedMilliseconds;
+            long managedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
             if (!Gallery.IsVisible || GalleryNav.IsChecked != true || EditorNav.IsChecked == true)
                 throw new InvalidOperationException("Gallery lost its rail selection before the preview was ready.");
             UpdateLayout();
-            if (SystemParameters.ClientAreaAnimation &&
-                _galleryOpenVisual?.PosterForRender.IsEmpty != false)
-                throw new InvalidOperationException("Gallery card transition was not attached.");
+            if (SystemParameters.ClientAreaAnimation && (_galleryOpenVisual is not { } openingVisual ||
+                openingVisual.CardForRender != cardBounds || openingVisual.CardPixelBytesForRender is <= 0 or > 2359296))
+                throw new InvalidOperationException("The bounded snapshot did not start at the entire realized card.");
+            var oldPoster = (FrameworkElement)card.FindName("PosterImage");
+            double oldScale = Math.Min(VisualTreeHelper.GetDpi(oldPoster).DpiScaleX,
+                768 / Math.Max(oldPoster.ActualWidth, oldPoster.ActualHeight));
+            long oldPixelBytes = (long)Math.Ceiling(oldPoster.ActualWidth * oldScale) *
+                (long)Math.Ceiling(oldPoster.ActualHeight * oldScale) * 4;
+            File.WriteAllText(Path.Combine(dir, "gallery-card-allocation.txt"),
+                $"WPF dispatcher managed bytes through attachment: {managedBytes}; card raster bytes: {_galleryOpenVisual?.CardPixelBytesForRender}; pinned poster raster bytes at the same layout and DPI: {oldPixelBytes}");
             SaveVisual(Path.Combine(dir, "gallery-opening.png"));
             await opening;
             long openMs = watch.ElapsedMilliseconds;
             if (!EditorPage.IsVisible || EditorNav.IsChecked != true || !EditorPage.PreviewReadyForRender ||
                 _galleryOpenVisual != null)
+            {
+                File.WriteAllText(Path.Combine(dir, "gallery-first-open-failure.txt"),
+                    $"Elapsed {openMs} ms, feedback: {_galleryOpenVisual?.MessageForRender}, ready: {EditorPage.PreviewReadyForRender}, " +
+                    $"HWND allocated: {EditorPage.PreviewHwndForRender != IntPtr.Zero}, player allocated: {EditorPage.PreviewPlayerForRender != null}");
                 throw new InvalidOperationException("Editor did not wait for the loaded playlist entry.");
+            }
+            EditorPage.VerifySpaceForRender();
             EditorPage.ToggleFullscreenForRender();
             await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             if (!EditorPage.VerifyFullscreenLayoutForRender() || !EditorPage.SavePreviewForRender(Path.Combine(dir, "fullscreen-frame.png")))
@@ -279,6 +295,7 @@ public partial class MainWindow
         var slow = StartHold(second, card);
         var visual = _galleryOpenVisual!;
         var origin = visual.PosterForRender;
+        var cardOrigin = visual.CardForRender;
         await WaitUntilAsync(() => visual.FeedbackForRender);
         timings.Add($"Slow open: visible progress {watch.ElapsedMilliseconds} ms");
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -286,6 +303,10 @@ public partial class MainWindow
         if (SystemParameters.ClientAreaAnimation)
         {
             await WaitUntilAsync(() => Near(visual.TargetForRender, visual.PosterForRender));
+            await WaitUntilAsync(() => Near(visual.CardTargetForRender, visual.CardForRender) && editor.Opacity >= .99);
+            if (Near(cardOrigin, visual.CardForRender) || cardOrigin.Height <= origin.Height)
+                throw new InvalidOperationException("The card background and metadata did not move with the poster.");
+            timings.Add($"Whole card from {cardOrigin} to {visual.CardTargetForRender}; chrome visible {watch.ElapsedMilliseconds} ms, HWND still hidden");
             if (Near(origin, visual.PosterForRender))
                 throw new InvalidOperationException("The poster did not move toward the Editor preview.");
             var target = visual.TargetForRender;
@@ -313,7 +334,15 @@ public partial class MainWindow
         AssertEditor(second, "gallery-transition-blue.png");
         Width = originalWidth;
 
-        await ShowPageAsync(Gallery);
+        var returning = ShowPageAsync(Gallery);
+        await WaitUntilAsync(() => returning.IsCompleted || _galleryReturningEditor != null);
+        File.WriteAllText(Path.Combine(dir, "gallery-return-state.txt"),
+            $"Completed at observation: {returning.IsCompleted}; retiring Editor: {_galleryReturningEditor == editor}; card bounds: {_galleryOpenVisual?.CardForRender}; native visible: {editor.PreviewVisibleForRender}");
+        if (SystemParameters.ClientAreaAnimation &&
+            (_galleryReturningEditor != editor || _galleryOpenVisual?.CardForRender.IsEmpty != false || editor.PreviewVisibleForRender))
+            throw new InvalidOperationException("The reverse transition did not use the realized card with the native preview hidden.");
+        if (!await returning || _galleryReturningEditor != null || editor.IsVisible || card.Opacity < .99)
+            throw new InvalidOperationException("The reverse transition left a stale overlay or an invisible card.");
         var superseded = StartHold(first);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         AssertGallery();

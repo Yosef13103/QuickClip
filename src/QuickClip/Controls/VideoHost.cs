@@ -69,6 +69,16 @@ public sealed class VideoHost : HwndHost
 
     internal bool NativeVisible => Hwnd != IntPtr.Zero && IsWindow(Hwnd) && IsWindowVisible(Hwnd);
 
+    internal void HideNativeSurface()
+    {
+        Visibility = Visibility.Hidden;
+        // WPF can defer updating the child HWND until layout. Airspace must be clear
+        // before drawing a transition over the Editor that still owns this host.
+        if (NativeVisible)
+            SetWindowPos(Hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    }
+
     /// <summary>
     /// Re-syncs the native child with WPF after the main window returns from minimized/hidden.
     /// A HwndHost can retain a stale composited surface even though libmpv is still decoding
@@ -221,7 +231,7 @@ public sealed class VideoHost : HwndHost
         IDC_SIZEWE = 32644, IDC_SIZENS = 32645, IDC_SIZEALL = 32646, IDC_HAND = 32649;
 
     private const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004,
-        SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
+        SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, SWP_HIDEWINDOW = 0x0080;
     private const uint RDW_INVALIDATE = 0x0001, RDW_ALLCHILDREN = 0x0080;
     private const int WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPCHILDREN = 0x02000000, WS_CLIPSIBLINGS = 0x04000000;
     private const int BLACK_BRUSH = 4;

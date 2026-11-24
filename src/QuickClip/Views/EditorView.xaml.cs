@@ -2546,6 +2546,15 @@ public partial class EditorView : UserControl
     internal Task AddSoundForRender(string file, double at) => AddSoundsAsync([file], at);
     internal void MoveSoundForRender(double to) => _tracks.Last(t => t.IsSound).MoveTo(to);
     internal void PlayForRender() => TogglePlay();
+    internal void VerifySpaceForRender()
+    {
+        var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(Root), 0, Key.Space)
+            { RoutedEvent = PreviewKeyDownEvent };
+        Root.RaiseEvent(key);
+        if (!key.Handled || _player?.GetString("pause") != "no")
+            throw new InvalidOperationException("The first Space did not start the prepared preview.");
+        _player.SetProperty("pause", true);
+    }
     internal void SeekForRender(double t) => Seek(t);
     internal bool CanUndo => _undo != null;
     internal void SetUndoReceiptForRender() =>

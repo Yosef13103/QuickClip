@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -19,11 +20,16 @@ public partial class MainWindow
     private Task? _galleryOpenTask;
     private EditorView? _galleryStagedEditor;
     private GalleryOpenVisual? _galleryOpenVisual;
+    private EditorView? _galleryReturningEditor;
+    private string? _galleryOriginPath;
 
     private void CancelGalleryOpen()
     {
         _galleryOpenVisual?.Dispose();
         _galleryOpenVisual = null;
+        FinishGalleryReturn();
+        if (_galleryStagedEditor is { } staged && staged.RenderTransform == Transform.Identity)
+            GalleryOpenVisual.SetOpacity(staged, 0);
         Gallery.SuppressHoverPreview = false;
         _galleryOpening?.Cancel();
     }
@@ -43,15 +49,17 @@ public partial class MainWindow
         _galleryOpening = opening;
         Gallery.SuppressHoverPreview = true;
         Gallery.StopHoverPreview();
-        var poster = card?.DataContext is ClipItem { Thumbnail: not null } item && EditorSource.MatchesLoadedPreview(item.Path, path)
-            ? card.FindName("PosterImage") as FrameworkElement : null;
-        bool animate = SystemParameters.ClientAreaAnimation;
-#if DEBUG
-        animate &= !_galleryPresentationReduceMotion;
-#endif
-        var visual = _galleryOpenVisual = new GalleryOpenVisual(Pages, animate ? poster : null, CancelGalleryOpen);
+        var source = card?.DataContext is ClipItem item && EditorSource.MatchesLoadedPreview(item.Path, path)
+            ? card : null;
+        var visual = _galleryOpenVisual = new GalleryOpenVisual(Pages, AnimateGalleryTransition ? source : null, CancelGalleryOpen);
         return _galleryOpenTask = OpenGalleryCardCoreAsync(path, previous, opening, ++_pageRequest, visual);
     }
+
+    private bool AnimateGalleryTransition => SystemParameters.ClientAreaAnimation
+#if DEBUG
+        && !_galleryPresentationReduceMotion
+#endif
+        ;
 
     private async Task OpenGalleryCardCoreAsync(string path, Task? previous, CancellationTokenSource opening,
         long request, GalleryOpenVisual visual)
@@ -60,6 +68,7 @@ public partial class MainWindow
         {
             var token = opening.Token;
             EditorView? editor = null;
+            Task? chrome = null;
             bool committed = false;
             bool revoked = false;
             string? failure = null;
@@ -102,14 +111,21 @@ public partial class MainWindow
                     return;
                 }
                 if (!CanPresentGalleryOpen(request)) return;
-                if (!await editor.PreparePreviewAsync(path, token))
+                if (!await editor.PreparePreviewAsync(path, token, () =>
+                    {
+                        if (visual.HasCard && editor.NativePreviewHidden)
+                            chrome = RevealGalleryEditorAsync(editor, visual, request, token);
+                    }))
                 {
                     failure = "Could not open the preview.";
                     return;
                 }
+                if (chrome == null && visual.HasCard && editor.HidePreviewForGalleryTransition())
+                    chrome = RevealGalleryEditorAsync(editor, visual, request, token);
 #if DEBUG
                 if (_galleryPresentationGate is { } gate) await gate(path, token);
 #endif
+                if (chrome != null) await chrome;
                 if (!await editor.VerifyPreparedPreviewAsync(path, token))
                 {
                     failure = "This clip changed or is no longer available.";
@@ -124,12 +140,18 @@ public partial class MainWindow
                 }
 
                 editor.SetNavigationClips(Gallery.EditorNavigationPaths());
+                bool focusEditor = IsActive && (Keyboard.FocusedElement == null ||
+                    Gallery.IsKeyboardFocusWithin || visual.IsKeyboardFocusWithin ||
+                    ReferenceEquals(Keyboard.FocusedElement, this));
+                _galleryOriginPath = visual.HasCard ? path : null;
                 visual.Dispose();
                 editor.RenderTransform = Transform.Identity;
+                GalleryOpenVisual.SetOpacity(editor, 1);
                 editor.IsEnabled = true;
                 // Show the WPF page and remove the adorner before exposing the native child.
-                ShowPage(editor);
+                ShowPage(editor, queueEditorFocus: false);
                 editor.EndGalleryPreview(present: true);
+                if (focusEditor) editor.FocusEditor();
                 committed = true;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -144,6 +166,13 @@ public partial class MainWindow
             finally
             {
                 ClipDeletion.Current.Releasing -= OnReleasing;
+                if (!committed)
+                {
+                    opening.Cancel();
+                    try { if (chrome != null) await chrome; }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                    catch (Exception ex) { Log.Failure(DiagnosticCategory.Editor, "Could not reveal Gallery Editor", ex); }
+                }
                 if (editor != null)
                 {
                     if (!committed)
@@ -152,6 +181,7 @@ public partial class MainWindow
                         editor.Visibility = Visibility.Collapsed;
                     }
                     editor.RenderTransform = Transform.Identity;
+                    GalleryOpenVisual.SetOpacity(editor, 1);
                     editor.IsEnabled = true;
                     _galleryStagedEditor = null;
                 }
@@ -175,9 +205,84 @@ public partial class MainWindow
     private bool CanPresentGalleryOpen(long request) => request == _pageRequest && !_closing &&
         IsVisible && WindowState != WindowState.Minimized && Gallery.IsVisible;
 
+    private async Task RevealGalleryEditorAsync(EditorView editor, GalleryOpenVisual visual, long request, CancellationToken token)
+    {
+        await visual.WaitForMovementAsync(token);
+        token.ThrowIfCancellationRequested();
+        if (!CanPresentGalleryOpen(request) || !editor.NativePreviewHidden) return;
+        // Keep the offscreen page opaque until the first HwndHost has initialized.
+        GalleryOpenVisual.SetOpacity(editor, 0);
+        editor.RenderTransform = Transform.Identity;
+        await visual.RevealEditorAsync(editor, token);
+    }
+
+    private async Task ReturnToGalleryAsync(EditorView editor, string path)
+    {
+        bool restoreFocus = IsActive && editor.IsKeyboardFocusWithin;
+        ShowPage(Gallery, keepEditorVisual: true);
+        _galleryReturningEditor = editor;
+        editor.IsHitTestVisible = false;
+        editor.IsEnabled = false;
+        Pages.UpdateLayout();
+        var from = GalleryOpenVisual.BoundsIn(Pages, editor);
+        var preview = GalleryOpenVisual.BoundsIn(Pages, editor.PreviewWell);
+        var card = Gallery.FindRealizedCard(path);
+        if (card == null || from.IsEmpty || !IsVisible || WindowState == WindowState.Minimized ||
+            !editor.HidePreviewForGalleryTransition())
+        {
+            FinishGalleryReturn();
+            if (restoreFocus && IsActive) GalleryNav.Focus();
+            return;
+        }
+
+        using var visual = new GalleryOpenVisual(Pages, card, CancelGalleryOpen, returning: true);
+        if (!visual.HasCard)
+        {
+            FinishGalleryReturn();
+            if (restoreFocus && IsActive) GalleryNav.Focus();
+            return;
+        }
+
+        _galleryOpenVisual = visual;
+        Gallery.SuppressHoverPreview = true;
+        if (restoreFocus && IsActive) card.Focus();
+        var destination = GalleryOpenVisual.BoundsIn(Pages, card);
+        void CheckDestination(object? sender, EventArgs e)
+        {
+            if (!card.IsVisible || card.DataContext is not ClipItem clip ||
+                !EditorSource.MatchesLoadedPreview(clip.Path, path) || GalleryOpenVisual.BoundsIn(Pages, card) != destination ||
+                GalleryOpenVisual.BoundsIn(Pages, editor) != from)
+                CancelGalleryOpen();
+        }
+        card.LayoutUpdated += CheckDestination;
+        try { await visual.ReturnAsync(editor, from, preview); }
+        finally
+        {
+            card.LayoutUpdated -= CheckDestination;
+            if (ReferenceEquals(_galleryOpenVisual, visual))
+            {
+                _galleryOpenVisual = null;
+                FinishGalleryReturn();
+                Gallery.SuppressHoverPreview = false;
+            }
+        }
+    }
+
+    private void FinishGalleryReturn()
+    {
+        if (_galleryReturningEditor is not { } editor) return;
+        _galleryReturningEditor = null;
+        editor.Visibility = Visibility.Collapsed;
+        GalleryOpenVisual.SetOpacity(editor, 1);
+        editor.IsHitTestVisible = true;
+        editor.IsEnabled = true;
+    }
+
     private sealed class GalleryOpenVisual : Adorner, IDisposable
     {
         private static readonly TimeSpan Movement = TimeSpan.FromMilliseconds(240);
+        private static readonly TimeSpan Reveal = TimeSpan.FromMilliseconds(160);
+        private const double MaximumSnapshotEdge = 768;
         private readonly AdornerLayer? _layer;
         private readonly Grid _layout = new() { ClipToBounds = true };
         private readonly Border _feedback = new()
@@ -194,30 +299,46 @@ public partial class MainWindow
         private readonly Button _retry = new() { Content = "Retry", Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 8, 0) };
         private readonly Button _cancel = new() { Content = "Cancel" };
         private readonly DispatcherTimer _progress;
+        private Image? _card;
         private Image? _snapshot;
+        private FrameworkElement? _sourceCard;
         private Border? _scrim;
+        private readonly ScaleTransform _cardScale = new();
+        private readonly TranslateTransform _cardTranslation = new();
         private readonly ScaleTransform _scale = new();
         private readonly TranslateTransform _translation = new();
+        private readonly RectangleGeometry _cardClip = new();
         private EditorView? _destination;
         private double _stageOffset;
+        private Rect _cardOrigin = Rect.Empty;
+        private Rect _visibleCard = Rect.Empty;
+        private Rect _cardTarget = Rect.Empty;
+        private Rect _posterOrigin = Rect.Empty;
         private Rect _target = Rect.Empty;
         private long _movementStart;
+        private bool _revealing;
         internal bool IsDisposed { get; private set; }
+        internal bool HasCard => _card != null;
 #if DEBUG
         internal Rect TargetForRender => _target;
-        internal Rect PosterForRender => _snapshot == null ? Rect.Empty : new(_translation.X, _translation.Y,
+        internal Rect PosterForRender => _snapshot == null ? CardForRender : new(_translation.X, _translation.Y,
             _snapshot.Width * _scale.ScaleX, _snapshot.Height * _scale.ScaleY);
+        internal Rect CardForRender => _card == null ? Rect.Empty : new(_cardTranslation.X, _cardTranslation.Y,
+            _card.Width * _cardScale.ScaleX, _card.Height * _cardScale.ScaleY);
+        internal long CardPixelBytesForRender => _card?.Source is BitmapSource bitmap
+            ? (long)bitmap.PixelWidth * bitmap.PixelHeight * 4 : 0;
+        internal Rect CardTargetForRender => _cardTarget;
         internal bool FeedbackForRender => _feedback.IsVisible;
         internal Button ActionForRender => _cancel;
         internal Button RetryForRender => _retry;
         internal string MessageForRender => _message.Text;
 #endif
 
-        internal GalleryOpenVisual(FrameworkElement host, FrameworkElement? poster, Action cancel) : base(host)
+        internal GalleryOpenVisual(FrameworkElement host, FrameworkElement? card, Action cancel, bool returning = false) : base(host)
         {
             _layer = AdornerLayer.GetAdornerLayer(host);
             AddVisualChild(_layout);
-            if (poster != null) AddSnapshot(host, poster);
+            if (_layer != null && card != null) AddSnapshot(host, card);
 
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
             actions.Children.Add(_retry);
@@ -233,38 +354,61 @@ public partial class MainWindow
             _feedback.Child = content;
             _feedback.SetResourceReference(Border.BackgroundProperty, "ElevatedSurfaceBrush");
             _layout.Children.Add(_feedback);
-            _progress = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background,
-                (_, _) => { _progress!.Stop(); _feedback.Visibility = Visibility.Visible; }, Dispatcher);
+            _progress = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
+            _progress.Tick += (_, _) => { _progress.Stop(); _feedback.Visibility = Visibility.Visible; };
+            if (!returning) _progress.Start();
             _layer?.Add(this);
         }
 
-        private void AddSnapshot(FrameworkElement host, FrameworkElement poster)
+        internal static Rect BoundsIn(Visual host, FrameworkElement element) =>
+            host.IsAncestorOf(element) && element.ActualWidth >= 1 && element.ActualHeight >= 1
+                ? element.TransformToAncestor(host).TransformBounds(new Rect(element.RenderSize))
+                : Rect.Empty;
+
+        private void AddSnapshot(FrameworkElement host, FrameworkElement card)
         {
-            if (!poster.IsVisible || poster.ActualWidth < 1 || poster.ActualHeight < 1 ||
-                !host.IsAncestorOf(poster)) return;
+            if (!card.IsVisible) return;
             try
             {
-                var bounds = poster.TransformToAncestor(host).TransformBounds(new Rect(poster.RenderSize));
-                if (!new Rect(host.RenderSize).IntersectsWith(bounds)) return;
-                var dpi = VisualTreeHelper.GetDpi(poster);
-                double scale = Math.Min(dpi.DpiScaleX, 768 / Math.Max(poster.ActualWidth, poster.ActualHeight));
-                var bitmap = new RenderTargetBitmap(Math.Max(1, (int)Math.Ceiling(poster.ActualWidth * scale)),
-                    Math.Max(1, (int)Math.Ceiling(poster.ActualHeight * scale)), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
-                bitmap.Render(poster);
+                var bounds = BoundsIn(host, card);
+                if (bounds.IsEmpty) return;
+                var visible = Rect.Intersect(bounds, new Rect(host.RenderSize));
+                for (var parent = VisualTreeHelper.GetParent(card); parent != host && parent != null;
+                     parent = VisualTreeHelper.GetParent(parent))
+                    if (parent is ScrollContentPresenter viewport) visible.Intersect(BoundsIn(host, viewport));
+                if (visible.IsEmpty || visible.Width < 1 || visible.Height < 1) return;
+                visible.Offset(-bounds.X, -bounds.Y);
+
+                var dpi = VisualTreeHelper.GetDpi(card);
+                double scale = Math.Min(dpi.DpiScaleX, MaximumSnapshotEdge / Math.Max(card.ActualWidth, card.ActualHeight));
+                var bitmap = new RenderTargetBitmap(
+                    Math.Clamp((int)Math.Ceiling(card.ActualWidth * scale), 1, (int)MaximumSnapshotEdge),
+                    Math.Clamp((int)Math.Ceiling(card.ActualHeight * scale), 1, (int)MaximumSnapshotEdge),
+                    96 * scale, 96 * scale, PixelFormats.Pbgra32);
+                bitmap.Render(card);
                 bitmap.Freeze();
                 _scrim = new Border { IsHitTestVisible = false, Opacity = 0 };
                 _scrim.SetResourceReference(Border.BackgroundProperty, "BackgroundBrush");
                 _layout.Children.Add(_scrim);
-                _translation.X = bounds.X;
-                _translation.Y = bounds.Y;
-                _snapshot = new Image
+
+                _cardOrigin = bounds;
+                _visibleCard = visible;
+                _card = CreateImage(bitmap, bounds, _cardScale, _cardTranslation, 1);
+                _cardClip.Rect = visible;
+                _card.Clip = _cardClip;
+                _layout.Children.Add(_card);
+                if (card.DataContext is ClipItem { Thumbnail: ImageSource thumbnail } &&
+                    card.FindName("PosterImage") is FrameworkElement poster &&
+                    BoundsIn(host, poster) is { IsEmpty: false } posterBounds)
                 {
-                    Source = bitmap, Width = bounds.Width, Height = bounds.Height, Stretch = Stretch.Fill,
-                    HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
-                    IsHitTestVisible = false, Opacity = .85,
-                    RenderTransform = new TransformGroup { Children = { _scale, _translation } },
-                };
-                _layout.Children.Add(_snapshot);
+                    _posterOrigin = posterBounds;
+                    _snapshot = CreateImage(thumbnail, posterBounds, _scale, _translation, 0);
+                    _layout.Children.Insert(1, _snapshot);
+                }
+                _sourceCard = card;
+                card.DataContextChanged += OnCardRecycled;
+                card.Unloaded += OnCardUnloaded;
+                card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, TimeSpan.Zero));
             }
             catch (InvalidOperationException)
             {
@@ -272,9 +416,35 @@ public partial class MainWindow
             }
         }
 
+        private static Image CreateImage(ImageSource source, Rect bounds, ScaleTransform scale,
+            TranslateTransform translation, double opacity)
+        {
+            translation.X = bounds.X;
+            translation.Y = bounds.Y;
+            return new Image
+            {
+                Source = source, Width = bounds.Width, Height = bounds.Height, Stretch = Stretch.Fill,
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false, Opacity = opacity,
+                RenderTransform = new TransformGroup { Children = { scale, translation } },
+            };
+        }
+
+        private void OnCardRecycled(object sender, DependencyPropertyChangedEventArgs e) => RestoreCard();
+        private void OnCardUnloaded(object sender, RoutedEventArgs e) => RestoreCard();
+
+        private void RestoreCard()
+        {
+            if (_sourceCard is not { } card) return;
+            _sourceCard = null;
+            card.DataContextChanged -= OnCardRecycled;
+            card.Unloaded -= OnCardUnloaded;
+            card.BeginAnimation(OpacityProperty, null);
+        }
+
         internal void TrackDestination(EditorView editor, double offset)
         {
-            if (_snapshot == null) return;
+            if (_card == null) return;
             _destination = editor;
             _stageOffset = offset;
             editor.LayoutUpdated += UpdateDestination;
@@ -283,29 +453,100 @@ public partial class MainWindow
 
         private void UpdateDestination(object? sender, EventArgs e)
         {
-            if (_snapshot == null || _destination is not { } editor || !AdornedElement.IsAncestorOf(editor)) return;
-            var preview = editor.PreviewWell;
-            if (!preview.IsArrangeValid || preview.ActualWidth < 1 || preview.ActualHeight < 1) return;
-            var bounds = preview.TransformToAncestor(AdornedElement).TransformBounds(new Rect(preview.RenderSize));
+            if (_card == null || _destination is not { } editor) return;
+            var bounds = BoundsIn(AdornedElement, editor);
+            if (bounds.IsEmpty) return;
             bounds.Offset(_stageOffset, 0);
-            bounds.Intersect(new Rect(AdornedElement.RenderSize));
-            if (bounds.IsEmpty || bounds.Width < 1 || bounds.Height < 1) return;
-
-            // Match mpv's letterbox geometry instead of stretching the poster.
-            double factor = Math.Min(bounds.Width / _snapshot.Width, bounds.Height / _snapshot.Height);
-            var target = new Rect(bounds.X + (bounds.Width - _snapshot.Width * factor) / 2,
-                bounds.Y + (bounds.Height - _snapshot.Height * factor) / 2, _snapshot.Width * factor, _snapshot.Height * factor);
-            if (target == _target) return;
+            var preview = editor.PreviewWell;
+            var well = BoundsIn(AdornedElement, preview);
+            if (!well.IsEmpty) well.Offset(_stageOffset, 0);
+            var target = FitPoster(well);
+            if (bounds == _cardTarget && target == _target) return;
+            _cardTarget = bounds;
             _target = target;
             if (_movementStart == 0) _movementStart = Stopwatch.GetTimestamp();
-            var remaining = Movement - Stopwatch.GetElapsedTime(_movementStart);
+            var remaining = RemainingMovement;
+            Move(_cardScale, _cardTranslation, _cardOrigin.Size, bounds, remaining);
+            if (!target.IsEmpty) Move(_scale, _translation, _posterOrigin.Size, target, remaining);
+            if (!_revealing)
+            {
+                Animate(_card, OpacityProperty, .56, remaining);
+                AnimateCardClip(new Rect(_cardOrigin.Size), remaining);
+                if (_scrim != null) Animate(_scrim, OpacityProperty, .65, remaining);
+            }
+        }
 
-            Animate(_translation, TranslateTransform.XProperty, target.X, remaining);
-            Animate(_translation, TranslateTransform.YProperty, target.Y, remaining);
-            Animate(_scale, ScaleTransform.ScaleXProperty, factor, remaining);
-            Animate(_scale, ScaleTransform.ScaleYProperty, factor, remaining);
-            Animate(_snapshot, OpacityProperty, 1, remaining);
-            if (_scrim != null) Animate(_scrim, OpacityProperty, .55, remaining);
+        private Rect FitPoster(Rect well)
+        {
+            if (_snapshot?.Source is not ImageSource source || well.IsEmpty || source.Width <= 0 || source.Height <= 0)
+                return Rect.Empty;
+            double factor = Math.Min(well.Width / source.Width, well.Height / source.Height);
+            double width = source.Width * factor, height = source.Height * factor;
+            return new Rect(well.X + (well.Width - width) / 2, well.Y + (well.Height - height) / 2, width, height);
+        }
+
+        private TimeSpan RemainingMovement => _movementStart == 0 ? TimeSpan.Zero : Movement - Stopwatch.GetElapsedTime(_movementStart);
+
+        internal Task WaitForMovementAsync(CancellationToken token) =>
+            RemainingMovement is { Ticks: > 0 } remaining ? Task.Delay(remaining, token) : Task.CompletedTask;
+
+        internal Task RevealEditorAsync(EditorView editor, CancellationToken token)
+        {
+            // Layout now uses the final position. Keep tracking its preview well if the window is resized.
+            _stageOffset = 0;
+            _revealing = true;
+            Animate(editor, OpacityProperty, 1, Reveal);
+            if (_card != null) Animate(_card, OpacityProperty, 0, Reveal);
+            if (_snapshot != null && !_target.IsEmpty) Animate(_snapshot, OpacityProperty, 1, Reveal);
+            if (_scrim != null) Animate(_scrim, OpacityProperty, 0, Reveal);
+            return Task.Delay(Reveal, token);
+        }
+
+        internal Task ReturnAsync(EditorView editor, Rect from, Rect preview)
+        {
+            if (_card == null) return Task.CompletedTask;
+            Move(_cardScale, _cardTranslation, _cardOrigin.Size, from, TimeSpan.Zero);
+            Move(_cardScale, _cardTranslation, _cardOrigin.Size, _cardOrigin, Movement);
+            _cardClip.Rect = new Rect(_cardOrigin.Size);
+            AnimateCardClip(_visibleCard, Movement);
+            SetOpacity(_card, 0);
+            Animate(_card, OpacityProperty, 1, Movement);
+            Animate(editor, OpacityProperty, 0, Movement);
+            if (_snapshot != null && FitPoster(preview) is { IsEmpty: false } poster)
+            {
+                Move(_scale, _translation, _posterOrigin.Size, poster, TimeSpan.Zero);
+                Move(_scale, _translation, _posterOrigin.Size, _posterOrigin, Movement);
+                SetOpacity(_snapshot, 1);
+                Animate(_snapshot, OpacityProperty, 0, Movement);
+            }
+            return Task.Delay(Movement);
+        }
+
+        private void AnimateCardClip(Rect to, TimeSpan duration)
+        {
+            var from = _cardClip.Rect;
+            _cardClip.Rect = to;
+            _cardClip.BeginAnimation(RectangleGeometry.RectProperty, duration > TimeSpan.Zero
+                ? new RectAnimation(from, to, duration)
+                {
+                    FillBehavior = FillBehavior.Stop,
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                }
+                : null);
+        }
+
+        private static void Move(ScaleTransform scale, TranslateTransform translation, Size source, Rect to, TimeSpan duration)
+        {
+            Animate(translation, TranslateTransform.XProperty, to.X, duration);
+            Animate(translation, TranslateTransform.YProperty, to.Y, duration);
+            Animate(scale, ScaleTransform.ScaleXProperty, to.Width / source.Width, duration);
+            Animate(scale, ScaleTransform.ScaleYProperty, to.Height / source.Height, duration);
+        }
+
+        internal static void SetOpacity(UIElement element, double opacity)
+        {
+            element.BeginAnimation(OpacityProperty, null);
+            element.Opacity = opacity;
         }
 
         private static void Animate(DependencyObject target, DependencyProperty property, double value, TimeSpan remaining)
@@ -351,10 +592,17 @@ public partial class MainWindow
 
         private void ClearSnapshot()
         {
+            RestoreCard();
             if (_destination != null) _destination.LayoutUpdated -= UpdateDestination;
             _destination = null;
             if (_scrim != null) _layout.Children.Remove(_scrim);
             _scrim = null;
+            if (_card != null)
+            {
+                _layout.Children.Remove(_card);
+                _card.Source = null;
+                _card = null;
+            }
             if (_snapshot == null) return;
             _layout.Children.Remove(_snapshot);
             _snapshot.Source = null;

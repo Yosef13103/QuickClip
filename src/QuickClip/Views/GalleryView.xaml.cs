@@ -1000,7 +1000,11 @@ public partial class GalleryView : UserControl
         if (_dragged || IsCardControl(e.OriginalSource, sender) || ItemOf(sender) is not { } item) return;
         // While clips are being picked, a click picks; Ctrl+click always does.
         if (HasSelection || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) item.IsSelected = !item.IsSelected;
-        else OpenClip(item, sender as FrameworkElement);
+        else if (sender is FrameworkElement card)
+        {
+            if (AppProfile.IsPersonal) card.Focus();
+            OpenClip(item, card);
+        }
     }
 
     private bool IsAvailable(ClipItem item)
@@ -1017,6 +1021,20 @@ public partial class GalleryView : UserControl
         if (AppProfile.IsPersonal && card != null && CardOpenRequested is { } open)
             open(item.Path, card);
         else if (IsAvailable(item)) OpenRequested?.Invoke(item.Path);
+    }
+
+    internal FrameworkElement? FindRealizedCard(string path) => FindRealizedCard(Rows, path);
+
+    private static FrameworkElement? FindRealizedCard(DependencyObject root, string path)
+    {
+        if (root is Border { Name: "Card", IsVisible: true, DataContext: ClipItem clip } card &&
+            EditorSource.MatchesLoadedPreview(clip.Path, path))
+            return card;
+
+        // Search only the realized tree. Returning from the Editor must never scroll or realize rows.
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            if (FindRealizedCard(VisualTreeHelper.GetChild(root, i), path) is { } found) return found;
+        return null;
     }
 
     private void Play(ClipItem? item)
@@ -1218,7 +1236,7 @@ public partial class GalleryView : UserControl
             BeginRename(renameBox);
         else if (e.Key == Key.Space || e.Key == Key.Enter && (HasSelection || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)))
             item.IsSelected = !item.IsSelected;
-        else if (e.Key == Key.Enter) OpenClip(item);
+        else if (e.Key == Key.Enter) OpenClip(item, sender as FrameworkElement);
         else return;
         e.Handled = true;
     }

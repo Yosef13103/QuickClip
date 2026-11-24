@@ -4,7 +4,7 @@
              xmlns:local="clr-namespace:QuickClip"
              xmlns:views="clr-namespace:QuickClip.Views"
              xmlns:controls="clr-namespace:QuickClip.Controls"
-             AllowDrop="True">
+             AllowDrop="True" Background="{DynamicResource BackgroundBrush}">
 
     <UserControl.Resources>
         <ResourceDictionary>

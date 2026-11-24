@@ -54,7 +54,7 @@ public partial class EditorView
         _galleryUndo = null;
     }
 
-    internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token)
+    internal async Task<bool> PreparePreviewAsync(string path, CancellationToken token, Action? sourceOpened = null)
     {
         token.ThrowIfCancellationRequested();
         if (!await EnsurePreviewInitializedAsync().WaitAsync(token)) return false;
@@ -65,6 +65,7 @@ public partial class EditorView
             await OpenAsync(path, token);
             token.ThrowIfCancellationRequested();
             if (!SourceReady || !EditorSource.MatchesLoadedPreview(CurrentFile, path)) return false;
+            sourceOpened?.Invoke();
             return _previewReady || _previewEntry != 0 && await ready.Task.WaitAsync(token);
         }
         finally { _preparedPreview = null; }
@@ -193,6 +194,14 @@ public partial class EditorView
     }
 
     internal Task ResumePagePreviewAsync() => _pagePreviewSuspended ? RefreshSourceAsync() : Task.CompletedTask;
+
+    internal bool NativePreviewHidden => !Video.NativeVisible;
+
+    internal bool HidePreviewForGalleryTransition()
+    {
+        Video.HideNativeSurface();
+        return !Video.NativeVisible;
+    }
 
     private void ReactivateNativePreview()
     {

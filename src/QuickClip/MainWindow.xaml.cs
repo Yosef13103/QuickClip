@@ -119,6 +119,7 @@ public partial class MainWindow : Window
 
     public async Task OpenInEditorAsync(string path)
     {
+        _galleryOriginPath = null;
         var clips = Gallery.IsVisible ? Gallery.EditorNavigationPaths() :
             _player?.IsVisible == true ? _player.EditorNavigationPaths() : Array.Empty<string>();
         if (await ShowPageAsync(EditorPage))
@@ -268,7 +269,19 @@ public partial class MainWindow : Window
             if (_closing || request != _pageRequest) operation?.Cancel();
             return false;
         }
-        ShowPage(page);
+        if (current is EditorView editorLeaving && page != current)
+        {
+            var origin = _galleryOriginPath;
+            _galleryOriginPath = null;
+            if (page == Gallery && AnimateGalleryTransition && origin != null &&
+                EditorSource.MatchesLoadedPreview(editorLeaving.CurrentFile, origin))
+            {
+                await ReturnToGalleryAsync(editorLeaving, origin);
+                if (_closing || request != _pageRequest) return false;
+            }
+            else ShowPage(page);
+        }
+        else ShowPage(page);
         operation?.Complete();
         return true;
     }
@@ -281,7 +294,7 @@ public partial class MainWindow : Window
         SettingsNav.IsChecked = page == _settings;
     }
 
-    private void ShowPage(UIElement page)
+    private void ShowPage(UIElement page, bool queueEditorFocus = true, bool keepEditorVisual = false)
     {
         if (page != _editor && _editor is { } editor)
         {
@@ -295,7 +308,7 @@ public partial class MainWindow : Window
             _player.Unload();
         }
         foreach (UIElement child in Pages.Children)
-            if (child != _galleryStagedEditor || child == page)
+            if ((child != _galleryStagedEditor || child == page) && (!keepEditorVisual || child != _editor))
                 child.Visibility = child == page ? Visibility.Visible : Visibility.Collapsed;
         SetNavigation(page);
         if (page == _editor)
@@ -303,7 +316,7 @@ public partial class MainWindow : Window
             _editor.RefreshTheme();
             _ = _editor.ResumePagePreviewAsync();
             _ = _editor.RefreshMetadataOnReturnAsync();
-            Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
+            if (queueEditorFocus) Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
         }
         if (page == _player) Dispatcher.BeginInvoke(_player.FocusPlayer, DispatcherPriority.Input);
         if (page == _settings) _settings.Refresh();
