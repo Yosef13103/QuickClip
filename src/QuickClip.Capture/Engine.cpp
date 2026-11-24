@@ -60,8 +60,11 @@ namespace qc
                 sourceFirstKeyStartsSession_ = sequence_ == 1;
             }
         }
+        else newestAudioUs_ = std::max(newestAudioUs_, timeUs);
         // Keep a little more than the window so a keyframe at or before its start is always there.
-        int64_t cutoff = newestVideoUs_ - windowUs_ - 2000000;
+        // Without video (not started yet or invalidated) audio alone must still stay bounded.
+        const int64_t reference = newestVideoUs_ >= 0 ? newestVideoUs_ : newestAudioUs_;
+        int64_t cutoff = reference - windowUs_ - 2000000;
         while (!entries_.empty() && entries_.front().timeUs < cutoff)
         {
             bytes_ -= entries_.front().packet->size;
@@ -133,7 +136,15 @@ namespace qc
         {
             if (e.timeUs >= start && e.timeUs <= toUs)
             {
-                result.push_back({ av_packet_clone(e.packet), e.stream, e.timeUs, e.key, e.sequence, e.source, e.discordLayout });
+                AVPacket* clone = av_packet_clone(e.packet);
+                if (!clone)
+                {
+                    // A partial snapshot would silently drop media; release it and report nothing retained.
+                    for (auto& copied : result) av_packet_free(&copied.packet);
+                    result.clear();
+                    return result;
+                }
+                result.push_back({ clone, e.stream, e.timeUs, e.key, e.sequence, e.source, e.discordLayout });
                 if (!span || e.stream != 0) continue;
                 if (e.timeUs == start && e.key && !span->firstSource) span->firstSource = e.source;
                 if (e.timeUs >= span->lastUs)
@@ -215,6 +226,7 @@ namespace qc
         latestSource_ = 0;
         sourceFirstKeyUs_ = -1;
         sourceFirstKeyStartsSession_ = false;
+        newestAudioUs_ = -1;
     }
 
     // ---------------------------------------------------------------------------------------------
