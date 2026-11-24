@@ -791,6 +791,32 @@ extern "C"
         return ring.TryMemoryStats(memory) && memory.audioPackets > 0 && memory.audioPackets <= 305;
     }
 
+    // Video stalls after its first keyframes while audio continues: audio must stay bounded, video and
+    // its keyframe must be kept intact, and a snapshot must still start at that keyframe.
+    __declspec(dllexport) int qc_test_stalled_video_audio_bound()
+    {
+        qc::PacketRing ring(1'000'000);
+        auto push = [&](int stream, int64_t timeUs, bool key) {
+            auto* packet = av_packet_alloc();
+            if (!packet) return false;
+            if (av_new_packet(packet, 1) < 0) { av_packet_free(&packet); return false; }
+            ring.Push(packet, stream, timeUs, key);
+            return true;
+        };
+        if (!push(0, 0, true) || !push(0, 33'000, false)) return 0;
+        for (int64_t i = 0; i < 10'000; ++i)
+            if (!push(1, i * 10'000, true)) return 0;
+        QcReplayMemoryStats memory{};
+        if (!ring.TryMemoryStats(memory) || memory.videoPackets != 2 || memory.audioPackets == 0 ||
+            memory.audioPackets > 305) return 0;
+        int64_t startUs = -1;
+        auto entries = ring.Snapshot(0, 100'000'000, startUs);
+        bool ok = startUs == 0;
+        int video = 0;
+        for (auto& e : entries) { if (e.stream == 0) ++video; av_packet_free(&e.packet); }
+        return ok && video == 2;
+    }
+
     __declspec(dllexport) int qc_test_stopped_replay_ownership()
     {
         return qc::Engine::TestStoppedReplayOwnership();

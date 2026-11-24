@@ -102,6 +102,14 @@ public sealed class ReplayRuntimeTests
         Assert.Equal(1, qc_test_audio_only_ring_bound());
     }
 
+    [Fact]
+    public void Audio_stays_bounded_when_video_stalls_after_initial_frames()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Assert.Equal(1, qc_test_stalled_video_audio_bound());
+    }
+
     private static void AssertMemory(CaptureEngine.ReplayMemoryStats memory, int frames, int seconds)
     {
         Assert.Equal(100L * frames, memory.VideoPayloadBytes);
@@ -272,4 +280,7 @@ public sealed class ReplayRuntimeTests
 
     [DllImport("QuickClipCapture.dll")]
     private static extern int qc_test_audio_only_ring_bound();
+
+    [DllImport("QuickClipCapture.dll")]
+    private static extern int qc_test_stalled_video_audio_bound();
 }

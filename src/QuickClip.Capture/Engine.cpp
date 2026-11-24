@@ -71,6 +71,23 @@ namespace qc
             av_packet_free(&entries_.front().packet);
             entries_.pop_front();
         }
+        // Video that stalls after its first frames pins the reference above, so audio would otherwise grow
+        // without bound. Audio older than its own window plus slack can never be part of a replay that
+        // ends at the newest audio, so trim it independently. Video and keyframes are left untouched.
+        if (stream != 0 && newestVideoUs_ >= 0 && newestAudioUs_ - newestVideoUs_ > 2000000)
+        {
+            const int64_t audioCutoff = newestAudioUs_ - windowUs_ - 2000000;
+            for (auto it = entries_.begin(); it != entries_.end();)
+            {
+                if (it->stream != 0 && it->timeUs < audioCutoff)
+                {
+                    bytes_ -= it->packet->size;
+                    av_packet_free(&it->packet);
+                    it = entries_.erase(it);
+                }
+                else ++it;
+            }
+        }
     }
 
     void PacketRing::Position(QcReplayPosition& position, int64_t* sourceStartUs)
@@ -128,23 +145,25 @@ namespace qc
         if (requiredSource && std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
             return entry.stream == 0 && entry.timeUs >= start && entry.timeUs <= toUs && entry.source != requiredSource;
         })) return {};
+        // A partial snapshot would silently drop media; release it and report nothing retained.
+        auto release = [&] { for (auto& copied : result) av_packet_free(&copied.packet); result.clear(); };
         std::map<int64_t, int64_t> offsets;
         AudioHistory retained{};
-        for (int i = 0; i < count; ++i) offsets.emplace(anchors[i].sequence, -1);
+        try
+        {
+            for (int i = 0; i < count; ++i) offsets.emplace(anchors[i].sequence, -1);
+            result.reserve(entries_.size());
+        }
+        catch (const std::bad_alloc&) { startUs = -1; return result; }
         if (span) *span = { start, start, latest - firstKey, -1, 0, 0 };
         for (const auto& e : entries_)
         {
             if (e.timeUs >= start && e.timeUs <= toUs)
             {
                 AVPacket* clone = av_packet_clone(e.packet);
-                if (!clone)
-                {
-                    // A partial snapshot would silently drop media; release it and report nothing retained.
-                    for (auto& copied : result) av_packet_free(&copied.packet);
-                    result.clear();
-                    return result;
-                }
-                result.push_back({ clone, e.stream, e.timeUs, e.key, e.sequence, e.source, e.discordLayout });
+                if (!clone) { release(); return result; }
+                try { result.push_back({ clone, e.stream, e.timeUs, e.key, e.sequence, e.source, e.discordLayout }); }
+                catch (const std::bad_alloc&) { av_packet_free(&clone); release(); return result; }
                 if (!span || e.stream != 0) continue;
                 if (e.timeUs == start && e.key && !span->firstSource) span->firstSource = e.source;
                 if (e.timeUs >= span->lastUs)
@@ -2213,8 +2232,16 @@ namespace qc
             matroska ? "matroska" : "mp4", utf8.c_str());
         if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); freeEntries(); return false; }
 
+        auto failStream = [&] {
+            error = "Couldn't create the clip: out of memory";
+            avformat_free_context(out);
+            freeEntries();
+            return false;
+        };
         AVStream* vs = avformat_new_stream(out, nullptr);
-        avcodec_parameters_copy(vs->codecpar, video->params);
+        if (!vs) return failStream();
+        ret = avcodec_parameters_copy(vs->codecpar, video->params);
+        if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); avformat_free_context(out); freeEntries(); return false; }
         vs->codecpar->codec_tag = 0;
         vs->time_base = video->timeBase;
         vs->avg_frame_rate = AVRational{ shared_->fps, 1 };
@@ -2222,7 +2249,9 @@ namespace qc
         if (hybridAudio_)
         {
             AVStream* mix = avformat_new_stream(out, nullptr);
-            avcodec_parameters_from_context(mix->codecpar, playbackMixEncoder_.Context());
+            if (!mix) return failStream();
+            ret = avcodec_parameters_from_context(mix->codecpar, playbackMixEncoder_.Context());
+            if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); avformat_free_context(out); freeEntries(); return false; }
             mix->codecpar->codec_tag = 0;
             mix->time_base = AVRational{ 1, SampleRate };
             mix->disposition = AV_DISPOSITION_DEFAULT;
@@ -2233,7 +2262,9 @@ namespace qc
         for (const auto& track : tracks_)
         {
             AVStream* as = avformat_new_stream(out, nullptr);
-            avcodec_parameters_from_context(as->codecpar, track->encoder.Context());
+            if (!as) return failStream();
+            ret = avcodec_parameters_from_context(as->codecpar, track->encoder.Context());
+            if (ret < 0) { error = "Couldn't create the clip: " + AvError(ret); avformat_free_context(out); freeEntries(); return false; }
             as->codecpar->codec_tag = 0;
             as->time_base = AVRational{ 1, SampleRate };
             if (hybridAudio_) as->disposition = 0;
