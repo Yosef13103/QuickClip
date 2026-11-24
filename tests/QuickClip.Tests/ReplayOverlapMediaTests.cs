@@ -132,6 +132,13 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.Equal(span.First, source.Packets.Source.FirstUs);
         Assert.Equal(span.Last, source.LastFrameUs);
         Assert.Equal((await FrameHashesAsync(master))[90..151], await FrameHashesAsync(visible));
+
+        // Registration refusal keeps the media but leaves no orphaned proof sidecar.
+        Snapshot(master, staged, switchUs, 5_023_000, switchUs: switchUs);
+        string unregistered = StandardReplayPublication.Publish(receipt with { VideoOutput = null }, directory,
+            "Unregistered", () => true, new object(), catalog);
+        Assert.True(File.Exists(unregistered));
+        Assert.False(File.Exists(SharedReplayStore.ProofPath(unregistered)));
     }
 
     [Fact]
@@ -199,6 +206,16 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         index = new LibraryIndex(database);
         await index.ReconcileAsync(rootId);
         Assert.Equal(id, Assert.Single(await index.ReadGalleryAsync(rootId, null)).Details.IndexId);
+        var combinedPlayback = SharedReplayManifest.Read(combined.Path).OpenMpvEdl(combined.Path, settings);
+        using (combinedPlayback.Sources)
+            await Assert.ThrowsAsync<LibraryConflictException>(() => index.UndoReplayUnionAsync(settings, default));
+        Assert.Equal(id, Assert.Single(await index.ReadGalleryAsync(rootId, null)).Details.IndexId);
+        // An edit draft on the visible result protects it from being hidden by Undo.
+        var resultStamp = MediaSource.Capture(combined.Path).Stamp;
+        await index.SaveEditDraftAsync(combined.Path, resultStamp, null, editDraft);
+        await Assert.ThrowsAsync<LibraryConflictException>(() => index.UndoReplayUnionAsync(settings, default));
+        Assert.Equal(id, Assert.Single(await index.ReadGalleryAsync(rootId, null)).Details.IndexId);
+        await index.SaveEditDraftAsync(combined.Path, resultStamp, editDraft.Serialize(), null);
         Assert.True(await index.UndoReplayUnionAsync(settings, default));
         await index.ReconcileAsync(rootId);
         var restored = await index.ReadGalleryAsync(rootId, null);

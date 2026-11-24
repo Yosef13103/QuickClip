@@ -31,18 +31,31 @@ internal static class StandardReplayPublication
                 mediaStamp is not { Identity: not null })
                 return path;
 
+            string finalProof = SharedReplayStore.ProofPath(path);
+            bool registered = false;
+            bool movedProof = false;
             try
             {
-                string finalProof = SharedReplayStore.ProofPath(path);
                 File.Move(stagedProof, finalProof);
+                movedProof = true;
                 var publishedProof = MediaSource.Capture(finalProof);
                 if (publishedProof.Stamp == proof.Stamp)
-                    catalog.Register(staged with { Path = path }, publishedProof, mediaStamp, standard: true);
+                    registered = catalog.Register(staged with { Path = path }, publishedProof, mediaStamp, standard: true) != null;
             }
             catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException or
                 Microsoft.Data.Sqlite.SqliteException or InvalidDataException or ArgumentException)
             {
                 Log.Essential(DiagnosticCategory.Library, "Replay saved without overlap registration", ex);
+            }
+            if (movedProof && !registered)
+            {
+                // Unregistered proof is never read; remove only the sidecar, keep the media.
+                try
+                {
+                    if (MediaSource.Capture(finalProof).Stamp == proof.Stamp)
+                        File.Delete(finalProof);
+                }
+                catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { }
             }
             return path;
         }

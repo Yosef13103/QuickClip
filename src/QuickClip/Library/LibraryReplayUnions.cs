@@ -248,6 +248,8 @@ internal sealed partial class LibraryIndex
         foreach (var (id, predecessor) in active)
         {
             cancellation.ThrowIfCancellationRequested();
+            using var visibility = ReserveUndoVisibility(db, tx, id);
+            if (visibility == null) continue;
             using var reads = HoldUndoSources(db, tx, id, predecessor, settings, cancellation);
             if (reads == null) continue;
             Execute(db, tx, """
@@ -263,6 +265,32 @@ internal sealed partial class LibraryIndex
         return false;
     });
 
+    private static IDisposable? ReserveUndoVisibility(SqliteConnection db, SqliteTransaction tx, string id)
+    {
+        MediaSource result;
+        using (var command = Command(db, tx, """
+            SELECT result_path,result_created,result_modified,result_bytes,result_identity
+            FROM replay_unions WHERE clip_id=$id AND active=1;
+            """, ("$id", id)))
+        using (var reader = command.ExecuteReader())
+        {
+            if (!reader.Read()) return null;
+            result = ReadSource(reader, 0);
+        }
+        try
+        {
+            using var handle = result.OpenVerified();
+            Guid[] replayIds = SharedReplayManifest.IsManifest(result.Path)
+                ? [SharedReplayManifest.Read(LibraryFiles.StablePath(handle)).Id] : [];
+            return MediaOwnership.Current.TryReserveVisibility([result], replayIds);
+        }
+        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
+            ex is ExportException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
     private static IDisposable? HoldUndoSources(SqliteConnection db, SqliteTransaction tx, string id,
         string? predecessor, AppSettings settings, CancellationToken cancellation)
     {
@@ -275,6 +303,24 @@ internal sealed partial class LibraryIndex
             while (reader.Read()) originals.Add(ReadSource(reader, 0));
         var footage = new List<MediaSource>();
         if (originals.Count == 0) return null;
+        // The visible result is about to be hidden: require it to be current,
+        // unedited (no draft) and leased for the whole transaction.
+        using (var current = Command(db, tx, """
+            SELECT u.result_path,u.result_created,u.result_modified,u.result_bytes,u.result_identity,
+                u.media_path,u.media_created,u.media_modified,u.media_bytes,u.media_identity
+            FROM replay_unions u JOIN clips c ON c.id=u.clip_id JOIN roots r ON r.id=c.root_id
+            WHERE u.clip_id=$id AND u.active=1 AND c.hidden=0 AND c.availability=0
+                AND r.availability=0 AND c.path=u.result_path AND c.file_id=u.result_identity
+                AND c.created_ticks=u.result_created AND c.modified_ticks=u.result_modified AND c.bytes=u.result_bytes
+                AND NOT EXISTS(SELECT 1 FROM edit_drafts d WHERE d.file_id=c.file_id
+                    AND d.created_ticks=c.created_ticks AND d.modified_ticks=c.modified_ticks AND d.bytes=c.bytes);
+            """, ("$id", id)))
+        using (var reader = current.ExecuteReader())
+        {
+            if (!reader.Read()) return null;
+            footage.Add(ReadSource(reader, 0));
+            footage.Add(ReadSource(reader, 5));
+        }
         if (predecessor != null)
         {
             using var previous = Command(db, tx, """
@@ -300,7 +346,7 @@ internal sealed partial class LibraryIndex
                 using var handle = source.OpenVerified();
                 footage.AddRange(SharedReplayManifest.Read(LibraryFiles.StablePath(handle)).ResolveSources(source.Path, settings));
             }
-            return MediaSource.HoldVerifiedReads(originals.Concat(footage), cancellation);
+            return MediaSource.HoldVerifiedReads(originals.Concat(footage).Distinct(), cancellation);
         }
         catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
             ex is ExportException or InvalidDataException or System.Text.Json.JsonException)
