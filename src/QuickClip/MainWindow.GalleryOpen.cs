@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using QuickClip.Gallery;
@@ -189,7 +190,7 @@ public partial class MainWindow
         {
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(12, 12, 12, 24), Padding = new Thickness(12, 8, 8, 8),
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(8), MaxWidth = 720,
         };
         private readonly TextBlock _message = new()
         {
@@ -264,7 +265,15 @@ public partial class MainWindow
             _feedback.SetResourceReference(Border.BackgroundProperty, "ElevatedSurfaceBrush");
             _layout.Children.Add(_feedback);
             _layer?.Add(this);
+
+            // The opaque cover must also own the keyboard: otherwise Enter/Delete/arrows would
+            // still reach the Gallery card underneath. Remember the origin to restore on cancel.
+            AutomationProperties.SetName(_layout, "Opening recording");
+            _returnFocus = Keyboard.FocusedElement as IInputElement;
+            Dispatcher.BeginInvoke(() => { if (!IsDisposed && !_retry.IsVisible) _cancel.Focus(); }, DispatcherPriority.Loaded);
         }
+
+        private readonly IInputElement? _returnFocus;
 
         private static Border Placeholder(string text, string brush)
         {
@@ -287,6 +296,7 @@ public partial class MainWindow
             _retry.Visibility = Visibility.Visible;
             _retry.Click += (_, _) => retry();
             _cancel.Content = "Dismiss";
+            Dispatcher.BeginInvoke(() => { if (!IsDisposed) _retry.Focus(); }, DispatcherPriority.Loaded);
         }
 
         protected override int VisualChildrenCount => 1;
@@ -305,7 +315,9 @@ public partial class MainWindow
         {
             if (IsDisposed) return;
             IsDisposed = true;
+            bool ownedFocus = _layout.IsKeyboardFocusWithin;
             _layer?.Remove(this);
+            if (ownedFocus && _returnFocus is UIElement { IsVisible: true } origin) origin.Focus();
         }
     }
 }
