@@ -247,6 +247,7 @@ internal static partial class CaptureEngine
     internal static VideoLoss VideoSourceLoss() => (VideoLoss)qc_video_source_lost();
     internal static bool HasVideoOutput() => qc_has_video_output() != 0;
     internal static bool TestAuthorizedVideoInvalidation(bool stall) => qc_test_authorized_video_invalidation(stall ? 1 : 0) != 0;
+    internal static bool TestWindowItemRefusal(int hr) => qc_test_window_item_refusal(hr) != 0;
     internal static bool TestGameVideoInvalidation(MonitorBackend backend, bool stall) => qc_test_game_video_invalidation((int)backend, stall ? 1 : 0) != 0;
 
     /// <summary>Starts screen capture again (the display changed, so the running capture may have gone stale).</summary>
@@ -398,6 +399,7 @@ internal static partial class CaptureEngine
     [DllImport(Dll)] private static extern int qc_video_source_lost();
     [DllImport(Dll)] private static extern int qc_has_video_output();
     [DllImport(Dll)] private static extern int qc_test_authorized_video_invalidation(int stall);
+    [DllImport(Dll)] private static extern int qc_test_window_item_refusal(int hr);
     [DllImport(Dll)] private static extern int qc_test_game_video_invalidation(int backend, int stall);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save(string path, int seconds, string title, [Out] char[] error, int errorLength);
     [DllImport(Dll)] private static extern int qc_get_stats(out Stats stats);

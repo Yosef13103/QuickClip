@@ -1,5 +1,6 @@
 // C API used by the QuickClip app (see QuickClip/Recording/CaptureEngine.cs).
 #include "Engine.h"
+#include "GroupCapture.h"
 #include <algorithm>
 #include <cmath>
 #include <future>
@@ -558,6 +559,11 @@ extern "C"
     __declspec(dllexport) int qc_test_authorized_video_invalidation(int stall)
     {
         return qc::Engine::TestAuthorizedVideoInvalidation(3, stall != 0);
+    }
+
+    __declspec(dllexport) int qc_test_window_item_refusal(int32_t hr)
+    {
+        return qc::WindowItemRefusal(static_cast<HRESULT>(hr));
     }
 
     __declspec(dllexport) int qc_test_game_video_invalidation(int backend, int stall)

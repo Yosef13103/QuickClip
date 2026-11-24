@@ -33,6 +33,20 @@ public sealed class CaptureEngineTests(MediaFixture media, Xunit.Abstractions.IT
         Assert.True(CaptureEngine.TestGameVideoInvalidation((CaptureEngine.MonitorBackend)backend, stall));
     }
 
+    [Theory]
+    [InlineData(unchecked((int)0x80070057), true)] // E_INVALIDARG
+    [InlineData(unchecked((int)0x80004001), true)] // E_NOTIMPL
+    [InlineData(unchecked((int)0x80070032), true)] // ERROR_NOT_SUPPORTED
+    [InlineData(unchecked((int)0x80070005), false)] // E_ACCESSDENIED
+    [InlineData(unchecked((int)0x8007000E), false)] // E_OUTOFMEMORY
+    [InlineData(unchecked((int)0x80004005), false)] // E_FAIL
+    [InlineData(0, false)]
+    public void Only_specific_item_acquisition_refusals_allow_fallback(int hr, bool refused)
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        Assert.Equal(refused, CaptureEngine.TestWindowItemRefusal(hr));
+    }
+
     [Fact]
     public void Display_dimensions_use_physical_source_modes_and_report_all_apis()
     {
