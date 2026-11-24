@@ -56,6 +56,7 @@ public partial class MainWindow
                 editor = _galleryStagedEditor = EditorPage;
                 editor.RenderTransform = new TranslateTransform(-Math.Max(2048, Pages.ActualWidth + 512), 0);
                 editor.IsHitTestVisible = false;
+                editor.HoldPreviewReveal = true;
                 editor.Visibility = Visibility.Visible;
                 var order = Gallery.EditorNavigationPaths();
                 if (!await editor.PreparePreviewAsync(path, token))
@@ -70,6 +71,7 @@ public partial class MainWindow
                 editor.IsHitTestVisible = true;
                 ShowPage(editor);
                 committed = true;
+                editor.RevealPreviewAfterPresentation();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -88,7 +90,7 @@ public partial class MainWindow
                 if (ReferenceEquals(_galleryOpenVisual, visual)) _galleryOpenVisual = null;
                 if (editor != null)
                 {
-                    if (!committed) editor.Visibility = Visibility.Collapsed;
+                    if (!committed) { editor.HoldPreviewReveal = false; editor.Visibility = Visibility.Collapsed; }
                     editor.RenderTransform = Transform.Identity;
                     editor.IsHitTestVisible = true;
                     _galleryStagedEditor = null;

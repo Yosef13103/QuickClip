@@ -34,6 +34,23 @@ public partial class EditorView
         finally { _preparedPreview = null; }
     }
 
+    /// <summary>Set by Gallery while the editor is staged off-screen; the native preview stays hidden.</summary>
+    internal bool HoldPreviewReveal { get; set; }
+
+    /// <summary>Reveals the native preview once the editor page has been presented and the source is still current.</summary>
+    internal void RevealPreviewAfterPresentation()
+    {
+        HoldPreviewReveal = false;
+        long entry = _previewEntry;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_closed || HoldPreviewReveal || !IsVisible || !_previewReady || !SourceReady ||
+                entry != _previewEntry || _media == null) return;
+            Video.Visibility = Visibility.Visible;
+            QueueNativePreviewRepaint();
+        }, DispatcherPriority.Render);
+    }
+
     private void ShowPreviewLoading()
     {
         Video.Visibility = Visibility.Hidden;
@@ -93,7 +110,9 @@ public partial class EditorView
             _previewReady = true;
             _preparedPreview?.TrySetResult(true);
             _idle = false;
-            Video.Visibility = Visibility.Visible;
+            // While staged behind Gallery, the HWND ignores WPF's RenderTransform; keep it hidden
+            // until the editor page is actually presented (see RevealPreviewAfterPresentation).
+            if (EditorSource.CanRevealPreview(HoldPreviewReveal)) Video.Visibility = Visibility.Visible;
             PlayButton.IsEnabled = true;
             EmptySourceHint.Visibility = Visibility.Collapsed;
             Video.DisableChildWindows();

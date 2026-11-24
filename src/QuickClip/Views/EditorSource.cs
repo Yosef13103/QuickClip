@@ -30,6 +30,8 @@ internal static class EditorSource
         }
     }
 
+    internal static bool CanRevealPreview(bool holdReveal) => !holdReveal;
+
     internal static bool CanInitializePreview(bool closed, bool initializing, bool playerExists) =>
         !closed && !initializing && !playerExists;
 

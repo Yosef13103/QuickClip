@@ -84,6 +84,12 @@ public sealed class EditorSourceTests : IDisposable
             windowVisible, minimized, editorVisible, sourceReady, previewLoaded, hasMedia));
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Native_preview_is_not_revealed_while_staged_behind_gallery(bool hold, bool expected) =>
+        Assert.Equal(expected, EditorSource.CanRevealPreview(hold));
+
+    [Theory]
     [InlineData(false, false, false, true)]
     [InlineData(false, true, false, false)]
     [InlineData(false, false, true, false)]
