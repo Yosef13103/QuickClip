@@ -2,15 +2,41 @@ namespace QuickClip.Recording;
 
 internal sealed partial class Recorder
 {
+    private readonly object _cameraConsent = new();
     private CameraOptions? _appliedCamera;
     private bool _cameraConfigured;
+    private bool _cameraRevocationPending;
     private int _cameraUpdateQueued;
 
-    internal bool SaveCamera(CameraOptions options)
+    internal bool SaveCamera(CameraOptions options) => SaveCamera(options, RevokeCamera);
+
+    internal bool SaveCamera(CameraOptions options, Func<bool> revoke)
     {
-        if (!AppSettings.Current.TrySave(camera: options)) return false;
+        bool saved;
+        lock (_cameraConsent)
+        {
+            var settings = AppSettings.Current;
+            var previous = settings.Camera;
+            bool revoking = previous.PreferenceStatus == CameraStatus.Waiting &&
+                (options.PreferenceStatus != CameraStatus.Waiting || previous.DeviceId != options.DeviceId);
+            // Serialize with ApplyCamera without waiting for the recorder gate.
+            // Keep admission closed if either native acknowledgement or persistence fails.
+            if (revoking) _cameraRevocationPending = true;
+            saved = (!revoking || revoke()) && settings.TrySave(camera: options);
+            if (revoking && saved) _cameraRevocationPending = false;
+        }
         UpdateCamera();
-        return true;
+        return saved;
+    }
+
+    private static bool RevokeCamera()
+    {
+        try { return CaptureEngine.ConfigureCamera(null, false, false, default) == CaptureEngine.CameraConfiguration.Applied; }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
+        {
+            // An engine without camera exports cannot submit PiP.
+            return true;
+        }
     }
 
     internal void UpdateCamera()
@@ -30,26 +56,28 @@ internal sealed partial class Recorder
     // No camera operation starts, switches or restarts a recording graph.
     private void ApplyCamera()
     {
-        var settings = AppSettings.Current;
-        var options = settings.Camera;
-        var requested = options.MayOpen(AppProfile.IsPersonal, settings.RecordingEnabled, CameraGraphAuthorized(settings))
-            ? options : null;
-        if (requested == _appliedCamera) return;
-        try
+        lock (_cameraConsent)
         {
-            if (requested == null)
+            var settings = AppSettings.Current;
+            var options = settings.Camera;
+            var requested = !_cameraRevocationPending &&
+                options.MayOpen(AppProfile.IsPersonal, settings.RecordingEnabled, CameraGraphAuthorized(settings))
+                ? options : null;
+            if (requested == _appliedCamera) return;
+            try
             {
-                CaptureEngine.ConfigureCamera(null, false, false, default);
+                var result = requested == null
+                    ? CaptureEngine.ConfigureCamera(null, false, false, default)
+                    : CaptureEngine.ConfigureCamera(requested.DeviceId, true, true, requested.Layout);
+                if (result == CaptureEngine.CameraConfiguration.Busy) return;
+                _cameraConfigured = requested != null && result == CaptureEngine.CameraConfiguration.Applied;
+            }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
+            {
                 _cameraConfigured = false;
             }
-            else
-                _cameraConfigured = CaptureEngine.ConfigureCamera(requested.DeviceId, true, true, requested.Layout);
+            _appliedCamera = requested;
         }
-        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
-        {
-            _cameraConfigured = false;
-        }
-        _appliedCamera = requested;
     }
 
     internal CaptureEngine.CameraPreview ReadCamera(byte[]? pixels = null, int[]? info = null)

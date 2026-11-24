@@ -121,7 +121,7 @@ public partial class SettingsView
         if (options.DeviceId is { Length: > 0 } id && !choices.Any(choice => choice.Id == id))
         {
             string name = options.DeviceName ?? "Selected camera";
-            bool missing = devices != null;
+            bool missing = options.Enabled && devices != null;
             choices.Add(new(id, missing ? $"{name} (disconnected)" : name, missing));
         }
         return [.. choices];
@@ -160,7 +160,9 @@ public partial class SettingsView
 
     private bool SaveCamera(CameraOptions options)
     {
+        bool wasEnabled = AppSettings.Current.Camera.Enabled;
         _cameraSaveFailed = !Recorder.Instance.SaveCamera(options);
+        if (!_cameraSaveFailed && wasEnabled != options.Enabled) SetCameraPicker();
         RefreshCameraPreview();
         App.Host?.RefreshRecordingIndicator();
         return !_cameraSaveFailed;
@@ -185,7 +187,8 @@ public partial class SettingsView
             !CameraPicker.IsDropDownOpen)
             _ = RefreshCamerasAsync();
 
-        bool missing = CameraPicker.SelectedItem is CameraChoice { Missing: true };
+        bool missing = options.PreferenceStatus == CameraStatus.Waiting &&
+            CameraPicker.SelectedItem is CameraChoice { Missing: true };
         if (options.PreferenceStatus == CameraStatus.Waiting && !missing && Recorder.Instance.IsRunning)
         {
             _cameraPixels ??= new byte[CaptureEngine.CameraPreviewCapacity];
@@ -209,7 +212,7 @@ public partial class SettingsView
         else _cameraBitmap = null;
         CameraPreviewImage.Source = _cameraBitmap;
         CameraPreviewLabel.Text = live ? "Live PiP preview" : "PiP layout guide · live preview during recording";
-        string message = _cameraSaveFailed ? "Could not save camera settings." :
+        string message = _cameraSaveFailed ? "Could not apply camera settings." :
             missing ? "Camera disconnected. Reconnect the selected camera or choose another device." :
             preview.Status switch
             {

@@ -547,7 +547,7 @@ internal sealed class AppHost : IDisposable
                 if (recorder.SaveCamera(settings.Camera with { Visible = !settings.Camera.Visible }))
                     RefreshRecordingIndicator();
                 else
-                    NotifySource("Could not save camera preference", "Camera visibility has not changed.");
+                    NotifySource("Could not apply camera preference", "Camera visibility change was not confirmed.");
                 break;
         }
     }

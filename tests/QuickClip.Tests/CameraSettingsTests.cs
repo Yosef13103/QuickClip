@@ -3,6 +3,8 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
+using System.Reflection;
 using QuickClip.Recording;
 using QuickClip.Shell;
 using QuickClip.Views;
@@ -12,6 +14,61 @@ namespace QuickClip.Tests;
 [Collection("WPF controls")]
 public sealed class CameraSettingsTests
 {
+    private const BindingFlags InstancePrivate = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    [Fact]
+    public async Task Hide_requires_native_acknowledgement_even_while_recorder_gate_is_held()
+    {
+        var recorder = Recorder.Instance;
+        var gate = typeof(Recorder).GetField("_gate", InstancePrivate)!.GetValue(recorder)!;
+        var settings = AppSettings.Current;
+        var before = settings.Camera;
+        var visible = new CameraOptions { Enabled = true, DeviceId = "synthetic-camera" };
+        var hidden = visible with { Visible = false };
+        var timeout = TimeSpan.FromSeconds(5);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseGate = new ManualResetEventSlim();
+        using var acknowledge = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                entered.SetResult();
+                releaseGate.Wait(timeout);
+            }
+        });
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            settings.Camera = visible;
+            Assert.False(await Task.Run(() => recorder.SaveCamera(hidden, () => false)).WaitAsync(timeout));
+            Assert.Equal(visible, settings.Camera);
+            Assert.Equal(CameraStatus.Waiting, recorder.ReadCamera().Status);
+
+            var save = Task.Run(() => recorder.SaveCamera(hidden, () =>
+            {
+                revoked.SetResult();
+                return acknowledge.Wait(timeout);
+            }));
+            await revoked.Task.WaitAsync(timeout);
+            Assert.Equal(visible, settings.Camera);
+            Assert.False(save.IsCompleted);
+            acknowledge.Set();
+            Assert.True(await save.WaitAsync(timeout));
+            Assert.False(holder.IsCompleted);
+            Assert.Equal(CameraStatus.Hidden, recorder.ReadCamera().Status);
+        }
+        finally
+        {
+            acknowledge.Set();
+            releaseGate.Set();
+            await holder.WaitAsync(timeout);
+            recorder.SaveCamera(hidden, () => true);
+            settings.Camera = before;
+        }
+    }
+
     [Fact]
     public void Camera_and_hud_opt_ins_are_independent_and_camera_preferences_survive_reload()
     {
@@ -66,6 +123,10 @@ public sealed class CameraSettingsTests
         var missing = Assert.Single(SettingsView.CameraChoices(saved, [other]), choice => choice.Missing);
         Assert.Equal("original", missing.Id);
         Assert.Contains("disconnected", missing.Label);
+        var disabled = Assert.Single(SettingsView.CameraChoices(saved with { Enabled = false }, [other]),
+            choice => choice.Id == "original");
+        Assert.False(disabled.Missing);
+        Assert.Equal("Camera", disabled.Label);
         Assert.False(Assert.Single(SettingsView.CameraChoices(saved, null), item => item.Id == "original").Missing);
         var original = new CaptureEngine.CameraDevice("original", "Camera");
         Assert.False(Assert.Single(SettingsView.CameraChoices(saved, [other, original]), item => item.Id == "original").Missing);
@@ -138,7 +199,30 @@ public sealed class CameraSettingsTests
                 Layout(618);
                 Assert.True(view.CameraResize.Width > 0 && view.CameraResize.Width < view.CameraPreviewBox.Width);
                 Assert.True(view.CameraResize.Height > 0 && view.CameraResize.Height < view.CameraPreviewBox.Height);
+
+                // Complete the offscreen Loaded event before checking live control text.
+                Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                Assert.True(view.IsLoaded);
+                settings.Camera = settings.Camera with { DeviceId = "missing", DeviceName = "Fixture camera" };
+                typeof(SettingsView).GetField("_cameras", InstancePrivate)!
+                    .SetValue(view, Array.Empty<CaptureEngine.CameraDevice>());
+                RenderCameraStatus();
+                Assert.Equal("Camera off.", view.CameraStatusText.Text);
+                Assert.Equal("Fixture camera", Assert.IsType<SettingsView.CameraChoice>(view.CameraPicker.SelectedItem).Label);
+                view.CameraEnable.IsChecked = true;
+                view.CameraEnable.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.StartsWith("Camera disconnected.", view.CameraStatusText.Text);
+                view.CameraEnable.IsChecked = false;
+                view.CameraEnable.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal("Camera off.", view.CameraStatusText.Text);
+                Assert.Equal("Fixture camera", Assert.IsType<SettingsView.CameraChoice>(view.CameraPicker.SelectedItem).Label);
                 completion.SetResult();
+
+                void RenderCameraStatus()
+                {
+                    typeof(SettingsView).GetMethod("SetCameraPicker", InstancePrivate)!.Invoke(view, null);
+                    typeof(SettingsView).GetMethod("RefreshCameraPreview", InstancePrivate)!.Invoke(view, null);
+                }
 
                 void Layout(int width)
                 {

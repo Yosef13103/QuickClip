@@ -10,6 +10,7 @@
 #include <shared_mutex>
 
 struct QcCameraLayout;
+namespace qc { enum class CameraConfiguration : int; }
 
 extern "C"
 {
@@ -202,7 +203,7 @@ namespace qc
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
         bool UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main);
         bool GetDiscordLayout(QcDiscordLayout& layout) const;
-        bool ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout);
+        CameraConfiguration ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout);
         int ReadCameraPreview(uint8_t* destination, int capacity, int* info);
         /// Tests: makes the capture thread hang for this long, as a stuck capture call would.
         void TestFreezeVideo(int ms);

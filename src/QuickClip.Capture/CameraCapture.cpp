@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -21,6 +22,18 @@ namespace qc
         constexpr int64_t FrameIntervalUs = 1'000'000 / MaxFps, MaxAgeUs = 250'000;
         constexpr auto SampleTimeout = 750ms;
         constexpr auto RetryDelay = 1s;
+        constexpr auto ConsentWait = 150ms;
+        constexpr auto WorkerStopWait = 250ms;
+        // A driver call cannot be cancelled. A stalled worker retains the one driver
+        // slot across recording sessions until its Media Foundation objects are released.
+        std::mutex cameraDriver;
+        std::timed_mutex cameraOpening;
+
+        CameraConfiguration WaitForOpen()
+        {
+            std::unique_lock permit(cameraOpening, std::defer_lock);
+            return permit.try_lock_for(ConsentWait) ? CameraConfiguration::Applied : CameraConfiguration::Busy;
+        }
         constexpr DWORD VideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         constexpr DWORD AllStreams = static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
 
@@ -156,9 +169,11 @@ namespace qc
 
     struct CameraCapture::State
     {
-        std::mutex mutex;
-        std::condition_variable changed;
-        bool stopped = false, active = false;
+        // A retired graph can still own a frame while its video worker unwinds.
+        inline static std::timed_mutex mutex;
+        std::condition_variable_any changed;
+        std::atomic<bool> stopped{false}, blocked{true};
+        bool active = false;
         uint64_t revision = 0;
         std::wstring device;
         QcCameraLayout layout{};
@@ -168,11 +183,23 @@ namespace qc
         int canvasWidth = 0, canvasHeight = 0;
         Reader read;
 
-        bool Current(uint64_t expected) const { return !stopped && active && revision == expected; }
+        bool Current(uint64_t expected) const { return !stopped && !blocked && active && revision == expected; }
+        HRESULT Open(uint64_t expected, const auto& create)
+        {
+            // Keep the permit from the final consent check through the synchronous
+            // driver call. Revocation can block new submissions without this permit.
+            std::lock_guard permit(cameraOpening);
+            {
+                std::lock_guard lock(mutex);
+                if (!Current(expected)) return MF_E_SHUTDOWN;
+            }
+            const auto hr = create();
+            return blocked || stopped ? MF_E_SHUTDOWN : hr;
+        }
         void Clear() { pixels = {}; previous = {}; composedAt = 0; compositionFailed = false; }
         const CameraPixels* At(int64_t timeUs) const
         {
-            if (!active) return nullptr;
+            if (blocked || !active) return nullptr;
             const auto& best = pixels.timeUs <= timeUs ? pixels : previous;
             return !best.bgra.empty() && best.timeUs <= timeUs && timeUs - best.timeUs <= MaxAgeUs ? &best : nullptr;
         }
@@ -252,6 +279,8 @@ namespace qc
 
         static void Read(const std::shared_ptr<State>& state, uint64_t revision, const std::wstring& device)
         {
+            std::unique_lock driver(cameraDriver, std::try_to_lock);
+            if (!driver) return;
             MediaFoundation mf;
             if (FAILED(mf.startup)) return;
             ComPtr<IMFAttributes> attributes, options;
@@ -266,13 +295,9 @@ namespace qc
                 FAILED(options->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get())) ||
                 FAILED(options->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE)) ||
                 FAILED(options->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE))) return;
-            {
-                std::lock_guard lock(state->mutex);
-                if (!state->Current(revision)) return;
-            }
             // Windows enforces desktop camera privacy and driver access during open/read.
             // Only the exact authorized symbolic link is passed, even on retries.
-            if (FAILED(MFCreateDeviceSource(attributes.Get(), &source.source)) ||
+            if (FAILED(state->Open(revision, [&] { return MFCreateDeviceSource(attributes.Get(), &source.source); })) ||
                 FAILED(MFCreateSourceReaderFromMediaSource(source.source.Get(), options.Get(), &reader)) ||
                 FAILED(reader->SetStreamSelection(AllStreams, FALSE)) ||
                 FAILED(reader->SetStreamSelection(VideoStream, TRUE))) return;
@@ -352,45 +377,72 @@ namespace qc
     CameraCapture::CameraCapture(Reader read) : state_(std::make_shared<State>()) { state_->read = std::move(read); }
     CameraCapture::~CameraCapture() { Stop(); }
 
-    bool CameraCapture::Configure(std::wstring device, bool enabled, bool visible, QcCameraLayout layout)
+    CameraConfiguration CameraCapture::ConfirmInactive()
     {
-        if (enabled && (device.empty() || !ValidLayout(layout))) return false;
-        if (!enabled) device.clear();
-        const bool active = enabled && visible;
+        {
+            std::unique_lock lock(State::mutex, std::defer_lock);
+            if (!lock.try_lock_for(ConsentWait)) return CameraConfiguration::Busy;
+        }
+        return WaitForOpen();
+    }
+
+    CameraConfiguration CameraCapture::Configure(std::wstring device, bool enabled, bool visible, QcCameraLayout layout)
+    {
+        using Result = CameraConfiguration;
+        if (enabled && (device.empty() || !ValidLayout(layout))) return Result::Unsupported;
         auto& state = *state_;
-        std::lock_guard lock(state.mutex);
-        if (state.stopped) return false;
-        if (active && !thread_.joinable()) thread_ = std::thread(Run, state_);
-        if (active != state.active || device != state.device)
+        if (!enabled || !visible)
+        {
+            if (Deactivate() == Result::Busy) return Result::Busy;
+            return WaitForOpen();
+        }
+        std::unique_lock lock(state.mutex, std::defer_lock);
+        if (!lock.try_lock_for(ConsentWait)) return Result::Busy;
+        if (state.stopped) return Result::Unsupported;
+        if (!thread_.joinable()) thread_ = std::thread(Run, state_);
+        if (state.blocked || !state.active || device != state.device)
         {
             ++state.revision;
             state.Clear();
             state.failed = false;
             state.device = std::move(device);
-            state.active = active;
+            state.active = true;
+            state.blocked = false;
             state.changed.notify_one();
         }
         state.layout = layout;
-        return true;
+        return Result::Applied;
     }
 
-    void CameraCapture::Revoke()
+    CameraConfiguration CameraCapture::Deactivate()
     {
-        Configure({}, false, false, {});
+        auto& state = *state_;
+        // Close admission before waiting for a frame already holding the submission lock.
+        state.blocked = true;
+        std::unique_lock lock(state.mutex, std::defer_lock);
+        if (!lock.try_lock_for(ConsentWait)) return CameraConfiguration::Busy;
+        ++state.revision;
+        state.active = false;
+        state.device.clear();
+        state.Clear();
+        state.changed.notify_all();
+        return CameraConfiguration::Applied;
     }
+
+    void CameraCapture::Revoke() { Deactivate(); }
 
     void CameraCapture::Stop()
     {
         auto& state = *state_;
+        if (state.stopped.exchange(true)) return;
+        Revoke();
+        if (thread_.joinable())
         {
-            std::lock_guard lock(state.mutex);
-            state.stopped = true;
-            state.active = false;
-            state.device.clear();
-            state.Clear();
-            state.changed.notify_one();
+            if (WaitForSingleObject(thread_.native_handle(), static_cast<DWORD>(WorkerStopWait.count())) == WAIT_OBJECT_0)
+                thread_.join();
+            else
+                thread_.detach(); // The worker owns State and the single driver slot until it exits.
         }
-        if (thread_.joinable()) thread_.join();
     }
 
     void CameraCapture::Run(const std::shared_ptr<State>& state)
@@ -398,7 +450,7 @@ namespace qc
         std::unique_lock lock(state->mutex);
         while (!state->stopped)
         {
-            state->changed.wait(lock, [&] { return state->active || state->stopped; });
+            state->changed.wait(lock, [&] { return (state->active && !state->blocked) || state->stopped; });
             if (state->stopped) break;
             const auto revision = state->revision;
             try
@@ -421,8 +473,11 @@ namespace qc
 
     CameraCapture::Frame CameraCapture::LockFrame(int64_t captureUs)
     {
+        if (state_->blocked) return {{}, nullptr, {}};
         std::unique_lock lock(state_->mutex);
-        return {std::move(lock), state_->At(captureUs), state_->layout};
+        const auto* pixels = state_->At(captureUs);
+        if (!pixels) return {{}, nullptr, {}};
+        return {std::move(lock), pixels, state_->layout};
     }
 
     void CameraCapture::ReportComposition(bool composed, int width, int height)
@@ -436,8 +491,10 @@ namespace qc
 
     CameraPreviewStatus CameraCapture::ReadPreview(uint8_t* destination, int capacity, int* info)
     {
-        std::lock_guard lock(state_->mutex);
-        if (!state_->active) return CameraPreviewStatus::Inactive;
+        if (state_->blocked) return CameraPreviewStatus::Inactive;
+        std::unique_lock lock(state_->mutex, std::try_to_lock);
+        if (!lock) return CameraPreviewStatus::Waiting;
+        if (state_->blocked || !state_->active) return CameraPreviewStatus::Inactive;
         const auto now = NowUs();
         const auto* pixels = state_->At(now);
         if (pixels && state_->compositionFailed) return CameraPreviewStatus::Unsupported;
@@ -472,13 +529,20 @@ namespace qc
 
     bool CameraCapture::TestLifecycle()
     {
+        using Result = CameraConfiguration;
         constexpr QcCameraLayout layout{0.5f, 0.5f, 0.5f, 0.5f, 0, 0};
         constexpr int64_t firstTime = 1'000'000;
-        std::condition_variable activity;
-        std::vector<std::wstring> opened;
-        size_t closed = 0;
-        bool disconnected = false;
-        CameraCapture camera([&](const std::shared_ptr<State>& state, uint64_t revision, const std::wstring& id) {
+        struct Fixture
+        {
+            std::condition_variable_any activity;
+            std::vector<std::wstring> opened;
+            size_t closed = 0;
+            bool disconnected = false;
+        };
+        auto fixture = std::make_shared<Fixture>();
+        auto& [activity, opened, closed, disconnected] = *fixture;
+        CameraCapture camera([fixture](const std::shared_ptr<State>& state, uint64_t revision, const std::wstring& id) {
+            auto& [activity, opened, closed, disconnected] = *fixture;
             std::unique_lock lock(state->mutex);
             if (!state->Current(revision)) return;
             opened.push_back(id);
@@ -496,9 +560,9 @@ namespace qc
             return activity.wait_for(lock, 5s, [&] { return opened.size() >= opens && closed >= closes; });
         };
         const auto hasFrame = [&](int64_t time) { return camera.LockFrame(time).pixels != nullptr; };
-        if (camera.Configure(L"", true, true, layout) ||
-            !camera.Configure(L"first", true, false, layout) || camera.thread_.joinable() ||
-            !camera.Configure(L"first", true, true, layout) || !waitFor(1, 0)) return false;
+        if (camera.Configure(L"", true, true, layout) != Result::Unsupported ||
+            camera.Configure(L"first", true, false, layout) != Result::Applied || camera.thread_.joinable() ||
+            camera.Configure(L"first", true, true, layout) != Result::Applied || !waitFor(1, 0)) return false;
         if (hasFrame(firstTime - 1) || !hasFrame(firstTime) || hasFrame(firstTime + MaxAgeUs + 1)) return false;
         uint64_t initial;
         {
@@ -514,7 +578,7 @@ namespace qc
         }
         auto moved = layout;
         moved.mirror = 1;
-        if (!camera.Configure(L"first", true, true, moved)) return false;
+        if (camera.Configure(L"first", true, true, moved) != Result::Applied) return false;
         {
             const auto current = camera.LockFrame(firstTime + FrameIntervalUs);
             if (!current.pixels || !current.layout.mirror || state.revision != initial) return false;
@@ -523,21 +587,21 @@ namespace qc
         int info[4]{};
         {
             const auto now = NowUs();
-            const auto locked = camera.LockFrame(now);
+            std::lock_guard lock(state.mutex);
             state.pixels = {1, 1, now, {21, 22, 23, 24}};
             camera.ReportComposition(false, 640, 360);
         }
         if (camera.ReadPreview(preview, sizeof preview, info) != CameraPreviewStatus::Unsupported) return false;
         {
-            const auto locked = camera.LockFrame(NowUs());
+            std::lock_guard lock(state.mutex);
             camera.ReportComposition(true, 640, 360);
         }
         if (camera.ReadPreview(preview, sizeof preview, info) != CameraPreviewStatus::Live ||
             preview[0] != 21 || preview[3] != 24 ||
             info[0] != 1 || info[1] != 1 || info[2] != 640 || info[3] != 360) return false;
-        if (!camera.Configure(L"first", true, false, layout) || hasFrame(firstTime) ||
+        if (camera.Configure(L"first", true, false, layout) != Result::Applied || hasFrame(firstTime) ||
             camera.ReadPreview(nullptr, 0, nullptr) != CameraPreviewStatus::Inactive ||
-            !waitFor(1, 1) || !camera.Configure(L"first", true, true, layout) || !waitFor(2, 1)) return false;
+            !waitFor(1, 1) || camera.Configure(L"first", true, true, layout) != Result::Applied || !waitFor(2, 1)) return false;
         {
             std::lock_guard lock(state.mutex);
             disconnected = true;
@@ -554,7 +618,7 @@ namespace qc
             disconnected = false;
         }
         if (!waitFor(3, 2) || !hasFrame(firstTime) ||
-            !camera.Configure(L"second", true, true, layout) || !waitFor(4, 3)) return false;
+            camera.Configure(L"second", true, true, layout) != Result::Applied || !waitFor(4, 3)) return false;
         {
             std::lock_guard lock(state.mutex);
             state.Publish(initial, {1, 1, firstTime + FrameIntervalUs, {9, 9, 9, 9}});
@@ -564,15 +628,74 @@ namespace qc
         }
         camera.Revoke();
         if (hasFrame(firstTime) || !waitFor(4, 4)) return false;
-        if (!camera.Configure(L"second", true, true, layout) || !waitFor(5, 4)) return false;
+        if (camera.Configure(L"second", true, true, layout) != Result::Applied || !waitFor(5, 4)) return false;
         camera.Stop();
-        if (closed != 5 || hasFrame(firstTime) ||
-            camera.Configure(L"second", true, true, layout)) return false;
+        if (!waitFor(5, 5) || hasFrame(firstTime) ||
+            camera.Configure(L"second", true, true, layout) != Result::Unsupported) return false;
 
         CameraPixels bottomUp{1, 2, 0, std::vector<uint8_t>(8)};
         const uint8_t padded[]{1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8};
         return CopyRows(padded + 8, -8, padded, sizeof padded, bottomUp) &&
             bottomUp.bgra == std::vector<uint8_t>{5, 6, 7, 8, 1, 2, 3, 4} &&
             !CopyRows(padded, -8, padded, sizeof padded, bottomUp);
+    }
+
+    bool CameraCapture::TestRevocation()
+    {
+        using Result = CameraConfiguration;
+        constexpr QcCameraLayout layout{0.5f, 0.5f, 0.5f, 0.5f, 0, 0};
+        constexpr int64_t time = 1'000'000;
+        for (const bool opening : {false, true})
+        {
+            struct Fixture
+            {
+                std::promise<void> paused, resume;
+                std::promise<HRESULT> ended;
+                bool createCalled = false;
+            };
+            auto fixture = std::make_shared<Fixture>();
+            auto paused = fixture->paused.get_future();
+            auto resume = fixture->resume.get_future().share();
+            auto ended = fixture->ended.get_future();
+            CameraCapture camera([fixture, resume, opening](const std::shared_ptr<State>& state, uint64_t revision, const std::wstring&) {
+                const auto pause = [&] {
+                    fixture->paused.set_value();
+                    resume.wait_for(5s);
+                };
+                if (!opening) pause();
+                fixture->ended.set_value(state->Open(revision, [&] {
+                    if (opening) pause();
+                    fixture->createCalled = true;
+                    return S_OK;
+                }));
+            });
+            if (camera.Configure(L"fixture", true, true, layout) != Result::Applied ||
+                paused.wait_for(5s) != std::future_status::ready) return false;
+            auto& state = *camera.state_;
+            {
+                std::lock_guard lock(state.mutex);
+                state.Publish(state.revision, {1, 1, time, {1, 2, 3, 4}});
+            }
+            {
+                // Hold a PiP frame across revocation, as both encoders do during submission.
+                const auto submitted = camera.LockFrame(time);
+                if (!submitted.pixels) return false;
+                auto hide = std::async(std::launch::async, [&] { return camera.Configure({}, false, false, {}); });
+                if (hide.get() != Result::Busy || camera.LockFrame(time).pixels) return false;
+                auto inactive = std::async(std::launch::async, ConfirmInactive);
+                if (inactive.get() != Result::Busy) return false;
+            }
+            const auto hide = camera.Configure({}, false, false, {});
+            if (hide != (opening ? Result::Busy : Result::Applied) || camera.LockFrame(time).pixels) return false;
+            if (opening)
+            {
+                camera.Stop();
+                if (ended.wait_for(0ms) == std::future_status::ready || ConfirmInactive() != Result::Busy) return false;
+            }
+            fixture->resume.set_value();
+            if (ended.wait_for(5s) != std::future_status::ready || ended.get() != MF_E_SHUTDOWN ||
+                fixture->createCalled != opening || WaitForOpen() != Result::Applied) return false;
+        }
+        return true;
     }
 }

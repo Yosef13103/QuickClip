@@ -170,9 +170,13 @@ extern "C"
         if (enabled && (!device || !layout)) return 0;
         try
         {
-            std::shared_lock guard(g_engineLock);
-            return g_engine && g_engine->ConfigureCamera(device ? device : L"", enabled != 0, visible != 0,
-                layout ? *layout : QcCameraLayout{}) ? 1 : 0;
+            using Result = qc::CameraConfiguration;
+            std::shared_lock guard(g_engineLock, std::try_to_lock);
+            if (!guard) return static_cast<int>(Result::Busy);
+            if (!g_engine)
+                return static_cast<int>(enabled && visible ? Result::Unsupported : qc::CameraCapture::ConfirmInactive());
+            return static_cast<int>(g_engine->ConfigureCamera(device ? device : L"", enabled != 0, visible != 0,
+                layout ? *layout : QcCameraLayout{}));
         }
         catch (...) { return 0; }
     }
@@ -181,7 +185,8 @@ extern "C"
     {
         try
         {
-            std::shared_lock guard(g_engineLock);
+            std::shared_lock guard(g_engineLock, std::try_to_lock);
+            if (!guard) return static_cast<int>(qc::CameraPreviewStatus::Waiting);
             return g_engine ? g_engine->ReadCameraPreview(destination, capacity, info) : 0;
         }
         catch (...) { return 0; }
@@ -194,6 +199,7 @@ extern "C"
             if (test == 0) return qc::CameraCapture::TestLifecycle();
             if (test == 1) return qc::CameraOverlay::TestGeometry();
             if (test == 2) return qc::CameraOverlay::TestGpu();
+            if (test == 3) return qc::CameraCapture::TestRevocation();
         }
         catch (...) {}
         return 0;

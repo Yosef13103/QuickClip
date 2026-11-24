@@ -19,6 +19,7 @@ using QcCameraDeviceCallback = void(__stdcall*)(const wchar_t* id, const wchar_t
 
 namespace qc
 {
+    enum class CameraConfiguration : int { Busy = -1, Unsupported = 0, Applied = 1 };
     enum class CameraPreviewStatus : int { Inactive = 0, Waiting = 1, Unavailable = 2, Live = 3, Unsupported = 6 };
 
     struct CameraPixels
@@ -33,9 +34,10 @@ namespace qc
     public:
         static HRESULT Enumerate(QcCameraDeviceCallback callback);
         static bool ValidLayout(const QcCameraLayout& layout);
+        static CameraConfiguration ConfirmInactive();
         CameraCapture();
         ~CameraCapture();
-        bool Configure(std::wstring device, bool enabled, bool visible, QcCameraLayout layout);
+        CameraConfiguration Configure(std::wstring device, bool enabled, bool visible, QcCameraLayout layout);
         void Revoke();
         void Stop();
 
@@ -43,7 +45,7 @@ namespace qc
         // race with a later submission of a frame carrying the old selection.
         struct Frame
         {
-            std::unique_lock<std::mutex> lock;
+            std::unique_lock<std::timed_mutex> lock;
             const CameraPixels* pixels;
             QcCameraLayout layout;
         };
@@ -52,6 +54,7 @@ namespace qc
         void ReportComposition(bool composed, int width, int height);
         CameraPreviewStatus ReadPreview(uint8_t* destination, int capacity, int* info);
         static bool TestLifecycle();
+        static bool TestRevocation();
 
     private:
         struct State;
@@ -59,6 +62,7 @@ namespace qc
         explicit CameraCapture(Reader read);
         std::shared_ptr<State> state_;
         std::thread thread_;
+        CameraConfiguration Deactivate();
         static void Run(const std::shared_ptr<State>& state);
     };
 }

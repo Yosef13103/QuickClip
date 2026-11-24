@@ -1647,11 +1647,13 @@ namespace qc
         }
     }
 
-    bool Engine::ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout)
+    CameraConfiguration Engine::ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout)
     {
-        if (enabled && !shared_->companionMode && shared_->encoder.ends_with("_mf")) return false;
-        std::lock_guard guard(shared_->videoLock);
-        if (enabled && (shared_->stop || shared_->videoSourceLost)) return false;
+        if (!enabled || !visible) return shared_->camera.Configure(std::move(device), enabled, visible, layout);
+        if (!shared_->companionMode && shared_->encoder.ends_with("_mf")) return CameraConfiguration::Unsupported;
+        std::unique_lock guard(shared_->videoLock, std::try_to_lock);
+        if (!guard) return CameraConfiguration::Busy;
+        if (shared_->stop || shared_->videoSourceLost) return CameraConfiguration::Unsupported;
         return shared_->camera.Configure(std::move(device), enabled, visible, layout);
     }
 

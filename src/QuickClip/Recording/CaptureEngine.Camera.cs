@@ -8,6 +8,7 @@ internal static partial class CaptureEngine
     internal readonly record struct CameraPreview(CameraStatus Status, int Width = 0, int Height = 0,
         int CanvasWidth = 0, int CanvasHeight = 0);
     internal const int CameraPreviewCapacity = 320 * 320 * 4;
+    internal enum CameraConfiguration { Busy = -1, Unsupported = 0, Applied = 1 }
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct CameraLayout(float X, float Y, float Width, float Height, int Crop, int Mirror);
@@ -24,8 +25,8 @@ internal static partial class CaptureEngine
 
     // The caller owns consent and can only configure a running capture session.
     // Native shutdown forgets the selection regardless of the saved user preference.
-    internal static bool ConfigureCamera(string? deviceId, bool enabled, bool visible, CameraLayout layout) =>
-        qc_configure_camera(deviceId, enabled ? 1 : 0, visible ? 1 : 0, in layout) != 0;
+    internal static CameraConfiguration ConfigureCamera(string? deviceId, bool enabled, bool visible, CameraLayout layout) =>
+        (CameraConfiguration)qc_configure_camera(deviceId, enabled ? 1 : 0, visible ? 1 : 0, in layout);
 
     internal static CameraPreview ReadCameraPreview(byte[]? pixels, int[]? info)
     {
