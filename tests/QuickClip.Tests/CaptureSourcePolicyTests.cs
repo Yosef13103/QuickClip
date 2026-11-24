@@ -6,36 +6,94 @@ namespace QuickClip.Tests;
 public sealed class CaptureSourcePolicyTests
 {
     [Theory]
-    [InlineData((int)Backend.Automatic)]
-    [InlineData((int)Backend.DesktopDuplication)]
-    [InlineData((int)Backend.GraphicsCapture)]
-    public void Strict_game_window_cannot_open_a_monitor_or_border_requiring_wgc(int backend)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Game_window_only_starts_fixed_hwnd_wgc_and_never_falls_back(bool available)
     {
-        var decision = CaptureSourcePolicy.Resolve(CaptureSourceMode.GameWindowOnly, (Backend)backend,
-            monitorFallbackAuthorized: true);
-        Assert.False(decision.Allowed);
-        Assert.Contains("unavailable", decision.Error);
+        var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.GameWindowOnly, () => null, backend =>
+        {
+            Assert.Equal(Backend.GameWindowGraphics, backend);
+            return available ? default : new("WGC unavailable", WindowUnavailable: true);
+        });
+        Assert.Equal(available ? null : "WGC unavailable", result.Error);
+        Assert.Null(result.FallbackReason);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Automatic_requires_authorized_monitor_fallback_and_never_uses_wgc(bool authorized)
+    public void Automatic_preserves_granted_display_duplication(bool authorized)
     {
-        var decision = CaptureSourcePolicy.Resolve(CaptureSourceMode.Automatic, Backend.GraphicsCapture, authorized);
-        Assert.Equal(authorized, decision.Allowed);
-        if (authorized) Assert.Equal(Backend.MonitorOnlyDuplication, decision.Backend);
+        var settings = new AppSettings { AllowRecordingDisplaysByDefault = false, AllowedRecordingDisplays = authorized ? ["fixture"] : [] };
+        int starts = 0;
+        var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.Automatic,
+            () => CaptureSourcePolicy.AllowsRecordingDisplay(settings, "fixture") ? null : "Permission denied", backend =>
+            {
+                starts++;
+                Assert.Equal(Backend.MonitorOnlyDuplication, backend);
+                return default;
+            });
+        Assert.Equal(authorized ? null : "Permission denied", result.Error);
+        Assert.Equal(authorized ? 1 : 0, starts);
     }
 
     [Theory]
-    [InlineData((int)Backend.Automatic, (int)Backend.MonitorOnlyDuplication)]
-    [InlineData((int)Backend.DesktopDuplication, (int)Backend.MonitorOnlyDuplication)]
-    [InlineData((int)Backend.GraphicsCapture, (int)Backend.MonitorOnlyGraphics)]
-    public void Selected_monitor_resolves_to_a_fixed_native_backend(int input, int expected)
+    [InlineData("Window closed")]
+    [InlineData("Window minimized")]
+    [InlineData("Window occluded")]
+    [InlineData("Window identity changed")]
+    [InlineData("Encoder failed")]
+    public void Fallback_choice_does_not_widen_scope_on_source_loss_or_encoder_failure(string error)
     {
-        var decision = CaptureSourcePolicy.Resolve(CaptureSourceMode.SelectedMonitor, (Backend)input);
-        Assert.True(decision.Allowed);
-        Assert.Equal((Backend)expected, decision.Backend);
+        var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.AllowDisplayFallback, () => null, backend =>
+        {
+            Assert.Equal(Backend.GameWindowGraphics, backend);
+            return new(error);
+        });
+        Assert.Equal(error, result.Error);
+        Assert.Null(result.FallbackReason);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Explicit_fallback_requires_a_fresh_grant_and_reports_why(bool grantRetained, bool displayFails)
+    {
+        var settings = new AppSettings { AllowRecordingDisplaysByDefault = false, AllowedRecordingDisplays = ["fixture"] };
+        var starts = new List<Backend>();
+        var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.AllowDisplayFallback,
+            () => CaptureSourcePolicy.AllowsRecordingDisplay(settings, "fixture") ? null : "Permission denied", backend =>
+            {
+                starts.Add(backend);
+                if (backend == Backend.GameDisplayFallback) return displayFails ? new("DDA failed") : default;
+                if (!grantRetained) CaptureSourcePolicy.SetDisplayPermission(settings, "fixture", false);
+                return new("WGC unavailable", WindowUnavailable: true);
+            });
+        Assert.Equal(grantRetained ? [Backend.GameWindowGraphics, Backend.GameDisplayFallback] : new[] { Backend.GameWindowGraphics }, starts);
+        Assert.Equal(!grantRetained ? "Permission denied" : displayFails ? "WGC unavailable Display fallback failed. DDA failed" : null, result.Error);
+        Assert.Equal(grantRetained && !displayFails ? "WGC unavailable" : null, result.FallbackReason);
+    }
+
+    [Fact]
+    public void Saved_scope_defaults_to_auto_and_does_not_grant_display_permission()
+    {
+        Assert.Equal(AutomaticGameCaptureSource.Automatic, AppSettings.Parse("{}").AutomaticGameCaptureSource);
+        var settings = new AppSettings { AutomaticGameCaptureSource = AutomaticGameCaptureSource.AllowDisplayFallback, AllowRecordingDisplaysByDefault = false };
+        var restored = AppSettings.Parse(settings.ToJson());
+        Assert.Equal(settings.AutomaticGameCaptureSource, restored.AutomaticGameCaptureSource);
+        Assert.False(CaptureSourcePolicy.AllowsRecordingDisplay(restored, "fixture"));
+    }
+
+    [Fact]
+    public void Successful_wgc_stays_window_scoped_even_with_fallback_enabled()
+    {
+        var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.AllowDisplayFallback, () => null, backend =>
+        {
+            Assert.Equal(Backend.GameWindowGraphics, backend);
+            return default;
+        });
+        Assert.Equal(default, result);
     }
 
     [Fact]
@@ -60,6 +118,8 @@ public sealed class CaptureSourcePolicyTests
         Assert.Equal("DISPLAY2", receipt.DesktopSource.DisplayDevice);
         Assert.True((receipt with { DesktopSource = null }).SpansCaptureEpochs);
         Assert.False((receipt with { FirstSourceId = 3 }).SpansCaptureEpochs);
+        Assert.Equal("Game window (Windows Graphics Capture)",
+            (receipt with { DesktopSource = null, GameWindowSource = true, FirstSourceId = 3 }).SourceDescription);
     }
     [Fact]
     public void Display_exclusions_restrict_an_existing_grant_without_creating_one()

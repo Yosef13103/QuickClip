@@ -86,12 +86,14 @@ namespace
         {
             auto engine = std::make_unique<qc::Engine>(config, endpointMode, endpoints, count, video, displayIdentity, game, companion, companionCount);
             std::string message;
-            if (engine->Start(message))
+            bool windowUnavailable = false;
+            if (engine->Start(message, windowUnavailable))
             {
                 g_engine = std::move(engine);
                 return 1;
             }
             CopyError(message, error, length);
+            if (windowUnavailable) return -1;
         }
         catch (const std::exception& ex)
         {
@@ -331,7 +333,8 @@ extern "C"
         const QcVideoOptions* video, const wchar_t* displayIdentity, const QcGameWindow* game, wchar_t* error, int errorLength)
     {
         if (!config || !video || count < -1 || count > 16 || (count > 0 && !endpoints) ||
-            video->backend < 0 || video->backend > 4 || video->nvencPreset < 0 || video->nvencPreset > 2)
+            video->backend < 0 || video->backend == 5 || video->backend > GameDisplayFallbackBackend ||
+            video->nvencPreset < 0 || video->nvencPreset > 2)
         {
             CopyError("Invalid endpoint audio configuration.", error, errorLength);
             return 0;
@@ -351,12 +354,18 @@ extern "C"
                     return 0;
                 }
         }
-        if (displayIdentity && (!*displayIdentity || video->backend != 3 || !config->monitorDevice || !*config->monitorDevice))
+        const bool requiresGame = video->backend == GameWindowGraphicsBackend || video->backend == GameDisplayFallbackBackend;
+        if (video->backend == GameWindowGraphicsBackend && (config->outWidth < 16 || config->outHeight < 16))
         {
-            CopyError("Authorized display capture requires a named display and Desktop Duplication.", error, errorLength);
+            CopyError("The game window capture area is too small.", error, errorLength);
             return 0;
         }
-        if (game && (!displayIdentity || !game->handle || !game->thread || !game->process || game->started <= 0))
+        if (displayIdentity && (!*displayIdentity || (video->backend != 3 && !requiresGame) || !config->monitorDevice || !*config->monitorDevice))
+        {
+            CopyError("Authorized capture requires a named physical display and a fixed source.", error, errorLength);
+            return 0;
+        }
+        if ((requiresGame && !game) || (game && (!displayIdentity || !game->handle || !game->thread || !game->process || game->started <= 0)))
         {
             CopyError("The game window and its authorized display could not be verified.", error, errorLength);
             return 0;
@@ -371,6 +380,7 @@ extern "C"
         wchar_t* error, int errorLength)
     {
         if (!config || !video || !windows || windowCount < 1 || windowCount > 4 ||
+            video->backend >= GameWindowGraphicsBackend ||
             count < -1 || count > 16 || (count > 0 && !endpoints) ||
             video->nvencPreset < 0 || video->nvencPreset > 2 ||
             config->outWidth < 64 || config->outWidth > 4096 ||
@@ -536,7 +546,7 @@ extern "C"
     __declspec(dllexport) int qc_video_source_lost()
     {
         std::shared_lock guard(g_engineLock);
-        return g_engine && g_engine->VideoSourceLost();
+        return g_engine ? g_engine->VideoSourceLoss() : 0;
     }
 
     __declspec(dllexport) int qc_has_video_output()
@@ -547,7 +557,13 @@ extern "C"
 
     __declspec(dllexport) int qc_test_authorized_video_invalidation(int stall)
     {
-        return qc::Engine::TestAuthorizedVideoInvalidation(stall != 0);
+        return qc::Engine::TestAuthorizedVideoInvalidation(3, stall != 0);
+    }
+
+    __declspec(dllexport) int qc_test_game_video_invalidation(int backend, int stall)
+    {
+        return (backend == GameWindowGraphicsBackend || backend == GameDisplayFallbackBackend) &&
+            qc::Engine::TestAuthorizedVideoInvalidation(backend, stall != 0);
     }
 
     __declspec(dllexport) int qc_get_replay_position(QcReplayPosition* position)

@@ -44,6 +44,8 @@ The Personal release is **now published**: [QuickClip Personal v1.0.0](https://g
 - **Production build:** `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1 -Personal`. The normal `dev.ps1` launcher is still for development and should not be used as the installed app.
 - **Validation:** strict Windows Personal and Upstream Release tests run in GitHub Actions. Startup registration, device capture and installer upgrade/uninstall behavior additionally require supervised real Windows tests.
 
-The first owner-accepted release covers game detection, rolling clip capture, editing, hybrid audio and export. Simultaneous displays, independent Discord companion capture, optional game-only window capture, enhanced GPU compatibility and a Personal Explorer menu are future work, not claimed shipping features.
+The first owner-accepted release covers game detection, rolling clip capture, editing, hybrid audio and export. Simultaneous displays, independent Discord companion capture, enhanced GPU compatibility and a Personal Explorer menu were outside that release's acceptance scope.
+
+Personal's **Automatic game capture source** setting defaults to Desktop Duplication on the game's allowed display. **Game window only** uses Windows Graphics Capture on the verified window and ends its replay buffer on source loss. **Game window · Allow display fallback** can use the same authorized display after WGC cannot open a still-visible game window. Windows 10 build 19045 retains the system capture border. The fixed window path requests the border on Windows 11 as well.
 
 **Cleanup:** `.quickclip-local` is developer scratch. It may contain registered Git worktrees, unpushed patches and a downloaded .NET SDK; inspect `git worktree list --porcelain` and create a Git bundle/backup before deleting it. An installed release does not need that folder.

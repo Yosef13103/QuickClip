@@ -49,10 +49,12 @@ extern "C"
         int64_t videoPayloadBytes, audioPayloadBytes, videoPackets, audioPackets;
         int64_t retainedSpanUs, videoSpanUs, referencedBufferBytes, sideDataBytes;
     };
+    constexpr int GameWindowGraphicsBackend = 6;
+    constexpr int GameDisplayFallbackBackend = 7;
 
     struct QcVideoOptions
     {
-        int backend; // 0 = legacy Auto, 1 = DDA, 2 = WGC, 3 = monitor-only DDA, 4 = monitor-only WGC
+        int backend; // 0 = legacy Auto, 1 = DDA, 2 = WGC, 3 = monitor-only DDA, 4 = monitor-only WGC, 5 = Discord DWM, 6 = fixed HWND WGC, 7 = authorized game-display DDA fallback
         int nvencPreset; // 0 = p4, 1 = p3, 2 = p2
         int diagnostics;
     };
@@ -177,7 +179,7 @@ namespace qc
             QcVideoOptions video, const wchar_t* displayIdentity, const QcGameWindow* game,
             const QcGameWindow* companion = nullptr, int companionCount = 0);
         ~Engine();
-        bool Start(std::string& error);
+        bool Start(std::string& error, bool& windowUnavailable);
         /// Desktop records everything but `desktopExclude`'s process tree (nothing when that is 0) plus the trees of
         /// `desktopInclude`, less the sound of `desktopSubtract`'s trees (some of the Chat and Music processes), taken
         /// out sample for sample. Chat and Music record their processes' trees.
@@ -197,8 +199,9 @@ namespace qc
         /// Starts capture again on the next frame (the display changed; the old capture may be stale).
         void RequestRebuild();
         bool VideoSourceLost() const;
+        int VideoSourceLoss() const;
         bool HasVideoOutput() const;
-        static bool TestAuthorizedVideoInvalidation(bool stall);
+        static bool TestAuthorizedVideoInvalidation(int backend, bool stall);
         static bool TestStoppedReplayOwnership();
         /// Records `window` (a game's) instead of the monitor, at this size and bitrate; null goes back to the monitor.
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);

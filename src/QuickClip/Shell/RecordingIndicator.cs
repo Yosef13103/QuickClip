@@ -67,7 +67,7 @@ internal sealed class RecordingIndicator : IDisposable
             return;
         }
         var microphone = settings.ShowRecordingMicrophoneIndicator ? _signal.State : MicrophoneIndicatorState.Hidden;
-        _overlay.ShowRecordingIndicator(state.Device, settings.GameRecordingIndicatorAnchor, microphone, _healthSignal.State);
+        _overlay.ShowRecordingIndicator(state.Device, settings.GameRecordingIndicatorAnchor, microphone, _healthSignal.State, state.SourceLabel);
         if (_overlay.IndicatorFailure is { } failure && failure != _failureReported)
         {
             _failureReported = failure;

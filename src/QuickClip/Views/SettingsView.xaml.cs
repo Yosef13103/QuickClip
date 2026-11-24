@@ -320,7 +320,17 @@ public partial class SettingsView : UserControl
             CursorCheck.IsChecked = s.CaptureCursor;
             if (!AppProfile.IsPersonal) RecordingCheck.Content = "Enable QuickClip recording";
             RecordingSourceLabel.Visibility = SourceCombo.Visibility = AppProfile.IsPersonal ? Visibility.Collapsed : Visibility.Visible;
-            if (AppProfile.IsPersonal) MonitorLabel.Text = "Manual desktop display";
+            if (AppProfile.IsPersonal)
+            {
+                MonitorLabel.Text = "Manual desktop display";
+                GameCaptureSourceCombo.ItemsSource = new Choice[]
+                {
+                    new("Automatic (allowed display)", AutomaticGameCaptureSource.Automatic),
+                    new("Game window only", AutomaticGameCaptureSource.GameWindowOnly),
+                    new("Game window · Allow display fallback", AutomaticGameCaptureSource.AllowDisplayFallback),
+                };
+                Select(GameCaptureSourceCombo, s.AutomaticGameCaptureSource);
+            }
             SourceCombo.SelectedIndex = s.PreferGameWindow ? 0 : 1;
             ShowGameWindowState();
 
@@ -431,9 +441,16 @@ public partial class SettingsView : UserControl
                     ? "This display is allowed for automatic game recording and manual recording."
                     : "Recording is blocked on this display. Other allowed displays keep their permission.";
             BackendCombo.IsEnabled = false;
+            GameCaptureSourcePanel.Visibility = _guideActive ? Visibility.Collapsed : Visibility.Visible;
             CaptureTargetHint.Text = _guideActive
                 ? "Games use allowed screens. Manual desktop recording starts only when you ask for it."
-                : "Automatic recording follows an eligible game to an allowed display. QuickClip records everything visible there, including messages and notifications. Changing the recording display starts a fresh replay.";
+                : settings.AutomaticGameCaptureSource switch
+                {
+                    AutomaticGameCaptureSource.Automatic => "Records everything visible on the game's allowed display, including messages and notifications, using Desktop Duplication.",
+                    AutomaticGameCaptureSource.GameWindowOnly => "Windows Graphics Capture records the game window on an allowed display and shows the Windows capture border. Capture stops if the window is covered, minimized, hidden, or unavailable.",
+                    AutomaticGameCaptureSource.AllowDisplayFallback => "Tries the game window with the Windows capture border. If Windows Graphics Capture cannot open an otherwise visible game window, Desktop Duplication records everything visible on its already allowed display, including messages and notifications.",
+                    _ => "Choose an automatic game capture source to resume game capture.",
+                };
             var recorder = Recorder.Instance;
             bool manualRequested = recorder.ManualDesktopRequested;
             var manualTarget = AppHost.ResolveManualTarget(settings, _monitors);
@@ -459,8 +476,28 @@ public partial class SettingsView : UserControl
         LegacyDisplayControls.Visibility = Visibility.Visible;
         ManualDisplayHint.Visibility = Visibility.Collapsed;
         CaptureTargetHint.Text = gameWindow
-            ? "Automatic captures a detected game window even when another window covers it. It records the selected monitor when game capture is unavailable. On Windows 10, WGC can display a yellow border. Strict game-only capture requires a future no-monitor fallback policy."
+            ? "Automatic captures a detected game window and may show the Windows capture border. The selected monitor is used when no game window is selected."
             : "Records everything visible on the selected display, including windows covering a game. The advanced monitor backend applies to this source.";
+    }
+
+    private async void GameCaptureSource_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || !IsInitialized || !AppProfile.IsPersonal ||
+            GameCaptureSourceCombo.SelectedItem is not Choice { Value: AutomaticGameCaptureSource source }) return;
+        GameCaptureSourceCombo.IsEnabled = false;
+        try
+        {
+            if (await Recorder.Instance.SetGameCaptureSourceAsync(source))
+            {
+                ShowGameWindowState();
+                return;
+            }
+            _loading = true;
+            try { Select(GameCaptureSourceCombo, AppSettings.Current.AutomaticGameCaptureSource); }
+            finally { _loading = false; }
+            if (IsVisible) ModalDialog.Show(Window.GetWindow(this), "Could not save the game capture source.", "Recording");
+        }
+        finally { GameCaptureSourceCombo.IsEnabled = true; }
     }
 
     // ---- microphones ---------------------------------------------------------------------------
@@ -892,10 +929,12 @@ public partial class SettingsView : UserControl
             : "No music app is running right now.") + " Music played in a web browser stays on the Desktop track.";
         if (AppProfile.IsPersonal && state.Running && GameIndicatorStatus != null)
             GameIndicatorStatus.Text = App.Host?.RecordingIndicatorStatus ?? "Recording icons are unavailable.";
-        RecorderStatus.Text = state.Running ? $"Recording · {state.Summary}"
-            : state.Mode == RecordingMode.Recovering ? "Recovering display capture. " + state.Error
+        RecorderStatus.Text = state.Running
+            ? $"{(AppProfile.IsPersonal && state.ReadyEpoch == null ? "Starting" : "Recording")} · {state.Summary}"
+            : state.Mode == RecordingMode.Recovering ? "Recovering capture. " + state.Error
+            : state.Mode == RecordingMode.Armed ? state.Error == null ? "Waiting for a game · no capture running."
+                : state.Error + " Waiting for an eligible game."
             : state.Error != null ? "Not recording: " + state.Error
-            : state.Mode == RecordingMode.Armed ? "Waiting for a game · no capture running."
             : recordingEnabled ? "Starting…" : "Recording is off.";
     });
 

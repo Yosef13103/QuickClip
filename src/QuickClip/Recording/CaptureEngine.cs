@@ -5,7 +5,9 @@ namespace QuickClip.Recording;
 /// <summary>P/Invoke surface of QuickClipCapture.dll (src/QuickClip.Capture). Struct layouts mirror Engine.h.</summary>
 internal static partial class CaptureEngine
 {
-    internal enum MonitorBackend { Automatic, DesktopDuplication, GraphicsCapture, MonitorOnlyDuplication, MonitorOnlyGraphics, DiscordDwmMirror }
+    internal enum MonitorBackend { Automatic, DesktopDuplication, GraphicsCapture, MonitorOnlyDuplication, MonitorOnlyGraphics, DiscordDwmMirror, GameWindowGraphics, GameDisplayFallback }
+    internal enum VideoLoss { None, Interrupted, WindowChanged, WindowMinimized, WindowOccluded, WindowHidden }
+    internal readonly record struct StartResult(string? Error, bool WindowUnavailable = false);
     internal enum NvencSpeed { BalancedP4, FasterP3, FastestP2 }
     [StructLayout(LayoutKind.Sequential)]
     internal struct VideoOptions
@@ -160,7 +162,13 @@ internal static partial class CaptureEngine
     public static string? Start(string monitorDevice, string aspect, int fps, int outWidth, int outHeight, string encoder, int videoKbps,
         int audioKbps, int bufferSeconds, bool cursor, bool splitChat, bool splitMusic, IReadOnlyList<Microphones.Input> mics,
         bool separateMics, IReadOnlyList<EndpointTrack>? endpointTracks = null, VideoOptions video = default, string? displayIdentity = null, WindowOwner? game = null,
-        IReadOnlyList<WindowOwner>? companion = null)
+        IReadOnlyList<WindowOwner>? companion = null) => StartWithStatus(monitorDevice, aspect, fps, outWidth, outHeight, encoder,
+            videoKbps, audioKbps, bufferSeconds, cursor, splitChat, splitMusic, mics, separateMics, endpointTracks, video, displayIdentity, game, companion).Error;
+
+    internal static StartResult StartWithStatus(string monitorDevice, string aspect, int fps, int outWidth, int outHeight,
+        string encoder, int videoKbps, int audioKbps, int bufferSeconds, bool cursor, bool splitChat, bool splitMusic,
+        IReadOnlyList<Microphones.Input> mics, bool separateMics, IReadOnlyList<EndpointTrack>? endpointTracks,
+        VideoOptions video, string? displayIdentity, WindowOwner? game, IReadOnlyList<WindowOwner>? companion)
     {
         var strings = new List<IntPtr>();
         IntPtr Uni(string? s) { var p = s == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(s); strings.Add(p); return p; }
@@ -204,12 +212,12 @@ internal static partial class CaptureEngine
                 }).ToArray();
             int count = endpointTracks == null ? -1 : tracks.Length;
             if (video.Backend == MonitorBackend.DiscordDwmMirror && companion is not { Count: >= 1 and <= 4 })
-                return "Experimental Discord mirroring requires authorized companion windows.";
+                return new("Experimental Discord mirroring requires authorized companion windows.");
             if (companion != null &&
                 (companion.Count is < 1 or > 4 || game != null || displayIdentity != null ||
                  companion.Any(owner => !GameDetector.IsCurrent(owner)) ||
                  companion.Select(owner => owner.Handle).Distinct().Count() != companion.Count))
-                return "The authorized companion window group is unavailable.";
+                return new("The authorized companion window group is unavailable.");
             int started = companion is { Count: > 0 }
                 ? qc_start_companion(ref config, tracks, count, ref video,
                     companion.Select(owner => new GameWindow(owner.Handle, owner.ThreadId,
@@ -218,7 +226,7 @@ internal static partial class CaptureEngine
                 ? qc_start_with_source(ref config, tracks, count, ref video, displayIdentity,
                     new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started), error, error.Length)
                 : qc_start_with_display(ref config, tracks, count, ref video, displayIdentity, error, error.Length);
-            return started != 0 ? null : new string(error).TrimEnd('\0');
+            return started > 0 ? default : new(new string(error).TrimEnd('\0'), started == -1);
         }
         finally
         {
@@ -236,8 +244,10 @@ internal static partial class CaptureEngine
     public static void Stop() => qc_stop();
 
     internal static bool VideoSourceLost() => qc_video_source_lost() != 0;
+    internal static VideoLoss VideoSourceLoss() => (VideoLoss)qc_video_source_lost();
     internal static bool HasVideoOutput() => qc_has_video_output() != 0;
     internal static bool TestAuthorizedVideoInvalidation(bool stall) => qc_test_authorized_video_invalidation(stall ? 1 : 0) != 0;
+    internal static bool TestGameVideoInvalidation(MonitorBackend backend, bool stall) => qc_test_game_video_invalidation((int)backend, stall ? 1 : 0) != 0;
 
     /// <summary>Starts screen capture again (the display changed, so the running capture may have gone stale).</summary>
     public static void RestartVideo() => qc_restart_video();
@@ -388,6 +398,7 @@ internal static partial class CaptureEngine
     [DllImport(Dll)] private static extern int qc_video_source_lost();
     [DllImport(Dll)] private static extern int qc_has_video_output();
     [DllImport(Dll)] private static extern int qc_test_authorized_video_invalidation(int stall);
+    [DllImport(Dll)] private static extern int qc_test_game_video_invalidation(int backend, int stall);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_save(string path, int seconds, string title, [Out] char[] error, int errorLength);
     [DllImport(Dll)] private static extern int qc_get_stats(out Stats stats);
     [DllImport(Dll)] private static extern int qc_try_get_replay_memory_stats(out ReplayMemoryStats stats);

@@ -32,7 +32,7 @@ internal sealed class ClipNotificationOverlay : IDisposable
     private DispatcherTimer? _timer;
     private DispatcherTimer? _indicatorZOrderTimer;
     private IntPtr _handle;
-    private (string Device, OverlayAnchor Anchor, Rect Bounds, Rect WorkArea, uint Dpi, bool HasMicrophone)? _indicatorPlacement;
+    private (string Device, OverlayAnchor Anchor, Rect Bounds, Rect WorkArea, uint Dpi, bool HasMicrophone, string? SourceLabel)? _indicatorPlacement;
     private System.Windows.Shapes.Path? _indicatorMicrophoneGlyph;
     private System.Windows.Shapes.Path? _indicatorCameraGlyph;
     private CaptureHealthState _cameraHealth = CaptureHealthState.Healthy;
@@ -462,7 +462,8 @@ internal sealed class ClipNotificationOverlay : IDisposable
     }
 
     // Separate status surface: no animation, theme lookup or fallback to another monitor.
-    internal void ShowRecordingIndicator(string device, OverlayAnchor anchor, MicrophoneIndicatorState microphone, CaptureHealthState cameraHealth = CaptureHealthState.Healthy)
+    internal void ShowRecordingIndicator(string device, OverlayAnchor anchor, MicrophoneIndicatorState microphone,
+        CaptureHealthState cameraHealth = CaptureHealthState.Healthy, string? sourceLabel = null)
     {
         if (_disposed) return;
         var display = Displays().FirstOrDefault(d => string.Equals(d.Device, device, StringComparison.OrdinalIgnoreCase));
@@ -475,7 +476,7 @@ internal sealed class ClipNotificationOverlay : IDisposable
         bool hasMicrophone = microphone != MicrophoneIndicatorState.Hidden;
         GetDpiForMonitor(display.Handle, 0, out uint monitorDpi, out _);
         var workArea = display.WorkArea ?? display.Bounds;
-        var placement = (display.Device, anchor, display.Bounds, workArea, monitorDpi, hasMicrophone);
+        var placement = (display.Device, anchor, display.Bounds, workArea, monitorDpi, hasMicrophone, sourceLabel);
         if (IsVisible && _indicatorPlacement == placement)
         {
             UpdateRecordingIndicatorMicrophone(microphone);
@@ -507,10 +508,22 @@ internal sealed class ClipNotificationOverlay : IDisposable
             _indicatorMicrophoneGlyph = mic;
             if ((int)anchor % 3 != 0) icons.Children.Add(camera);
         }
+        if (sourceLabel != null)
+        {
+            var label = new Border
+            {
+                Margin = new Thickness(1), Padding = new Thickness(7, 0, 7, 0), CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(225, 24, 26, 32)),
+                Child = new TextBlock { Text = sourceLabel, Foreground = Brushes.White, FontSize = 12,
+                    VerticalAlignment = VerticalAlignment.Center },
+            };
+            icons.Children.Insert((int)anchor % 3 == 0 ? icons.Children.Count : 0, label);
+        }
         _card.Child = icons;
         UpdateRecordingIndicatorMicrophone(microphone);
         UpdateRecordingIndicatorCamera(cameraHealth);
-        _window!.Width = hasMicrophone ? 56 : 28;
+        icons.Measure(new Size(double.PositiveInfinity, 28));
+        _window!.Width = Math.Ceiling(icons.DesiredSize.Width);
         _window.Height = 28;
         var prior = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try

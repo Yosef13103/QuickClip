@@ -4,6 +4,7 @@
 #include "ReplayUnion.h"
 
 #include <dxgi1_2.h>
+#include <dwmapi.h>
 #include <timeapi.h>
 #include <algorithm>
 #include <atomic>
@@ -387,6 +388,58 @@ namespace qc
                 MonitorFromWindow(game.handle, MONITOR_DEFAULTTONULL) == monitor;
         }
 
+        enum class VideoLoss { None, Interrupted, WindowChanged, WindowMinimized, WindowOccluded, WindowHidden };
+
+        VideoLoss CheckGameWindow(const QcGameWindow& game, HANDLE process, HMONITOR monitor)
+        {
+            DWORD pid = 0, cloaked = 0;
+            if (!monitor || !process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT ||
+                GetWindowThreadProcessId(game.handle, &pid) != game.thread || pid != game.process)
+                return VideoLoss::WindowChanged;
+            if (IsIconic(game.handle)) return VideoLoss::WindowMinimized;
+            if (!IsWindowVisible(game.handle) ||
+                FAILED(DwmGetWindowAttribute(game.handle, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) || cloaked)
+                return VideoLoss::WindowHidden;
+            if (MonitorFromWindow(game.handle, MONITOR_DEFAULTTONULL) != monitor)
+                return VideoLoss::WindowChanged;
+
+            RECT bounds{};
+            POINT origin{};
+            if (!GetClientRect(game.handle, &bounds) || IsRectEmpty(&bounds) || !ClientToScreen(game.handle, &origin))
+                return VideoLoss::WindowHidden;
+            OffsetRect(&bounds, origin.x, origin.y);
+            // Walk the windows above the game, considering any visible overlap.
+            // Ignore our click-through feedback overlays, which do not belong to the captured HWND.
+            int checked = 0;
+            for (HWND above = GetWindow(game.handle, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV))
+            {
+                if (++checked > 512) return VideoLoss::WindowOccluded;
+                RECT rect{}, overlap{};
+                if (!IsWindowVisible(above) || IsIconic(above) || !GetWindowRect(above, &rect) ||
+                    !IntersectRect(&overlap, &bounds, &rect)) continue;
+                if (SUCCEEDED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) continue;
+                DWORD abovePid = 0;
+                GetWindowThreadProcessId(above, &abovePid);
+                constexpr LONG_PTR feedback = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+                if (abovePid == GetCurrentProcessId() && (GetWindowLongPtrW(above, GWL_EXSTYLE) & feedback) == feedback) continue;
+                if (SUCCEEDED(DwmGetWindowAttribute(above, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof rect)) &&
+                    !IntersectRect(&overlap, &bounds, &rect)) continue;
+                return VideoLoss::WindowOccluded;
+            }
+            return VideoLoss::None;
+        }
+
+        const char* GameWindowError(VideoLoss loss)
+        {
+            switch (loss)
+            {
+                case VideoLoss::WindowMinimized: return "The game window is minimized.";
+                case VideoLoss::WindowOccluded: return "The game window is covered by another window.";
+                case VideoLoss::WindowHidden: return "The game window is hidden or has no visible content.";
+                default: return "The game window or its verified display changed.";
+            }
+        }
+
         struct Area
         {
             int x = 0, y = 0, width = 0, height = 0;
@@ -465,16 +518,22 @@ namespace qc
         std::vector<QcGameWindow> companionWindows;
         std::atomic<int> companionRevision{0};
         HANDLE gameProcess = nullptr;
-        std::atomic<bool> videoSourceLost{ false };
-        bool AuthorizedDuplication() const { return !displayIdentity.empty() && videoOptions.backend == 3; }
-        void InvalidateVideo()
+        HMONITOR gameMonitor = nullptr;
+        std::atomic<bool> windowCaptureUnavailable{ false };
+        std::atomic<VideoLoss> videoLoss{ VideoLoss::None };
+        bool FixedGameWindow() const { return videoOptions.backend == GameWindowGraphicsBackend; }
+        bool RequiresVisibleGame() const { return FixedGameWindow() || videoOptions.backend == GameDisplayFallbackBackend; }
+        bool AuthorizedVideo() const { return !displayIdentity.empty() && (videoOptions.backend == 3 || RequiresVisibleGame()); }
+        bool VideoLost() const { return videoLoss != VideoLoss::None; }
+        void InvalidateVideo(VideoLoss reason = VideoLoss::Interrupted)
         {
             std::lock_guard guard(videoLock);
-            InvalidateVideoLocked();
+            InvalidateVideoLocked(reason);
         }
-        void InvalidateVideoLocked()
+        void InvalidateVideoLocked(VideoLoss reason = VideoLoss::Interrupted)
         {
-            if (!videoSourceLost.exchange(true)) ring.Clear();
+            auto valid = VideoLoss::None;
+            if (videoLoss.compare_exchange_strong(valid, reason)) ring.Clear();
         }
         void CheckAuthorizedVideoStall(int64_t now)
         {
@@ -485,7 +544,7 @@ namespace qc
         void PushVideoLocked(AVPacket* packet, int64_t timeUs, bool key, int64_t source, int64_t now)
         {
             ring.Push(packet, 0, timeUs, key, source);
-            if (AuthorizedDuplication())
+            if (AuthorizedVideo())
             {
                 lastFrameUs = now;
                 hasVideoOutput = true;
@@ -493,10 +552,10 @@ namespace qc
         }
         void PushAudio(AVPacket* packet, int stream, int64_t timeUs)
         {
-            if (AuthorizedDuplication())
+            if (AuthorizedVideo())
             {
                 std::lock_guard guard(videoLock);
-                if (videoSourceLost) av_packet_free(&packet);
+                if (VideoLost()) av_packet_free(&packet);
                 else ring.Push(packet, stream, timeUs, true);
             }
             else ring.Push(packet, stream, timeUs, true);
@@ -667,8 +726,9 @@ namespace qc
             bool BuildWindow(const Engine::Shared& s, HWND window, int width, int height, AVBufferRef* device, std::string& error)
             {
                 char wgc[256];
-                snprintf(wgc, sizeof wgc, "hwnd=%llu:max_framerate=%d:capture_cursor=%d:width=%d:height=%d:resize_mode=scale_aspect",
-                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(window)), s.fps, s.cursor ? 1 : 0, width, height);
+                snprintf(wgc, sizeof wgc, "hwnd=%llu:max_framerate=%d:capture_cursor=%d:width=%d:height=%d:resize_mode=scale_aspect%s",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(window)), s.fps, s.cursor ? 1 : 0, width, height,
+                    s.FixedGameWindow() ? ":display_border=1" : "");
                 fallback = false;
                 duplication = false;
                 return TryBuild("gfxcapture", wgc, device, NeedsSystemFrames(s), error);
@@ -761,7 +821,7 @@ namespace qc
             int revision = -1;
             int64_t lastKey = -1;
             const auto current = [&] {
-                return !s->stop && !s->videoSourceLost && s->generation == generation;
+                return !s->stop && !s->VideoLost() && s->generation == generation;
             };
             auto fail = [&](const std::string& message) {
                 if (s->startError.empty()) s->startError=message;
@@ -942,11 +1002,14 @@ namespace qc
             } timing;
             HMONITOR boundMonitor = nullptr;
             int64_t nextDisplayCheck = 0;
-            auto current = [&] { return !s->stop && !s->videoSourceLost && s->generation == generation; };
+            auto current = [&] { return !s->stop && !s->VideoLost() && s->generation == generation; };
             auto verifySource = [&](bool checkDisplay) {
-                if (GameOnMonitor(s->game, s->gameProcess, boundMonitor) &&
-                    (!checkDisplay || MatchesDisplayIdentity(s->monitorDevice, s->displayIdentity))) return true;
-                if (current()) s->InvalidateVideo();
+                auto loss = s->RequiresVisibleGame() ? CheckGameWindow(s->game, s->gameProcess, boundMonitor) :
+                    GameOnMonitor(s->game, s->gameProcess, boundMonitor) ? VideoLoss::None : VideoLoss::Interrupted;
+                if (loss == VideoLoss::None && checkDisplay && !MatchesDisplayIdentity(s->monitorDevice, s->displayIdentity))
+                    loss = s->RequiresVisibleGame() ? VideoLoss::WindowChanged : VideoLoss::Interrupted;
+                if (loss == VideoLoss::None) return true;
+                if (current()) s->InvalidateVideo(loss);
                 return false;
             };
             auto closeCapture = [&] {
@@ -970,9 +1033,15 @@ namespace qc
                         windowHeight = s->windowHeight;
                         kbps = window ? s->windowKbps : s->videoKbps;
                     }
-                    if (window && !IsWindow(window)) window = nullptr, kbps = s->videoKbps; // it closed
+                    if (s->FixedGameWindow())
+                    {
+                        window = s->game.handle;
+                        windowWidth = s->outWidth;
+                        windowHeight = s->outHeight;
+                        kbps = s->videoKbps;
+                    }
                     bool ok;
-                    if (window)
+                    if (window && !s->FixedGameWindow())
                     {
                         // The graphics card of the monitor the window is on.
                         MONITORINFOEXW info{};
@@ -985,8 +1054,9 @@ namespace qc
                         ok = FindMonitor(s->monitorDevice, monitor)
                             && MatchesDisplayIdentity(s->monitorDevice, s->displayIdentity);
                         boundMonitor = reinterpret_cast<HMONITOR>(monitor.hmonitor);
-                        if (ok && !GameOnMonitor(s->game, s->gameProcess, boundMonitor)) ok = false;
-                        if (!ok) error = "The authorized display or game location changed before capture could start.";
+                        if (ok) ok = verifySource(false);
+                        if (!ok) error = s->RequiresVisibleGame() ? GameWindowError(s->videoLoss) :
+                            "The authorized display or game location changed before capture could start.";
                     }
                     if (ok)
                     {
@@ -998,18 +1068,20 @@ namespace qc
                             error = "Couldn't open the graphics card: " + AvError(ret);
                         }
                     }
-                    if (window && ok && !pipe.BuildWindow(*s, window, windowWidth, windowHeight, device, error))
+                    if (s->FixedGameWindow() || window)
                     {
-                        // Record the monitor instead until the window changes.
-                        Log(LogCategory::Capture, "Game window capture failed; using monitor capture", LogSeverity::Warning);
+                        if (ok && !pipe.BuildWindow(*s, window, windowWidth, windowHeight, device, error))
                         {
-                            std::lock_guard guard(s->targetLock);
-                            if (s->window == window) s->window = nullptr;
+                            ok = false;
+                            if (s->FixedGameWindow())
+                            {
+                                s->windowCaptureUnavailable = verifySource(true);
+                                error = s->windowCaptureUnavailable ? "Windows Graphics Capture could not open the game window." :
+                                    GameWindowError(s->videoLoss);
+                            }
                         }
-                        closeCapture();
-                        continue;
                     }
-                    if (!window) ok = ok && pipe.Build(*s, monitor, area, device, kbps, error);
+                    else ok = ok && pipe.Build(*s, monitor, area, device, kbps, error);
                     // Desktop Duplication is refused while an older capture thread still holds it; that one usually
                     // lets go within moments, so try again briefly before settling for Graphics Capture.
                     if (ok && pipe.fallback && duplicationBusy < 3 && current())
@@ -1028,7 +1100,8 @@ namespace qc
                             confirmed.output != monitor.output))
                     {
                         ok = false;
-                        error = "The authorized display or game location changed while capture was starting.";
+                        error = s->RequiresVisibleGame() ? GameWindowError(s->videoLoss) :
+                            "The authorized display or game location changed while capture was starting.";
                     }
                     if (!ok)
                     {
@@ -1039,7 +1112,7 @@ namespace qc
                             SetEvent(s->videoStarted);
                             break;
                         }
-                        if (!s->displayIdentity.empty() && (!boundMonitor || !verifySource(true)))
+                        if (s->FixedGameWindow() || (!s->displayIdentity.empty() && (!boundMonitor || !verifySource(true))))
                         {
                             if (current()) s->InvalidateVideo();
                             break;
@@ -1100,7 +1173,7 @@ namespace qc
                     }
                 }
 
-                if (s->game.handle && !verifySource(false)) break;
+                if (s->game.handle && !s->RequiresVisibleGame() && !verifySource(false)) break;
 
                 // Tests: hang the way a capture call that doesn't return would.
                 if (int freeze = s->testFreezeMs.exchange(0); freeze > 0) Sleep(freeze);
@@ -1122,12 +1195,12 @@ namespace qc
                 if (checkDisplay) nextDisplayCheck = gotFrameUs + 250'000;
                 if (ret < 0)
                 {
-                    if (s->AuthorizedDuplication() && ret == AVERROR(EAGAIN))
+                    if (s->AuthorizedVideo() && ret == AVERROR(EAGAIN))
                     {
                         Sleep(1);
                         continue;
                     }
-                    if (s->AuthorizedDuplication()) { s->InvalidateVideo(); break; }
+                    if (s->AuthorizedVideo()) { s->InvalidateVideo(); break; }
                     Log(LogCategory::Capture, "Capture interrupted; restarting", LogSeverity::Warning, ret);
                     closeCapture();
                     Sleep(500);
@@ -1152,7 +1225,7 @@ namespace qc
                 if (!pipe.scaler.Apply(frame, scaleError))
                 {
                     av_frame_unref(frame);
-                    if (s->AuthorizedDuplication()) { s->InvalidateVideo(); break; }
+                    if (s->AuthorizedVideo()) { s->InvalidateVideo(); break; }
                     Log(LogCategory::Capture, "Video scaling failed; restarting capture", LogSeverity::Error);
                     closeCapture();
                     Sleep(500);
@@ -1206,7 +1279,7 @@ namespace qc
                 av_frame_unref(frame);
                 if (ret < 0)
                 {
-                    if (s->AuthorizedDuplication()) { s->InvalidateVideo(); break; }
+                    if (s->AuthorizedVideo()) { s->InvalidateVideo(); break; }
                     Log(LogCategory::Capture, "Encoding failed; restarting capture", LogSeverity::Error, ret);
                     closeCapture();
                     continue;
@@ -1222,7 +1295,7 @@ namespace qc
                 {
                     bool key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
                     int flatBelow = s->testFlatBelow > 0 ? s->testFlatBelow.load() : std::max(4096, pipe.encoder->width * pipe.encoder->height / 1000);
-                    if (!s->AuthorizedDuplication() && key && flat.Keyframe(packet->size, flatBelow, now)) flatPicture = true;
+                    if (!s->AuthorizedVideo() && key && flat.Keyframe(packet->size, flatBelow, now)) flatPicture = true;
                     int64_t timeUs = packet->pts * 1000000 / s->fps;
                     const int64_t ringStartUs = diagnostics ? NowUs() : 0;
                     {
@@ -1238,7 +1311,7 @@ namespace qc
                     }
                     av_packet_unref(packet);
                 }
-                if (!s->AuthorizedDuplication()) s->lastFrameUs = now;
+                if (!s->AuthorizedVideo()) s->lastFrameUs = now;
                 if (diagnostics)
                 {
                     const int64_t pipelineEndUs = NowUs();
@@ -1332,8 +1405,13 @@ namespace qc
         shared_->encoder = c.encoder ? c.encoder : "libx264";
     }
 
-    bool Engine::Start(std::string& error)
+    bool Engine::Start(std::string& error, bool& windowUnavailable)
     {
+        if (shared_->RequiresVisibleGame() && (!shared_->game.handle || shared_->displayIdentity.empty()))
+        {
+            error = "The game window and its authorized display could not be verified.";
+            return false;
+        }
         // DWM mirrors only authenticated companion sources, never games or desktops.
         if (shared_->videoOptions.backend == 5 &&
             (!shared_->companionMode || shared_->companionWindows.empty() ||
@@ -1361,11 +1439,21 @@ namespace qc
         }
         if (const auto& game = shared_->game; game.handle)
         {
+            shared_->gameMonitor = reinterpret_cast<HMONITOR>(monitor.hmonitor);
             shared_->gameProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, game.process);
             FILETIME created{}, exited{}, kernel{}, user{};
             if (!shared_->gameProcess || !GetProcessTimes(shared_->gameProcess, &created, &exited, &kernel, &user) ||
-                ((static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) != static_cast<uint64_t>(game.started) ||
-                !GameOnMonitor(game, shared_->gameProcess, reinterpret_cast<HMONITOR>(monitor.hmonitor)))
+                ((static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) != static_cast<uint64_t>(game.started))
+            {
+                error = "The game moved or closed before capture could start.";
+                return false;
+            }
+            if (shared_->RequiresVisibleGame())
+            {
+                const auto loss = CheckGameWindow(game, shared_->gameProcess, shared_->gameMonitor);
+                if (loss != VideoLoss::None) { error = GameWindowError(loss); return false; }
+            }
+            else if (!GameOnMonitor(game, shared_->gameProcess, shared_->gameMonitor))
             {
                 error = "The game moved or closed before capture could start.";
                 return false;
@@ -1410,12 +1498,12 @@ namespace qc
         hybridAudio_ = tracks_.size() > 1;
         if (hybridAudio_ && !playbackMixEncoder_.Open(audioKbps_, error)) return false;
 
-        if (shared_->AuthorizedDuplication())
+        if (shared_->AuthorizedVideo())
         {
             if (++authorizedVideoWorkers > 2)
             {
                 --authorizedVideoWorkers;
-                error = "Waiting for an earlier display capture to release its device.";
+                error = "Waiting for an earlier capture to release its device.";
                 return false;
             }
             try
@@ -1428,7 +1516,7 @@ namespace qc
             catch (const std::system_error&)
             {
                 --authorizedVideoWorkers;
-                error = "Could not start the display capture worker.";
+                error = "Could not start the capture worker.";
                 return false;
             }
         }
@@ -1441,6 +1529,12 @@ namespace qc
         if (!shared_->startError.empty() || !shared_->video)
         {
             error = shared_->startError.empty() ? "Screen capture didn't start." : shared_->startError;
+            windowUnavailable = shared_->windowCaptureUnavailable && !shared_->VideoLost();
+            return false;
+        }
+        if (VideoSourceLost())
+        {
+            error = GameWindowError(shared_->videoLoss);
             return false;
         }
 
@@ -1469,7 +1563,20 @@ namespace qc
 
     bool Engine::VideoSourceLost() const
     {
-        return shared_->videoSourceLost;
+        return VideoSourceLoss() != 0;
+    }
+
+    int Engine::VideoSourceLoss() const
+    {
+        if (shared_->RequiresVisibleGame() && !shared_->VideoLost())
+        {
+            PhysicalDpi dpi;
+            auto loss = CheckGameWindow(shared_->game, shared_->gameProcess, shared_->gameMonitor);
+            if (loss == VideoLoss::None && !MatchesDisplayIdentity(shared_->monitorDevice, shared_->displayIdentity))
+                loss = VideoLoss::WindowChanged;
+            if (loss != VideoLoss::None) shared_->InvalidateVideo(loss);
+        }
+        return static_cast<int>(shared_->videoLoss.load());
     }
 
     bool Engine::HasVideoOutput() const
@@ -1479,14 +1586,14 @@ namespace qc
 
     void Engine::RequestRebuild()
     {
-        if (shared_->AuthorizedDuplication()) shared_->InvalidateVideo();
+        if (shared_->AuthorizedVideo()) shared_->InvalidateVideo();
         else shared_->rebuildRequested = true;
     }
 
     bool Engine::UpdateCompanionWindows(const QcGameWindow* windows, int count)
     {
         if (!shared_->companionMode || !windows || count < 1 || count > 4 ||
-            shared_->stop || shared_->videoSourceLost) return false;
+            shared_->stop || shared_->VideoLost()) return false;
         std::vector<QcGameWindow> next(windows,windows+count);
         for (const auto& owner : next)
         {
@@ -1508,7 +1615,7 @@ namespace qc
             if (!ok) return false;
         }
         std::scoped_lock lock(shared_->videoLock,shared_->companionLock);
-        if (shared_->stop || shared_->videoSourceLost) return false;
+        if (shared_->stop || shared_->VideoLost()) return false;
         if (next.size()==shared_->companionWindows.size() &&
             std::equal(next.begin(),next.end(),shared_->companionWindows.begin(),[](auto& a,auto& b) {
                 return a.handle==b.handle && a.thread==b.thread &&
@@ -1520,7 +1627,7 @@ namespace qc
     }
     void Engine::SetCaptureWindow(HWND window, int width, int height, int videoKbps)
     {
-        if (shared_->videoOptions.backend >= 3) return; // explicit monitor authorization never includes a window
+        if (shared_->videoOptions.backend >= 3) return; // Only legacy graphs accept HWND changes.
         {
             std::lock_guard guard(shared_->targetLock);
             shared_->window = window;
@@ -1568,7 +1675,7 @@ namespace qc
         {
             Sleep(250);
             int64_t now = NowUs(), quiet = now - shared_->lastFrameUs;
-            if (shared_->AuthorizedDuplication())
+            if (shared_->AuthorizedVideo())
             {
                 if (!VideoSourceLost()) shared_->CheckAuthorizedVideoStall(now);
                 continue;
@@ -1747,11 +1854,11 @@ namespace qc
         return released;
     }
 
-    bool Engine::TestAuthorizedVideoInvalidation(bool stall)
+    bool Engine::TestAuthorizedVideoInvalidation(int backend, bool stall)
     {
         Shared state(30'000'000);
         state.displayIdentity = L"fixture";
-        state.videoOptions.backend = 3;
+        state.videoOptions.backend = backend;
         state.lastFrameUs = 1;
         const auto packet = []() -> AVPacket* {
             auto* p = av_packet_alloc();
@@ -1764,7 +1871,7 @@ namespace qc
         for (int64_t now : { 1'000'000LL, 8'000'000LL, 15'000'000LL })
         {
             state.CheckAuthorizedVideoStall(now);
-            if (state.videoSourceLost) return false;
+            if (state.VideoLost()) return false;
             auto* p = packet();
             if (!p) return false;
             state.PushVideoLocked(p, now, true, 1, now);
@@ -1779,10 +1886,10 @@ namespace qc
         if (stall)
         {
             state.CheckAuthorizedVideoStall(24'999'999);
-            if (state.videoSourceLost) return false;
+            if (state.VideoLost()) return false;
             state.CheckAuthorizedVideoStall(25'000'000);
         }
-        else state.InvalidateVideo();
+        else state.InvalidateVideo(state.RequiresVisibleGame() ? VideoLoss::WindowOccluded : VideoLoss::Interrupted);
         audio = packet();
         if (!audio) return false;
         state.PushAudio(audio, 1, 25'000'000);
@@ -1792,7 +1899,7 @@ namespace qc
         position = {};
         position.eventUs = 25'000'000;
         state.ring.Position(position);
-        return state.videoSourceLost && bytes == 0 && position.sequence == 0;
+        return state.VideoLost() && bytes == 0 && position.sequence == 0;
     }
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
@@ -1825,13 +1932,19 @@ namespace qc
         }
         int64_t startUs = 0;
         std::vector<PacketRing::Entry> entries;
+        // Revalidate after the audio wait, before taking videoLock.
+        if (VideoSourceLost())
+        {
+            error = "The recording source changed before the replay could be saved.";
+            return false;
+        }
         ReplayUnionAudioHistory history;
         std::shared_ptr<StreamInfo> video;
         {
             // A size change clears the ring under the same lock. Snapshot matching stream parameters and packets.
             std::scoped_lock guard(shared_->infoLock, shared_->videoLock);
             video = shared_->video;
-            if (video && !VideoSourceLost() && (!requiredSource || requiredSource == shared_->nextSource))
+            if (video && !shared_->VideoLost() && (!requiredSource || requiredSource == shared_->nextSource))
                 entries = shared_->ring.Snapshot(
                     requestedFromUs >= 0 ? requestedFromUs : endUs - static_cast<int64_t>(seconds) * 1000000,
                     endUs, startUs, span, anchors, count,
