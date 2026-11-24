@@ -66,7 +66,7 @@ internal static class ThemePalette
         return (Math.Max(a, b) + .05) / (Math.Min(a, b) + .05);
     }
 
-    private static double Luminance(Color color)
+    internal static double Luminance(Color color)
     {
         static double Linear(byte channel)
         {

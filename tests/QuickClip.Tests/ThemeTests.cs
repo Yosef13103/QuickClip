@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Media;
 using QuickClip.Themes;
@@ -41,13 +42,14 @@ public sealed class ThemeTests
         string valid = ExportedPalette();
         foreach (string json in new[]
         {
-            valid.Replace("\"version\": 1", "\"version\": 2"),
-            valid.Replace("\"version\": 1", "\"version\": 1, \"version\": 1"),
+            valid.Replace("\"version\": 2", "\"version\": 3"),
+            valid.Replace("\"version\": 2", "\"version\": 2, \"version\": 2"),
             valid.Replace("\"Background\"", "\"Background\": \"#000000\", \"Background\""),
             valid.Replace("\"Background\"", "\"RemoteXaml\""),
             valid.Replace(ThemePalette.Hex(ThemePalette.Get(ThemeChoice.Slate)[ThemeColor.Background]), "https://example.invalid/theme"),
             valid.Replace("Custom sample", new string('x', ThemeDocument.MaxNameLength + 1)),
             valid.Replace("Custom sample", " "),
+            valid.Replace("Custom sample", @"\uD800"),
             valid + new string(' ', ThemeDocument.MaxBytes),
         })
         {
@@ -55,6 +57,123 @@ public sealed class ThemeTests
             Assert.Throws<InvalidDataException>(() => ThemeDocument.Read(stream));
         }
         Assert.Null(ThemeResources.ReadSaved("{"));
+    }
+
+    [Fact]
+    public void Gradient_documents_round_trip_at_maximum_capacity()
+    {
+        var palette = ThemePalette.Get(ThemeChoice.Dark);
+        var gradient = new ThemeGradient(359,
+            [new(0, Colors.Black, 0), new(1, Colors.Black, 10), new(17, Colors.Black, 35),
+             new(49, Colors.Black, 80), new(99, Colors.Black, 90), new(100, Colors.Black, 100)]);
+        var theme = new ThemeDocument(new string('♥', ThemeDocument.MaxNameLength), palette)
+        {
+            Gradients = ThemePalette.Colors.Where(ThemeGradient.Supports).ToDictionary(role => role, _ => gradient),
+        };
+        string json = SavedThemes.Encode(theme);
+        Assert.InRange(Encoding.UTF8.GetByteCount(json), 1, ThemeDocument.MaxBytes);
+        var restored = Assert.IsType<ThemeDocument>(ThemeResources.ReadSaved(json));
+        Assert.Equal(theme.Name, restored.Name);
+        Assert.Equal(theme.Palette, restored.Palette);
+        Assert.Equal(4, restored.Gradients.Count);
+        foreach (var role in theme.Gradients.Keys)
+        {
+            Assert.Equal(gradient.Angle, restored.Gradients[role].Angle);
+            Assert.Equal(gradient.Stops.AsEnumerable(), restored.Gradients[role].Stops.AsEnumerable());
+        }
+        Assert.Equal(json, SavedThemes.Encode(restored));
+    }
+
+    [Theory]
+    [InlineData("PrimaryText", """{"angle":90,"stops":[{"position":0,"color":"#181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":360,"stops":[{"position":0,"color":"#181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":1e2,"stops":[{"position":0,"color":"#181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"angle":90,"stops":[]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":0,"color":"#181A1F","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{},{},{},{},{},{},{}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":100,"color":"#181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":70,"color":"#181A1F","opacity":100},{"position":60,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":-1,"color":"#181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":0,"color":"#181A1F","opacity":100},{"position":101,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":0,"color":"#181A1F","opacity":101},{"position":100,"color":"#202329","opacity":100}]}""")]
+    [InlineData("Background", """{"angle":0,"stops":[{"position":0,"color":"#FF181A1F","opacity":100},{"position":100,"color":"#202329","opacity":100}]}""")]
+    public void Version_two_rejects_invalid_gradients(string role, string gradient)
+    {
+        var json = JsonNode.Parse(ExportedPalette())!;
+        json["gradients"]![role] = JsonNode.Parse(gradient);
+        Assert.Null(ThemeResources.ReadSaved(json.ToJsonString()));
+    }
+
+    [Fact]
+    public void Contrast_checks_opacity_and_the_range_between_stops()
+    {
+        var palette = new Dictionary<ThemeColor, Color>(ThemePalette.Get(ThemeChoice.Dark))
+        {
+            [ThemeColor.Background] = Colors.Black,
+            [ThemeColor.PrimaryText] = Color.FromRgb(117, 117, 117),
+        };
+        Assert.True(ThemePalette.Contrast(palette[ThemeColor.PrimaryText], Colors.Black) >= 4.5);
+        Assert.True(ThemePalette.Contrast(palette[ThemeColor.PrimaryText], Colors.White) >= 4.5);
+        var theme = new ThemeDocument("Crossing", palette)
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient>
+            {
+                [ThemeColor.Background] = new(0, [new(0, Colors.Black, 100), new(100, Colors.White, 100)]),
+            },
+        };
+        Assert.Contains(theme.ReadabilityWarnings(), warning => warning.StartsWith("PrimaryText") && warning.Contains("Background gradient"));
+        Assert.Empty(SavedThemes.Normalize([SavedThemes.Encode(theme)], null));
+        Assert.Throws<InvalidDataException>(() => SavedThemes.Put([], theme));
+
+        var transparent = new ThemeDocument("Transparent", ThemePalette.Get(ThemeChoice.Dark))
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient>
+            {
+                [ThemeColor.Background] = new(0, [new(0, Colors.White, 0), new(100, Colors.White, 0)]),
+            },
+        };
+        Assert.Empty(transparent.ReadabilityWarnings());
+    }
+
+    [Theory]
+    [InlineData("Dark", 0, 0, .5, 1, .5)]
+    [InlineData("Light", 90, .5, 0, .5, 1)]
+    public void Gradients_keep_role_aliases_and_fall_back_to_system_colors_in_high_contrast(
+        string name, int angle, double startX, double startY, double endX, double endY)
+    {
+        var choice = ThemeResources.ThemeChoiceFrom(name);
+        var palette = ThemePalette.Get(choice);
+        var shade = choice == ThemeChoice.Light ? Colors.White : Colors.Black;
+        var gradient = new ThemeGradient(angle, [new(0, shade, 0), new(75, shade, 40)]);
+        var theme = new ThemeDocument("Surface gradient", palette)
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient> { [ThemeColor.Surface] = gradient },
+        };
+        Assert.Empty(theme.ReadabilityWarnings());
+        var resources = new ResourceDictionary();
+        var themes = new ThemeResources();
+        themes.Apply(resources, ThemeChoice.Custom, palette, gradients: theme.Gradients);
+        var brush = Assert.IsType<LinearGradientBrush>(resources["SurfaceBrush"]);
+        Assert.True(brush.IsFrozen);
+        Assert.Equal(ColorInterpolationMode.ScRgbLinearInterpolation, brush.ColorInterpolationMode);
+        Assert.Equal(startX, brush.StartPoint.X, 10);
+        Assert.Equal(startY, brush.StartPoint.Y, 10);
+        Assert.Equal(endX, brush.EndPoint.X, 10);
+        Assert.Equal(endY, brush.EndPoint.Y, 10);
+        Assert.Equal(palette[ThemeColor.Surface], brush.GradientStops[0].Color);
+        Assert.Equal(.75, brush.GradientStops[1].Offset);
+        var basis = palette[ThemeColor.Surface];
+        byte Mix(byte channel, byte target) => (byte)Math.Round(channel * .6 + target * .4);
+        Assert.Equal(Color.FromRgb(Mix(basis.R, shade.R), Mix(basis.G, shade.G), Mix(basis.B, shade.B)),
+            brush.GradientStops[1].Color);
+        Assert.Same(brush, resources["PanelBrush"]);
+        Assert.Same(brush, resources["InternalSidebarBrush"]);
+        Assert.Equal(basis, Assert.IsType<SolidColorBrush>(resources["TextBoxBackground"]).Color);
+        Assert.Equal(palette[ThemeColor.Warning], Assert.IsType<SolidColorBrush>(resources["WarningBrush"]).Color);
+
+        themes.ApplyPreview(resources, theme, highContrast: true);
+        Assert.Equal(SystemColors.WindowColor, Assert.IsType<SolidColorBrush>(resources["SurfaceBrush"]).Color);
+        Assert.Equal(SystemColors.WindowTextColor, Assert.IsType<SolidColorBrush>(resources["PrimaryTextBrush"]).Color);
     }
 
     [Fact]
@@ -97,10 +216,15 @@ public sealed class ThemeTests
         var service = new ThemeResources();
         service.Apply(resources, ThemeChoice.Dark);
         var baseline = resources["BackgroundBrush"];
+        var palette = ThemePalette.Get(ThemeChoice.Slate);
+        var gradients = new Dictionary<ThemeColor, ThemeGradient>
+        {
+            [ThemeColor.Background] = new(0, [new(0, Colors.Black, 20), new(100, Colors.Black, 40)]),
+        };
         var discarded = new WeakReference[256];
         for (int i = 0; i < discarded.Length; i++)
         {
-            service.Apply(resources, ThemeChoice.Custom, ThemePalette.Get(ThemeChoice.Slate));
+            service.Apply(resources, ThemeChoice.Custom, palette, gradients: gradients);
             discarded[i] = new WeakReference(resources["BackgroundBrush"]);
             service.Apply(resources, ThemeChoice.Light);
             service.Apply(resources, ThemeChoice.Dark);
@@ -224,15 +348,29 @@ public sealed class ThemeTests
     public void Saved_custom_theme_library_migrates_legacy_and_round_trips_multiple_themes()
     {
         if (!AppProfile.IsPersonal) return;
-        var legacy = AppSettings.Parse(new AppSettings { Theme = "Custom", CustomThemeJson = ExportedPalette() }.ToJson());
+        var v1 = JsonNode.Parse(ExportedPalette())!.AsObject();
+        v1["version"] = 1;
+        v1.Remove("gradients");
+        string original = v1.ToJsonString();
+        var legacy = AppSettings.Parse(new AppSettings { Theme = "Custom", CustomThemeJson = original,
+            SavedCustomThemes = [original] }.ToJson());
         Assert.Single(legacy.SavedCustomThemes);
+        Assert.Equal(legacy.CustomThemeJson, legacy.SavedCustomThemes[0]);
+        Assert.Equal(2, JsonNode.Parse(legacy.CustomThemeJson!)!["version"]!.GetValue<int>());
+        var migrated = Assert.IsType<ThemeDocument>(ThemeResources.ReadSaved(legacy.CustomThemeJson));
+        Assert.Empty(migrated.Gradients);
+        Assert.Equal(ThemePalette.Get(ThemeChoice.Slate), migrated.Palette);
         var pink = new ThemeDocument("Pink", ThemePalette.Get(ThemeChoice.Light));
-        var purple = new ThemeDocument("Purple", ThemePalette.Get(ThemeChoice.Amoled));
+        var purple = new ThemeDocument("Purple", ThemePalette.Get(ThemeChoice.Amoled))
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient> { [ThemeColor.Surface] =
+                new(270, [new(0, Colors.Black, 20), new(100, Colors.Black, 40)]) },
+        };
         legacy.SavedCustomThemes = SavedThemes.Put(SavedThemes.Put(legacy.SavedCustomThemes, pink), purple);
         legacy.CustomThemeJson = SavedThemes.Encode(pink);
         var restored = AppSettings.Parse(legacy.ToJson());
         Assert.Equal(3, restored.SavedCustomThemes.Length);
-        Assert.Contains(restored.SavedCustomThemes, json => ThemeResources.ReadSaved(json)?.Name == "Purple");
+        Assert.Contains(SavedThemes.Encode(purple), restored.SavedCustomThemes);
         Assert.Equal("Pink", ThemeResources.ReadSaved(restored.CustomThemeJson)!.Name);
         restored.SavedCustomThemes = SavedThemes.Put(restored.SavedCustomThemes,
             new ThemeDocument("purple", ThemePalette.Get(ThemeChoice.Slate)));

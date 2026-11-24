@@ -89,10 +89,10 @@ public partial class AppearanceSettings : UserControl
         if (ThemeResources.ThemeChoiceFrom(settings.Theme) == option.Choice &&
             (option.Choice != ThemeChoice.Custom || settings.CustomThemeJson == option.Json)) return;
         if (option.Choice == ThemeChoice.Custom && (ThemeResources.ReadSaved(option.Json) is not { } custom ||
-            ThemePalette.ReadabilityWarnings(custom.Palette).Any()))
+            custom.ReadabilityWarnings().Any()))
         {
             RefreshSelection();
-            ModalDialog.Show(Window.GetWindow(this), "Save a readable palette under Custom palette first.", "Custom theme");
+            ModalDialog.Show(Window.GetWindow(this), "Save a readable theme in the Theme designer first.", "Custom theme");
             return;
         }
         string? previous = settings.Theme, previousJson = settings.CustomThemeJson;

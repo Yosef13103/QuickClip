@@ -808,6 +808,40 @@
       "next_action": "Exercise named creation, editing, removal and restart in the owner preview."
     },
     {
+      "id": "W2-C",
+      "title": "Visual Theme Designer",
+      "kind": "implementation",
+      "depends_on": [],
+      "read": [
+        "PRODUCT",
+        "QUALITY Q1/Q2",
+        "docs/post-v1-roadmap.md",
+        "docs/rewind-ui-adaptation.md"
+      ],
+      "scope": [
+        "Edit and preview bounded linear gradients for custom background and surface roles. Preserve built-in palettes and load legacy solid themes."
+      ],
+      "acceptance": [
+        "Validate v2 import and v1 migration, preserve drafts and saved themes on import failure, and verify Light and Dark resource behavior and High Contrast fallback."
+      ],
+      "effort": "medium",
+      "status": "implemented",
+      "candidate": null,
+      "gates": {
+        "local": "pass",
+        "ci": "pending",
+        "review": "pending",
+        "hardware": "pending"
+      },
+      "evidence": [
+        "Strict Personal Release build passed. Theme tests passed 53/53. Off-screen WPF theme workflow passed 1/1.",
+        "Serial Personal headless tests passed 1098 with 25 opt-in skips. One registry-writing fixture was excluded.",
+        "Exact local commit and raw validation records are in .quickclip-local/agent/theme-designer/validation.md."
+      ],
+      "blocker": null,
+      "next_action": "Owner visual acceptance and screenshots are pending, including keyboard focus, narrow layouts, scaling and Windows High Contrast."
+    },
+    {
       "id": "W2-F07",
       "title": "Refresh the visible page",
       "kind": "implementation",
