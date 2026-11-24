@@ -26,7 +26,7 @@ public sealed class SettingsRailTests
                 Assert.Equal("Recording", sections[0].Content);
                 Assert.Equal("Diagnostics", sections[^1].Content);
                 view.GamesSection.IsChecked = true;
-                Assert.Equal("Sources", view.GamesSection.Content);
+                Assert.Equal("Games & Discord", view.GamesSection.Content);
                 Assert.Equal(Visibility.Visible, view.GamesPage.Visibility);
                 Assert.Equal(Visibility.Collapsed, view.GeneralPage.Visibility);
                 Assert.Equal(Visibility.Collapsed, view.CompanionsCard.Visibility);

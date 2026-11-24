@@ -15,8 +15,8 @@ namespace qc
     public:
         ~CameraOverlay();
         void Close();
-        void Apply(AVFrame* frame, const CameraCapture::Frame& camera);
-        void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
+        bool Apply(AVFrame* frame, const CameraCapture::Frame& camera);
+        bool Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
             CameraArea area, const CameraCapture::Frame& camera);
         static bool TestGeometry();
         static int TestGpu();

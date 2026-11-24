@@ -6,6 +6,8 @@ namespace QuickClip.Controls;
 /// <summary>Uses a second column only when the available client width accommodates both cards.</summary>
 public sealed class ResponsiveCards : Panel
 {
+    public double TwoColumnWidth { get; set; } = 1120;
+
     protected override Size MeasureOverride(Size constraint) =>
         LayoutCards(double.IsFinite(constraint.Width) ? constraint.Width : 760, arrange: false);
 
@@ -17,7 +19,7 @@ public sealed class ResponsiveCards : Panel
 
     private Size LayoutCards(double width, bool arrange)
     {
-        bool twoColumns = width >= 1120;
+        bool twoColumns = width >= TwoColumnWidth;
         double cardWidth = twoColumns ? width / 2 : width;
         double left = 0, right = 0;
         int visible = 0;

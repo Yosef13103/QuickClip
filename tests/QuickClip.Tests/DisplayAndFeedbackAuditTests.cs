@@ -255,7 +255,7 @@ public sealed class DisplayAndFeedbackAuditTests
             Call(view, "UpdateFeedbackVisibility");
             Assert.Equal(Visibility.Visible, view.FeedbackRecordingStatusExample.Visibility);
             Assert.Contains("Status icons use", view.FeedbackVisualGuideHint.Text);
-            Assert.Equal(2, view.FeedbackIndicatorIcons.Children.Count);
+            Assert.Equal(3, view.FeedbackIndicatorIcons.Children.Count);
             view.MicrophoneIndicatorCheck.IsChecked = false;
             Call(view, "UpdateFeedbackVisibility");
             Assert.Equal(Visibility.Collapsed, view.FeedbackIndicatorIcons.Children[1].Visibility);
@@ -263,7 +263,7 @@ public sealed class DisplayAndFeedbackAuditTests
             view.MicrophoneIndicatorCheck.IsChecked = true;
             Call(view, "UpdateFeedbackVisibility");
             Assert.Equal(Visibility.Visible, view.FeedbackIndicatorIcons.Children[1].Visibility);
-            Assert.Contains("mic red", view.FeedbackMicLegend.Text);
+            Assert.Contains("Mic red or amber", view.FeedbackMicLegend.Text);
 
             Call(view, "ExitGuide");
             view.NotificationsSection.IsChecked = true;

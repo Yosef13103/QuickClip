@@ -163,10 +163,13 @@ namespace qc
         std::wstring device;
         QcCameraLayout layout{};
         CameraPixels pixels, previous;
+        bool failed = false, compositionFailed = false;
+        int64_t composedAt = 0;
+        int canvasWidth = 0, canvasHeight = 0;
         Reader read;
 
         bool Current(uint64_t expected) const { return !stopped && active && revision == expected; }
-        void Clear() { pixels = {}; previous = {}; }
+        void Clear() { pixels = {}; previous = {}; composedAt = 0; compositionFailed = false; }
         const CameraPixels* At(int64_t timeUs) const
         {
             if (!active) return nullptr;
@@ -362,6 +365,7 @@ namespace qc
         {
             ++state.revision;
             state.Clear();
+            state.failed = false;
             state.device = std::move(device);
             state.active = active;
             state.changed.notify_one();
@@ -408,6 +412,8 @@ namespace qc
             if (state->Current(revision))
             {
                 state->Clear();
+                state->failed = true;
+                state->changed.notify_all();
                 state->changed.wait_for(lock, RetryDelay, [&] { return !state->Current(revision); });
             }
         }
@@ -417,6 +423,51 @@ namespace qc
     {
         std::unique_lock lock(state_->mutex);
         return {std::move(lock), state_->At(captureUs), state_->layout};
+    }
+
+    void CameraCapture::ReportComposition(bool composed, int width, int height)
+    {
+        state_->compositionFailed = !composed || width <= 0 || height <= 0;
+        if (state_->compositionFailed) return;
+        state_->composedAt = NowUs();
+        state_->canvasWidth = width;
+        state_->canvasHeight = height;
+    }
+
+    CameraPreviewStatus CameraCapture::ReadPreview(uint8_t* destination, int capacity, int* info)
+    {
+        std::lock_guard lock(state_->mutex);
+        if (!state_->active) return CameraPreviewStatus::Inactive;
+        const auto now = NowUs();
+        const auto* pixels = state_->At(now);
+        if (pixels && state_->compositionFailed) return CameraPreviewStatus::Unsupported;
+        if (!pixels || !state_->composedAt || now - state_->composedAt > SampleTimeout.count() * 1000)
+            return !pixels && state_->failed ? CameraPreviewStatus::Unavailable : CameraPreviewStatus::Waiting;
+        if (info)
+        {
+            info[0] = info[1] = 0;
+            info[2] = state_->canvasWidth;
+            info[3] = state_->canvasHeight;
+        }
+        if (destination && info)
+        {
+            constexpr int limit = 320;
+            const int longest = std::max(pixels->width, pixels->height);
+            const int width = longest <= limit ? pixels->width : std::max(1, pixels->width * limit / longest);
+            const int height = longest <= limit ? pixels->height : std::max(1, pixels->height * limit / longest);
+            if (capacity >= width * height * 4)
+            {
+                for (int y = 0; y < height; ++y)
+                {
+                    const auto* row = pixels->bgra.data() + (y * pixels->height / height) * pixels->width * 4;
+                    for (int x = 0; x < width; ++x)
+                        std::memcpy(destination + (y * width + x) * 4, row + (x * pixels->width / width) * 4, 4);
+                }
+                info[0] = width;
+                info[1] = height;
+            }
+        }
+        return CameraPreviewStatus::Live;
     }
 
     bool CameraCapture::TestLifecycle()
@@ -468,14 +519,36 @@ namespace qc
             const auto current = camera.LockFrame(firstTime + FrameIntervalUs);
             if (!current.pixels || !current.layout.mirror || state.revision != initial) return false;
         }
+        uint8_t preview[]{0, 0, 0, 0};
+        int info[4]{};
+        {
+            const auto now = NowUs();
+            const auto locked = camera.LockFrame(now);
+            state.pixels = {1, 1, now, {21, 22, 23, 24}};
+            camera.ReportComposition(false, 640, 360);
+        }
+        if (camera.ReadPreview(preview, sizeof preview, info) != CameraPreviewStatus::Unsupported) return false;
+        {
+            const auto locked = camera.LockFrame(NowUs());
+            camera.ReportComposition(true, 640, 360);
+        }
+        if (camera.ReadPreview(preview, sizeof preview, info) != CameraPreviewStatus::Live ||
+            preview[0] != 21 || preview[3] != 24 ||
+            info[0] != 1 || info[1] != 1 || info[2] != 640 || info[3] != 360) return false;
         if (!camera.Configure(L"first", true, false, layout) || hasFrame(firstTime) ||
+            camera.ReadPreview(nullptr, 0, nullptr) != CameraPreviewStatus::Inactive ||
             !waitFor(1, 1) || !camera.Configure(L"first", true, true, layout) || !waitFor(2, 1)) return false;
         {
             std::lock_guard lock(state.mutex);
             disconnected = true;
             state.changed.notify_one();
         }
-        if (!waitFor(2, 2) || hasFrame(firstTime)) return false;
+        {
+            std::unique_lock lock(state.mutex);
+            if (!state.changed.wait_for(lock, 5s, [&] { return state.failed; })) return false;
+        }
+        if (!waitFor(2, 2) || hasFrame(firstTime) ||
+            camera.ReadPreview(nullptr, 0, nullptr) != CameraPreviewStatus::Unavailable) return false;
         {
             std::lock_guard lock(state.mutex);
             disconnected = false;

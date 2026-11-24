@@ -19,6 +19,8 @@ using QcCameraDeviceCallback = void(__stdcall*)(const wchar_t* id, const wchar_t
 
 namespace qc
 {
+    enum class CameraPreviewStatus : int { Inactive = 0, Waiting = 1, Unavailable = 2, Live = 3, Unsupported = 6 };
+
     struct CameraPixels
     {
         int width = 0, height = 0;
@@ -46,6 +48,9 @@ namespace qc
             QcCameraLayout layout;
         };
         Frame LockFrame(int64_t captureUs);
+        // Call while the submission's Frame lock is held.
+        void ReportComposition(bool composed, int width, int height);
+        CameraPreviewStatus ReadPreview(uint8_t* destination, int capacity, int* info);
         static bool TestLifecycle();
 
     private:

@@ -315,8 +315,8 @@ public partial class SettingsView
             _feedbackMicExample.Visibility = showStatus && MicrophoneIndicatorCheck.IsChecked == true
                 ? Visibility.Visible : Visibility.Collapsed;
         FeedbackMicLegend.Text = MicrophoneIndicatorCheck.IsChecked == true
-            ? "Camera = replay; mic red until verified, then white."
-            : "Camera = replay. Microphone signal status is hidden.";
+            ? "REC shows recording status. Webcam has its own status. Mic red or amber until verified, then white."
+            : "REC shows recording status. Webcam has its own status. Microphone signal status is hidden.";
         FeedbackSavedExample.Opacity = enabled ? 1 : .35;
         FeedbackStateSummary.Text = $"Status icons: {(GameIndicatorCheck.IsChecked == true ? "on" : "off")} at {anchor}. " +
             $"Saved notifications: {(enabled ? channel : "off")}. Previews do not change these settings.";

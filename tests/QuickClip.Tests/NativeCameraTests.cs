@@ -13,6 +13,16 @@ public sealed class NativeCameraTests
     [Fact]
     public void Synthetic_D3D11_camera_composes_without_mutating_capture_and_hides_immediately() => Check(2);
 
+    [Fact]
+    public void Camera_cannot_be_opened_or_previewed_without_a_recording_engine_session()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        var camera = new CameraOptions { Enabled = true, DeviceId = "synthetic-camera" };
+        Assert.False(CaptureEngine.ConfigureCamera(camera.DeviceId, true, true, camera.Layout));
+        Assert.Equal(CameraStatus.Off, CaptureEngine.ReadCameraPreview(null, null).Status);
+    }
+
     private static void Check(int fixture)
     {
         Assert.True(CaptureEngine.IsAvailable);

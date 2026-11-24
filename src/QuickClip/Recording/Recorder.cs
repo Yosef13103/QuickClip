@@ -384,6 +384,7 @@ internal sealed partial class Recorder
             Monitors.ForWindow, AllowsDisplay);
         Error = _lifecycle.Error;
         ReconcileDiscord(s, higherPriority || _lifecycle.Mode is RecordingMode.Unavailable or RecordingMode.Recovering);
+        ApplyCamera();
         if (IsRunning && _readyCapture == null && _captureDevice is { } device && CaptureEngine.HasVideoOutput())
             Volatile.Write(ref _readyCapture, new(_replayGeneration,
                 _discordActive ? RecordingMode.Companion : _lifecycle.Mode, device, State.Summary,
@@ -564,6 +565,8 @@ internal sealed partial class Recorder
         Interlocked.Increment(ref _replayGeneration);
         bool stopNative = IsRunning;
         IsRunning = false;
+        _appliedCamera = null;
+        _cameraConfigured = false;
         if (_discordActive)
         {
             _discordEvidence.Revoke();

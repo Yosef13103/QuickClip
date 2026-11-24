@@ -18,12 +18,14 @@ public partial class SettingsView
     {
         // Same glyph builder and geometry as the actual on-screen HUD; no overlay window,
         // microphone probe, screen read, or recording is started.
-        FeedbackIndicatorIcons.Children.Add(ClipNotificationOverlay.StatusGlyph(
-            ClipNotificationOverlay.CameraGlyphGeometry, out _));
+        FeedbackIndicatorIcons.Children.Add(ClipNotificationOverlay.LabeledStatusGlyph(
+            ClipNotificationOverlay.RecordingGlyphGeometry, "REC", 34, out _, out _));
         var mic = ClipNotificationOverlay.StatusGlyph(ClipNotificationOverlay.MicrophoneGlyphGeometry, out var stroke);
         stroke.Stroke = Brushes.Red; // Before the selected microphone is verified.
         _feedbackMicExample = mic;
         FeedbackIndicatorIcons.Children.Add(mic);
+        FeedbackIndicatorIcons.Children.Add(ClipNotificationOverlay.LabeledStatusGlyph(
+            ClipNotificationOverlay.CameraGlyphGeometry, "Webcam off", 100, out _, out _));
     }
 
     // Shared by Settings and onboarding; each card has independent capture permission

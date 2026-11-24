@@ -858,7 +858,8 @@ namespace qc
                     layout.status.sourceRevision = revision;
                     {
                         const auto camera = s->camera.LockFrame(NowUs());
-                        if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant, camera))
+                        bool cameraComposed = false;
+                        if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant, camera, cameraComposed))
                             throw std::runtime_error(error);
                         if (revision != s->companionRevision) continue;
                         submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
@@ -871,6 +872,8 @@ namespace qc
                         else frame->pict_type=AV_PICTURE_TYPE_NONE;
                         if(avcodec_send_frame(pipe.encoder,frame)<0)
                             throw std::runtime_error("Companion GPU encoding failed");
+                        if (camera.pixels)
+                            s->camera.ReportComposition(cameraComposed, static_cast<int>(layout.crop.width), static_cast<int>(layout.crop.height));
                     }
                     av_frame_unref(frame);
                     int rc;
@@ -1242,8 +1245,10 @@ namespace qc
                 const int64_t submitStartUs = diagnostics ? NowUs() : 0;
                 {
                     const auto camera = s->camera.LockFrame(std::min(now, s->t0 + captureUs));
-                    pipe.cameraOverlay.Apply(frame, camera);
+                    const bool cameraComposed = pipe.cameraOverlay.Apply(frame, camera);
                     ret = avcodec_send_frame(pipe.encoder, frame);
+                    if (ret >= 0 && camera.pixels)
+                        s->camera.ReportComposition(cameraComposed, frame->width, frame->height);
                 }
                 const int64_t submitEndUs = diagnostics ? NowUs() : 0;
                 av_frame_unref(frame);
@@ -1648,6 +1653,12 @@ namespace qc
         std::lock_guard guard(shared_->videoLock);
         if (enabled && (shared_->stop || shared_->videoSourceLost)) return false;
         return shared_->camera.Configure(std::move(device), enabled, visible, layout);
+    }
+
+    int Engine::ReadCameraPreview(uint8_t* destination, int capacity, int* info)
+    {
+        if (shared_->stop || shared_->videoSourceLost) return 0;
+        return static_cast<int>(shared_->camera.ReadPreview(destination, capacity, info));
     }
 
     Engine::~Engine()

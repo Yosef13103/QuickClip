@@ -27,7 +27,7 @@ public:
         const DiscordOptions& options, std::string& error, bool cloakedSources);
     bool Update(const std::vector<QcGameWindow>& targets, HWND main, std::string& error);
     bool Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant,
-        const CameraCapture::Frame& camera);
+        const CameraCapture::Frame& camera, bool& cameraComposed);
     AVBufferRef* Frames() const;
 private:
     struct Impl;

@@ -20,9 +20,9 @@ public partial class SettingsView
         ("Welcome to QuickClip", "Play. Press Save Clip. Keep the last few minutes."),
         ("Save location", "Choose where new clips go."),
         ("Save shortcut", "Pick a shortcut. You can also save from the app."),
-        ("Audio", "Choose what to hear. Test your microphone."),
+        ("Sources", "Choose what to hear, test your microphone, and set up camera picture-in-picture."),
         ("Recording picture & smoothness", "Choose how smooth and detailed your clips look. Bigger files do not automatically mean smoother footage."),
-        ("Sources", "Set up optional apps like Discord, and review the games QuickClip can detect."),
+        ("Games & Discord", "Set up Discord recording and review the games QuickClip can detect."),
         ("Display permissions", "Allowed displays can capture everything visible, including messages. Only allow displays you want recorded."),
         ("Clip feedback", "Pick a sound and notification. Try the preview."),
         ("You're ready", "Review your choices, then you're good to go.")
@@ -197,7 +197,7 @@ public partial class SettingsView
     private void ShowGuideStep()
     {
         if (!_guideActive) return;
-        // Guided game discovery uses the Games section beneath Apps in Sources.
+        // Guided game discovery uses the Games & Discord section.
         RadioButton section = GuideStep switch
         {
             1 => LibrarySection, 2 => HotkeysSection, 3 => AudioSection,

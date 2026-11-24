@@ -153,19 +153,19 @@ float4 PS(Vertex v) : SV_Target { return float4(Camera.Sample(LinearClamp, v.uv 
         return true;
     }
 
-    void CameraOverlay::Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
+    bool CameraOverlay::Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target,
         CameraArea area, const CameraCapture::Frame& camera)
     {
         if (!camera.pixels)
         {
             ClearSample();
-            return;
+            return false;
         }
-        if (!Open(device) || !Upload(*camera.pixels, context)) return;
+        if (!Open(device) || !Upload(*camera.pixels, context)) return false;
         const auto placement = Place(area, camera.layout, width_, height_);
-        if (placement.view.Width < 1 || placement.view.Height < 1) return;
+        if (placement.view.Width < 1 || placement.view.Height < 1) return false;
         ComPtr<ID3D11DeviceContext1> context1;
-        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&context1)))) return;
+        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&context1)))) return false;
         // DDA's cursor can leave XOR blending, vertex input and other state bound.
         ComPtr<ID3DDeviceContextState> previous;
         context1->SwapDeviceContextState(drawState_.Get(), &previous);
@@ -184,6 +184,7 @@ float4 PS(Vertex v) : SV_Target { return float4(Camera.Sample(LinearClamp, v.uv 
         context->PSSetShaderResources(0, 1, &empty);
         context->OMSetRenderTargets(0, nullptr, nullptr);
         context1->SwapDeviceContextState(previous.Get(), nullptr);
+        return true;
     }
 
     bool CameraOverlay::Composite(ID3D11Device* device, ID3D11DeviceContext* context,
@@ -232,25 +233,27 @@ float4 PS(Vertex v) : SV_Target { return float4(Camera.Sample(LinearClamp, v.uv 
         source->GetDesc(&sourceDesc);
         context->CopySubresourceRegion(canvas, useScratch ? 0 : subresource, 0, 0, 0, source,
             D3D11CalcSubresource(0, inputSlice, sourceDesc.MipLevels), &box);
-        Draw(device, context, target.Get(), {0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height)}, camera);
+        if (!Draw(device, context, target.Get(), {0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height)}, camera))
+            return false;
         if (useScratch) context->CopySubresourceRegion(output, subresource, 0, 0, 0, canvas, 0, &box);
         return true;
     }
 
-    void CameraOverlay::Apply(AVFrame* frame, const CameraCapture::Frame& camera)
+    bool CameraOverlay::Apply(AVFrame* frame, const CameraCapture::Frame& camera)
     {
         if (!camera.pixels)
         {
             ClearSample();
-            return;
+            return false;
         }
-        if (frame->format != AV_PIX_FMT_D3D11 || !frame->hw_frames_ctx) return;
+        if (frame->format != AV_PIX_FMT_D3D11 || !frame->hw_frames_ctx) return false;
         const auto* input = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
-        if (input->sw_format != AV_PIX_FMT_BGRA || input->width != frame->width || input->height != frame->height) return;
+        if (input->sw_format != AV_PIX_FMT_BGRA || input->width != frame->width || input->height != frame->height) return false;
         auto* gpu = static_cast<AVD3D11VADeviceContext*>(input->device_ctx->hwctx);
         DeviceLock lock(gpu);
         auto* output = av_frame_alloc();
-        if (!output) return;
+        if (!output) return false;
+        bool composed = false;
         // AMF requires the incoming hardware frames context to match the encoder's.
         if (av_hwframe_get_buffer(frame->hw_frames_ctx, output, 0) >= 0 && av_frame_copy_props(output, frame) >= 0)
         {
@@ -262,9 +265,11 @@ float4 PS(Vertex v) : SV_Target { return float4(Camera.Sample(LinearClamp, v.uv 
             {
                 av_frame_unref(frame);
                 av_frame_move_ref(frame, output);
+                composed = true;
             }
         }
         av_frame_free(&output);
+        return composed;
     }
 
     bool CameraOverlay::TestGeometry()

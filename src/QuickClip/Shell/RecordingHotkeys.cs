@@ -1,6 +1,6 @@
 namespace QuickClip.Shell;
 
-internal enum RecordingCommand { SaveClip = 1, ToggleMaster, ToggleDesktop, SwitchMonitor }
+internal enum RecordingCommand { SaveClip = 1, ToggleMaster, ToggleDesktop, SwitchMonitor, ToggleCameraVisibility }
 internal enum HotkeyRegistration { Unbound, Registered, Invalid, Reserved, Duplicate, Unavailable }
 
 internal static class RecordingHotkeys
@@ -14,6 +14,7 @@ internal static class RecordingHotkeys
         RecordingCommand.ToggleMaster => settings.MasterHotkey,
         RecordingCommand.ToggleDesktop => settings.DesktopHotkey,
         RecordingCommand.SwitchMonitor => settings.SwitchMonitorHotkey,
+        RecordingCommand.ToggleCameraVisibility => settings.CameraVisibilityHotkey,
         _ => default,
     };
 
@@ -25,11 +26,14 @@ internal static class RecordingHotkeys
             case RecordingCommand.ToggleMaster: settings.MasterHotkey = hotkey; break;
             case RecordingCommand.ToggleDesktop: settings.DesktopHotkey = hotkey; break;
             case RecordingCommand.SwitchMonitor: settings.SwitchMonitorHotkey = hotkey; break;
+            case RecordingCommand.ToggleCameraVisibility: settings.CameraVisibilityHotkey = hotkey; break;
         }
     }
 
     internal static bool CanDispatch(RecordingCommand command, AppSettings settings, bool personal, bool isRecording)
     {
+        if (command == RecordingCommand.ToggleCameraVisibility)
+            return personal && settings.Camera.ToggleAllowed;
         if (!personal) return true;
         if (command == RecordingCommand.ToggleMaster && !settings.LoadedFromFile && !settings.ReplayOnboardingCompleted)
             return false;

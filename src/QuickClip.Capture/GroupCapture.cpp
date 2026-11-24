@@ -484,7 +484,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         throw std::runtime_error("Discord output surface budget exhausted");
     }
 
-    void Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant, const CameraCapture::Frame& camera)
+    bool Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant, const CameraCapture::Frame& camera)
     {
         const int mask = ReadSources(Qpc100ns(), startupGrant);
         const auto plan = PlanDiscordLayout(width, height, allowWide, mainWidth, mainSlot, mask);
@@ -521,7 +521,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         context->PSSetShaderResources(0, 1, &empty);
         context->OMSetRenderTargets(0, nullptr, nullptr);
         // Anchor to the saved replay area so Discord's existing crop preserves the overlay.
-        cameraOverlay.Draw(device.Get(), context.Get(), canvasView.Get(),
+        const bool cameraComposed = cameraOverlay.Draw(device.Get(), context.Get(), canvasView.Get(),
             {layout.crop.x, layout.crop.y, layout.crop.width, layout.crop.height}, camera);
         Verify(av_hwframe_get_buffer(frames, frame, 0) >= 0, "Discord frame allocation failed");
         auto* output = OutputView(reinterpret_cast<ID3D11Texture2D*>(frame->data[0]));
@@ -529,6 +529,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         stream.Enable = TRUE;
         stream.pInputSurface = canvasInput.Get();
         check_hresult(videoContext->VideoProcessorBlt(processor.Get(), output, 0, 1, &stream));
+        return cameraComposed;
     }
 
 };
@@ -553,9 +554,9 @@ bool GroupCapture::Update(const std::vector<QcGameWindow>& targets,HWND main,std
     return false;
 }
 bool GroupCapture::Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant,
-    const CameraCapture::Frame& camera)
+    const CameraCapture::Frame& camera, bool& cameraComposed)
 {
-    try { impl_->Render(frame,layout,startupGrant,camera);return true; }
+    try { cameraComposed = impl_->Render(frame,layout,startupGrant,camera);return true; }
     catch(const winrt::hresult_error&) { error="Companion GPU frame processing failed"; }
     catch(const std::exception& ex) { error=ex.what(); }
     return false;

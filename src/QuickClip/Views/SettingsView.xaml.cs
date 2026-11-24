@@ -27,9 +27,13 @@ public partial class SettingsView : UserControl
     private bool _loading;
     private bool _discordDialogOpen;
 
-    public SettingsView()
+    public SettingsView() : this(CaptureEngine.ListCameras) { }
+
+    internal SettingsView(Func<IReadOnlyList<CaptureEngine.CameraDevice>?> listCameras)
     {
+        _listCameras = listCameras;
         InitializeComponent();
+        InitializeCamera();
         InitializeFeedbackIndicatorExample();
         InitializeDiscord();
         InitializeMicrophoneMeters();
@@ -145,10 +149,12 @@ public partial class SettingsView : UserControl
         bool sources = section == GamesSection;
         GamesPage.Visibility = sources ? Visibility.Visible : Visibility.Collapsed;
         GeneralPage.Visibility = sources ? Visibility.Collapsed : Visibility.Visible;
-        SectionTitle.Text = section.Content.ToString();
+        SectionTitle.Text = AppProfile.IsPersonal && section == AudioSection
+            ? "Sources (Audio & Camera)" : section.Content.ToString();
         foreach (RadioButton item in SettingsSections.Children) item.IsTabStop = item == section;
         RecordingCard.Visibility = SectionVisibility(RecordingSection);
-        AudioCard.Visibility = SectionVisibility(AudioSection);
+        SourcesCards.Visibility = AudioCard.Visibility = SectionVisibility(AudioSection);
+        CameraCard.Visibility = AppProfile.IsPersonal ? SourcesCards.Visibility : Visibility.Collapsed;
         HotkeysCard.Visibility = SectionVisibility(HotkeysSection);
         SharingCard.Visibility = SectionVisibility(SharingSection);
         LibraryCard.Visibility = SectionVisibility(LibrarySection);

@@ -26,7 +26,7 @@ internal sealed class RecordingIndicator : IDisposable
         settings.ShowGameRecordingIndicator && settings.AllowRecordingIconsInCapture;
 
     internal string Status => _overlay.IndicatorFailure ?? (_overlay.IsVisible
-        ? "Visible on the recorded display. Icons may appear in footage."
+        ? "Visible on the display. The HUD may appear in whole-display footage."
         : "Icons appear during replay recording after you enable them.");
 
     internal RecordingIndicator()
@@ -67,7 +67,8 @@ internal sealed class RecordingIndicator : IDisposable
             return;
         }
         var microphone = settings.ShowRecordingMicrophoneIndicator ? _signal.State : MicrophoneIndicatorState.Hidden;
-        _overlay.ShowRecordingIndicator(state.Device, settings.GameRecordingIndicatorAnchor, microphone, _healthSignal.State);
+        _overlay.ShowRecordingIndicator(state.Device, settings.GameRecordingIndicatorAnchor, microphone, _healthSignal.State,
+            Recorder.Instance.ReadCamera().Status);
         if (_overlay.IndicatorFailure is { } failure && failure != _failureReported)
         {
             _failureReported = failure;
@@ -146,7 +147,7 @@ internal sealed class RecordingIndicator : IDisposable
         if (display == null) return "No connected display is available for the preview.";
         _preview.ShowRecordingIndicator(display.Device, AppSettings.Current.GameRecordingIndicatorAnchor,
             AppSettings.Current.ShowRecordingMicrophoneIndicator ? MicrophoneIndicatorState.Active : MicrophoneIndicatorState.Hidden,
-            warning ? CaptureHealthState.MissingFrames : CaptureHealthState.Healthy);
+            warning ? CaptureHealthState.MissingFrames : CaptureHealthState.Healthy, CameraStatus.Off);
         if (!_preview.IsVisible) return _preview.IndicatorFailure ?? "Could not show preview.";
         if (_previewTimer == null)
         {
@@ -167,6 +168,7 @@ internal sealed class RecordingIndicator : IDisposable
             Refresh(state);
             return;
         }
+        _overlay.UpdateRecordingIndicatorWebcam(Recorder.Instance.ReadCamera().Status);
         try
         {
             var stats = Recorder.Instance.Stats();
@@ -178,14 +180,13 @@ internal sealed class RecordingIndicator : IDisposable
             }
             if (_healthSignal.Observe(_epoch, Environment.TickCount64, stats.Running != 0,
                 stats.Fps, targetFps, stats.DroppedFrames))
-                _overlay.UpdateRecordingIndicatorCamera(_healthSignal.State);
+                _overlay.UpdateRecordingIndicatorHealth(_healthSignal.State);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
             // The indicator is optional. Never affect a capture if native stats
             // cannot be read. Keep the normal icon instead of a false warning.
-            _healthTimer?.Stop();
-            _overlay.UpdateRecordingIndicatorCamera(CaptureHealthState.Healthy);
+            _overlay.UpdateRecordingIndicatorHealth(CaptureHealthState.Healthy);
         }
     }
 

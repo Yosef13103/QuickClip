@@ -101,7 +101,10 @@ public sealed class RecordingSettingsViewTests
                 view.Measure(size);
                 view.Arrange(new Rect(size));
                 Assert.True(view.HotkeyRows.ActualHeight > 0);
-                Assert.Equal(AppProfile.IsPersonal ? 4 : 1, view.HotkeyRows.Children.Count);
+                Assert.Equal(AppProfile.IsPersonal ? 5 : 1, view.HotkeyRows.Children.Count);
+                if (AppProfile.IsPersonal)
+                    Assert.Single(view.HotkeyRows.Children.OfType<StackPanel>(),
+                        row => Assert.IsType<TextBlock>(row.Children[0]).Text == "Toggle camera visibility");
                 foreach (StackPanel row in view.HotkeyRows.Children)
                 {
                     var buttons = Assert.IsType<WrapPanel>(row.Children[2]);

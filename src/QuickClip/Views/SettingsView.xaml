@@ -92,6 +92,23 @@
             <Style x:Key="Row" TargetType="Grid">
                 <Setter Property="Margin" Value="0,10,0,0" />
             </Style>
+            <Style x:Key="CameraLayoutHandle" TargetType="Thumb">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Thumb">
+                            <Border Background="{TemplateBinding Background}" BorderBrush="{DynamicResource AccentBrush}"
+                                    BorderThickness="1" x:Name="Outline" />
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Outline" Property="BorderThickness" Value="2" />
+                                    <Setter TargetName="Outline" Property="BorderBrush" Value="{DynamicResource PrimaryTextBrush}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
             <Style x:Key="AudioSourceIconButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
                 <Setter Property="Width" Value="28" />
                 <Setter Property="Height" Value="28" />
@@ -278,8 +295,8 @@
                         </Style>
                     </StackPanel.Resources>
                     <RadioButton x:Name="RecordingSection" Content="Recording" Tag="&#xE714;" IsChecked="True" />
-                    <RadioButton x:Name="AudioSection" Content="Audio" Tag="&#xE767;" />
-                    <RadioButton x:Name="GamesSection" Content="Sources" Tag="&#xE7FC;" ToolTip="Game discovery and Discord recording" />
+                    <RadioButton x:Name="AudioSection" Content="Sources" Tag="&#xE767;" ToolTip="Audio and camera recording" />
+                    <RadioButton x:Name="GamesSection" Content="Games &amp; Discord" Tag="&#xE7FC;" ToolTip="Game discovery and Discord recording" />
                     <RadioButton x:Name="HotkeysSection" Content="Hotkeys" Tag="&#xE765;" />
                     <RadioButton x:Name="SharingSection" Content="Sharing" Tag="&#xE72D;" />
                     <RadioButton x:Name="LibrarySection" Content="Library" Tag="&#xE8B7;" />
@@ -730,7 +747,8 @@
                 </StackPanel>
             </Border>
 
-            <!-- Audio -->
+            <!-- Audio and camera sources -->
+            <controls:ResponsiveCards x:Name="SourcesCards" TwoColumnWidth="800">
             <Border x:Name="AudioCard" Style="{StaticResource Card}">
                 <StackPanel>
                     <TextBlock Text="Audio recording" Style="{StaticResource CardTitle}" />
@@ -807,6 +825,69 @@
                     </StackPanel>
                 </StackPanel>
             </Border>
+
+            <Border x:Name="CameraCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="Camera picture-in-picture" Style="{StaticResource CardTitle}" TextWrapping="Wrap" />
+                    <TextBlock Text="Add webcam video to an authorized recording. Camera audio is never used."
+                               Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,2,0,8" />
+                    <CheckBox x:Name="CameraEnable" Style="{StaticResource SwitchCheckBox}" Click="CameraOptions_Click">
+                        <TextBlock Text="Enable camera picture-in-picture" TextWrapping="Wrap" />
+                    </CheckBox>
+                    <TextBlock Text="Camera device" Style="{StaticResource FieldLabel}" Margin="0,8,0,4" />
+                    <ComboBox x:Name="CameraPicker" SelectionChanged="CameraPicker_Changed" AutomationProperties.Name="Camera device">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Missing}" Value="True">
+                                                    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <Button x:Name="CameraRefresh" Content="Refresh cameras" Click="CameraRefresh_Click"
+                            Style="{StaticResource TextButton}" HorizontalAlignment="Left" Margin="0,4,0,0" />
+                    <TextBlock x:Name="CameraStatusText" Style="{StaticResource Hint}" TextWrapping="Wrap"
+                               Margin="0,4,0,8" AutomationProperties.LiveSetting="Polite" />
+                    <CheckBox x:Name="CameraVisibleCheck" Style="{StaticResource SwitchCheckBox}" Click="CameraOptions_Click">
+                        <TextBlock Text="Show camera in recording" TextWrapping="Wrap" />
+                    </CheckBox>
+                    <WrapPanel Margin="0,8,0,4">
+                        <CheckBox x:Name="CameraCrop" Content="Crop to fill" Click="CameraOptions_Click" Margin="0,0,12,4"
+                                  ToolTip="When off, the whole camera image fits inside the overlay." />
+                        <CheckBox x:Name="CameraMirror" Content="Mirror" Click="CameraOptions_Click" Margin="0,0,0,4" />
+                    </WrapPanel>
+                    <TextBlock x:Name="CameraPreviewLabel" Text="PiP layout" FontWeight="SemiBold" />
+                    <TextBlock Text="Drag to move or resize. Focus either handle and use the arrow keys."
+                               Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,2,0,6" />
+                    <Grid x:Name="CameraPreviewHost" SizeChanged="CameraPreviewHost_SizeChanged">
+                        <Canvas x:Name="CameraCanvas" HorizontalAlignment="Center" ClipToBounds="True"
+                                Background="{DynamicResource PanelBrush}">
+                            <Grid x:Name="CameraPreviewBox" ClipToBounds="True">
+                                <Image x:Name="CameraPreviewImage" IsHitTestVisible="False" RenderTransformOrigin=".5,.5" />
+                                <Thumb x:Name="CameraMove" Focusable="True" IsTabStop="True" Cursor="SizeAll"
+                                       AutomationProperties.Name="Move camera overlay" Style="{StaticResource CameraLayoutHandle}" />
+                                <Thumb x:Name="CameraResize" Focusable="True" IsTabStop="True" Cursor="SizeNWSE"
+                                       Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                       Background="{DynamicResource AccentBrush}"
+                                       AutomationProperties.Name="Resize camera overlay" Style="{StaticResource CameraLayoutHandle}" />
+                            </Grid>
+                        </Canvas>
+                    </Grid>
+                    <TextBlock Text="The live preview can appear in entire-display recordings if Settings is on that display."
+                               Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                    <Button Content="Camera visibility shortcut" Style="{StaticResource TextButton}"
+                            Click="CameraHotkey_Click" HorizontalAlignment="Left" Margin="0,6,0,0" />
+                </StackPanel>
+            </Border>
+            </controls:ResponsiveCards>
 
             <!-- Hotkey -->
             <Border x:Name="HotkeysCard" Style="{StaticResource Card}">
@@ -1037,7 +1118,7 @@
                     <StackPanel x:Name="ClipOverlayPanel" Margin="0,12,0,0">
                         <CheckBox Style="{StaticResource SwitchCheckBox}" x:Name="ClipNotificationsCheck" Content="Show visual notifications" Focusable="True" Click="ClipFeedback_Changed" />
                         <CheckBox Style="{StaticResource SwitchCheckBox}" x:Name="GameIndicatorCheck" Content="Recording status icons (can appear in footage)" Focusable="True" Margin="0,8,0,0" Click="ClipFeedback_Changed" />
-                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="Small replay and microphone icons on the recorded display. Enable them to show ordinary icons that can appear in footage." />
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="Shows recording, webcam, and microphone status on the display. The HUD can appear in footage. Webcam picture-in-picture is controlled separately in Sources." />
                         <CheckBox Style="{StaticResource SwitchCheckBox}" x:Name="MicrophoneIndicatorCheck" Content="Show microphone signal status" Focusable="True" Margin="0,8,0,0" Click="ClipFeedback_Changed" />
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Text="The replay icon shows a recording is active. Microphone icon: red until the selected mic has been heard, then white; hidden when no mic is selected." />
                         <Border x:Name="FeedbackVisualGuide" Visibility="Collapsed" Background="{DynamicResource ElevatedSurfaceBrush}"
@@ -1050,7 +1131,7 @@
                                         <StackPanel>
                                             <TextBlock Text="Recording status" FontWeight="SemiBold" />
                                             <StackPanel x:Name="FeedbackIndicatorIcons" Orientation="Horizontal" Margin="0,9,0,6" />
-                                            <TextBlock x:Name="FeedbackMicLegend" Text="Camera = recording; a soft red pulse means significant missed frames. Mic red until verified, then white." Style="{StaticResource Hint}" TextWrapping="Wrap" />
+                                            <TextBlock x:Name="FeedbackMicLegend" Text="REC shows recording status. A soft red pulse means significant missed frames. Webcam has its own status." Style="{StaticResource Hint}" TextWrapping="Wrap" />
                                             <TextBlock Text="Shown at the chosen corner of the active display." Style="{StaticResource Hint}" TextWrapping="Wrap" />
                                         </StackPanel>
                                     </Border>
@@ -1080,7 +1161,7 @@
                             <Button Content="Preview recording icons" Margin="0,0,6,4"
                                     ToolTip="Shows QuickClip status icons for four seconds without recording." Click="PreviewRecordingIndicator_Click" />
                             <Button Content="Preview missed-frame warning" Margin="0,0,0,4"
-                                    ToolTip="Shows how the camera icon slowly pulses red when recording is losing frames. Does not record or change settings." Click="PreviewCaptureHealthWarning_Click" />
+                                    ToolTip="Shows how the recording icon slowly pulses red when frames are missing. Does not record or change settings." Click="PreviewCaptureHealthWarning_Click" />
                         </WrapPanel>
                         <TextBlock x:Name="GameIndicatorStatus" TextWrapping="Wrap" Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite" />
                         <TextBlock Text="Notification channels" Style="{StaticResource FieldLabel}" />

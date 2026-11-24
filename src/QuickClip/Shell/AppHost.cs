@@ -543,6 +543,12 @@ internal sealed class AppHost : IDisposable
             case RecordingCommand.SwitchMonitor when AppProfile.IsPersonal:
                 _ = SwitchMonitorAsync(recorder);
                 break;
+            case RecordingCommand.ToggleCameraVisibility when AppProfile.IsPersonal && settings.Camera.ToggleAllowed:
+                if (recorder.SaveCamera(settings.Camera with { Visible = !settings.Camera.Visible }))
+                    RefreshRecordingIndicator();
+                else
+                    NotifySource("Could not save camera preference", "Camera visibility has not changed.");
+                break;
         }
     }
 

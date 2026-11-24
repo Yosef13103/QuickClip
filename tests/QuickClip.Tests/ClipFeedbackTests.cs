@@ -657,11 +657,12 @@ public sealed class ClipFeedbackTests
     }
 
     [Fact]
-    public void New_personal_profiles_enable_status_icons_but_saved_opt_outs_stay_off()
+    public void Status_icons_require_opt_in_and_preserve_saved_choices()
     {
         var fresh = new AppSettings();
-        Assert.Equal(AppProfile.IsPersonal, fresh.ShowGameRecordingIndicator);
-        Assert.Equal(AppProfile.IsPersonal, fresh.AllowRecordingIconsInCapture);
+        Assert.False(RecordingIndicator.IsEnabled(fresh));
+        var explicitOptIn = AppSettings.Parse("""{"ShowGameRecordingIndicator":true,"AllowRecordingIconsInCapture":true}""");
+        Assert.True(RecordingIndicator.IsEnabled(explicitOptIn));
 
         var explicitOptOut = AppSettings.Parse("""{"ShowGameRecordingIndicator":false,"AllowRecordingIconsInCapture":false}""");
         Assert.False(explicitOptOut.ShowGameRecordingIndicator);
@@ -679,7 +680,7 @@ public sealed class ClipFeedbackTests
     {
         var s = new AppSettings { ClipEvents = new(Saved: false, GameStarted: true),
             ClipOverlay = new() { Enabled = true, ImageOnly = true }, ClipNotificationsEnabled = true };
-        Assert.Equal(AppProfile.IsPersonal, s.ShowGameRecordingIndicator);
+        Assert.False(s.ShowGameRecordingIndicator);
         Assert.True(s.ClipEvents.Allows(ClipEvent.GameStarted, false));
         Assert.Equal("Game recording started", ClipFeedback.From(s, ClipEvent.GameStarted, "Fixture").Title);
         Assert.False(ClipFeedback.From(s, ClipEvent.GameStarted, "Fixture").Sound);

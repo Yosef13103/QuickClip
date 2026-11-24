@@ -1,18 +1,21 @@
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using QuickClip.Recording;
 
 namespace QuickClip.Shell;
 
 /// <summary>One reusable no-activate overlay. It is hidden between save events.</summary>
 internal sealed class ClipNotificationOverlay : IDisposable
 {
-    internal const string CameraGlyphGeometry = "M2,5 H5 L6.5,3 H9.5 L11,5 H14 V13 H2 Z M10.5,9 A2.5,2.5 0 1 1 5.5,9 A2.5,2.5 0 1 1 10.5,9";
+    internal const string RecordingGlyphGeometry = "M2,3 H14 V12 H2 Z M5,14 H11 M8,12 V14 M9.5,7.5 A1.5,1.5 0 1 1 6.5,7.5 A1.5,1.5 0 1 1 9.5,7.5";
+    internal const string CameraGlyphGeometry = "M8,2 A4,4 0 1 1 8,10 A4,4 0 1 1 8,2 M9,6 A1,1 0 1 1 7,6 A1,1 0 1 1 9,6 M6,10 V13 H10 V10 M4,14 H12";
     internal const string MicrophoneGlyphGeometry = "M6,3 A2,2 0 0 1 10,3 V8 A2,2 0 0 1 6,8 Z M4,7 V8 A4,4 0 0 0 12,8 V7 M8,12 V14 M5.5,14 H10.5";
     private Window? _window;
     private Grid? _surface;
@@ -34,8 +37,10 @@ internal sealed class ClipNotificationOverlay : IDisposable
     private IntPtr _handle;
     private (string Device, OverlayAnchor Anchor, Rect Bounds, Rect WorkArea, uint Dpi, bool HasMicrophone)? _indicatorPlacement;
     private System.Windows.Shapes.Path? _indicatorMicrophoneGlyph;
-    private System.Windows.Shapes.Path? _indicatorCameraGlyph;
-    private CaptureHealthState _cameraHealth = CaptureHealthState.Healthy;
+    private System.Windows.Shapes.Path? _indicatorRecordingGlyph;
+    private TextBlock? _indicatorRecordingLabel;
+    private TextBlock? _indicatorWebcamLabel;
+    private CaptureHealthState _recordingHealth = CaptureHealthState.Healthy;
 
     internal string? IndicatorFailure { get; private set; }
     internal IntPtr WindowHandle => _handle;
@@ -418,9 +423,11 @@ internal sealed class ClipNotificationOverlay : IDisposable
         _indicatorZOrderTimer?.Stop();
         _indicatorPlacement = null;
         _indicatorMicrophoneGlyph = null;
-        _indicatorCameraGlyph?.BeginAnimation(UIElement.OpacityProperty, null);
-        _indicatorCameraGlyph = null;
-        _cameraHealth = CaptureHealthState.Healthy;
+        _indicatorRecordingGlyph?.BeginAnimation(UIElement.OpacityProperty, null);
+        _indicatorRecordingGlyph = null;
+        _indicatorRecordingLabel = null;
+        _indicatorWebcamLabel = null;
+        _recordingHealth = CaptureHealthState.Healthy;
         _showRevision++;
         _timer?.Stop();
         _frameTimer?.Stop();
@@ -462,7 +469,8 @@ internal sealed class ClipNotificationOverlay : IDisposable
     }
 
     // Separate status surface: no animation, theme lookup or fallback to another monitor.
-    internal void ShowRecordingIndicator(string device, OverlayAnchor anchor, MicrophoneIndicatorState microphone, CaptureHealthState cameraHealth = CaptureHealthState.Healthy)
+    internal void ShowRecordingIndicator(string device, OverlayAnchor anchor, MicrophoneIndicatorState microphone,
+        CaptureHealthState recordingHealth = CaptureHealthState.Healthy, CameraStatus webcam = CameraStatus.Off)
     {
         if (_disposed) return;
         var display = Displays().FirstOrDefault(d => string.Equals(d.Device, device, StringComparison.OrdinalIgnoreCase));
@@ -479,7 +487,8 @@ internal sealed class ClipNotificationOverlay : IDisposable
         if (IsVisible && _indicatorPlacement == placement)
         {
             UpdateRecordingIndicatorMicrophone(microphone);
-            UpdateRecordingIndicatorCamera(cameraHealth);
+            UpdateRecordingIndicatorHealth(recordingHealth);
+            UpdateRecordingIndicatorWebcam(webcam);
             return;
         }
         Hide();
@@ -497,20 +506,24 @@ internal sealed class ClipNotificationOverlay : IDisposable
         _card.Padding = new Thickness(0);
         _card.BorderThickness = new Thickness(0);
         var icons = new StackPanel { Orientation = Orientation.Horizontal };
-        var camera = StatusGlyph(CameraGlyphGeometry, out var cameraGlyph);
-        _indicatorCameraGlyph = cameraGlyph;
-        _cameraHealth = CaptureHealthState.Healthy;
-        if ((int)anchor % 3 == 0 || !hasMicrophone) icons.Children.Add(camera);
+        var recording = LabeledStatusGlyph(RecordingGlyphGeometry, "REC", 34, out _indicatorRecordingGlyph, out _indicatorRecordingLabel);
+        _recordingHealth = CaptureHealthState.Healthy;
+        var webcamCell = LabeledStatusGlyph(CameraGlyphGeometry, "Webcam off", 100, out _, out _indicatorWebcamLabel);
+        bool left = (int)anchor % 3 == 0;
+        icons.Children.Add(left ? recording : webcamCell);
         if (hasMicrophone)
         {
-            icons.Children.Add(StatusGlyph(MicrophoneGlyphGeometry, out var mic));
+            var microphoneCell = StatusGlyph(MicrophoneGlyphGeometry, out var mic);
+            AutomationProperties.SetName(microphoneCell, "Microphone");
+            icons.Children.Add(microphoneCell);
             _indicatorMicrophoneGlyph = mic;
-            if ((int)anchor % 3 != 0) icons.Children.Add(camera);
         }
+        icons.Children.Add(left ? webcamCell : recording);
         _card.Child = icons;
         UpdateRecordingIndicatorMicrophone(microphone);
-        UpdateRecordingIndicatorCamera(cameraHealth);
-        _window!.Width = hasMicrophone ? 56 : 28;
+        UpdateRecordingIndicatorHealth(recordingHealth);
+        UpdateRecordingIndicatorWebcam(webcam);
+        _window!.Width = recording.Width + webcamCell.Width + (hasMicrophone ? 28 : 0);
         _window.Height = 28;
         var prior = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try
@@ -605,20 +618,56 @@ internal sealed class ClipNotificationOverlay : IDisposable
     }
 
     /// <summary>Slow, low-contrast red pulse only during sustained missing recording frames.</summary>
-    internal void UpdateRecordingIndicatorCamera(CaptureHealthState state)
+    internal void UpdateRecordingIndicatorHealth(CaptureHealthState state)
     {
-        if (_indicatorCameraGlyph == null || state == _cameraHealth) return;
-        _cameraHealth = state;
-        _indicatorCameraGlyph.BeginAnimation(UIElement.OpacityProperty, null);
+        if (_indicatorRecordingGlyph == null || _indicatorRecordingLabel == null || state == _recordingHealth) return;
+        _recordingHealth = state;
+        _indicatorRecordingLabel.Text = state == CaptureHealthState.Healthy ? "REC" : "REC !";
+        _indicatorRecordingGlyph.BeginAnimation(UIElement.OpacityProperty, null);
         if (state == CaptureHealthState.Healthy)
         {
-            _indicatorCameraGlyph.Stroke = Brushes.White;
-            _indicatorCameraGlyph.Opacity = 1;
+            _indicatorRecordingGlyph.Stroke = Brushes.White;
+            _indicatorRecordingGlyph.Opacity = 1;
             return;
         }
-        _indicatorCameraGlyph.Stroke = new SolidColorBrush(Color.FromRgb(245, 107, 113));
-        _indicatorCameraGlyph.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(.62, 1,
+        _indicatorRecordingGlyph.Stroke = new SolidColorBrush(Color.FromRgb(245, 107, 113));
+        _indicatorRecordingGlyph.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(.62, 1,
             TimeSpan.FromMilliseconds(950)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
+    }
+
+    internal static string WebcamLabel(CameraStatus status) => status switch
+    {
+        CameraStatus.Off => "Webcam off",
+        CameraStatus.Hidden => "Webcam hidden",
+        CameraStatus.Live => "Webcam live",
+        CameraStatus.Waiting => "Webcam waiting",
+        _ => "Webcam unavailable",
+    };
+
+    internal void UpdateRecordingIndicatorWebcam(CameraStatus status)
+    {
+        if (_indicatorWebcamLabel == null) return;
+        _indicatorWebcamLabel.Text = WebcamLabel(status);
+        _indicatorWebcamLabel.Foreground = status is CameraStatus.Unavailable or CameraStatus.Unsupported or CameraStatus.ChooseDevice
+            ? Brushes.LightSalmon : Brushes.White;
+    }
+
+    internal static FrameworkElement LabeledStatusGlyph(string geometry, string label, double labelWidth,
+        out System.Windows.Shapes.Path stroke, out TextBlock text)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Width = 28 + labelWidth };
+        row.Children.Add(StatusGlyph(geometry, out stroke));
+        text = new TextBlock
+        {
+            Text = label, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 3, 0),
+        };
+        row.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(232, 24, 26, 32)), Height = 24,
+            VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(4), Child = text,
+        });
+        return row;
     }
 
     internal void UpdateRecordingIndicatorMicrophone(MicrophoneIndicatorState state)

@@ -23,6 +23,8 @@ public partial class SettingsView
                 "Start or stop recording the selected screen. Allow that screen in Recording settings first.");
             AddRow(RecordingCommand.SwitchMonitor, "Switch recording display",
                 "During desktop recording, switch to the next screen you've approved for this session. This starts a new replay buffer.");
+            AddRow(RecordingCommand.ToggleCameraVisibility, "Toggle camera visibility",
+                "Show or hide your selected camera without restarting recording. Requires camera picture-in-picture to be enabled.");
         }
         ShowHotkeys();
     }

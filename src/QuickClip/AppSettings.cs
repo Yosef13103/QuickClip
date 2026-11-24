@@ -127,6 +127,7 @@ internal sealed class AppSettings
     public bool SeparateMicTracks { get; set; }                 // a track per microphone instead of one shared Mic track
     public bool UseAudioEndpoints { get; set; }
     public List<EndpointTrack> EndpointTracks { get; set; } = [];
+    public CameraOptions Camera { get; set; } = new();
 
     /// <summary>The single microphone of settings from before several could be recorded, moved into <see cref="MicDeviceIds"/>
     /// when loaded.</summary>
@@ -137,15 +138,15 @@ internal sealed class AppSettings
     public Shell.Hotkey MasterHotkey { get; set; }
     public Shell.Hotkey DesktopHotkey { get; set; }
     public Shell.Hotkey SwitchMonitorHotkey { get; set; }
+    public Shell.Hotkey CameraVisibilityHotkey { get; set; }
     public bool ClipSound { get; set; } = true;
     public int ClipSoundVolume { get; set; } = 100;
     public string? ClipSoundOutputId { get; set; }
     public string? ClipSoundFilePath { get; set; } // Optional user-selected local chime; null uses bundled shutter.
     public Shell.ClipEventOptions ClipEvents { get; set; } = new();
-    // Fresh Personal profiles show recording status by default. Existing saved
-    // choices, including explicit opt-outs, remain authoritative.
-    public bool ShowGameRecordingIndicator { get; set; } = AppProfile.IsPersonal;
-    public bool AllowRecordingIconsInCapture { get; set; } = AppProfile.IsPersonal;
+    // A display HUD can appear in footage. Existing saved choices remain authoritative.
+    public bool ShowGameRecordingIndicator { get; set; }
+    public bool AllowRecordingIconsInCapture { get; set; }
     public bool ShowRecordingMicrophoneIndicator { get; set; } = true;
     public Shell.OverlayAnchor GameRecordingIndicatorAnchor { get; set; } = Shell.OverlayAnchor.BottomRight;
     public bool ClipNotificationsEnabled { get; set; } = true;
@@ -232,6 +233,7 @@ internal sealed class AppSettings
     internal static AppSettings Parse(string json)
     {
         var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+        settings.Camera = (settings.Camera ?? new()).Normalized();
         settings.ClipOverlay = (settings.ClipOverlay ?? new()).Migrate();
         if (AppProfile.IsPersonal) settings.SavedCustomThemes = Themes.SavedThemes.Normalize(settings.SavedCustomThemes, settings.CustomThemeJson);
         // V1 shared a preference between minimizing and Windows startup. Only
@@ -301,11 +303,12 @@ internal sealed class AppSettings
 
     public void Save() => TrySave();
 
-    internal bool TrySave(bool? recordingEnabled = null)
+    internal bool TrySave(bool? recordingEnabled = null, CameraOptions? camera = null)
     {
         if (SaveDisabled)
         {
             if (recordingEnabled is { } inMemory) RecordingEnabled = inMemory;
+            if (camera != null) Camera = camera;
             return true;
         }
         string? staged = null;
@@ -315,12 +318,14 @@ internal sealed class AppSettings
             lock (JsonOptions)
             {
                 staged = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                var snapshot = recordingEnabled.HasValue ? (AppSettings)MemberwiseClone() : this;
+                var snapshot = recordingEnabled.HasValue || camera != null ? (AppSettings)MemberwiseClone() : this;
                 if (recordingEnabled is { } enabled) snapshot.RecordingEnabled = enabled;
+                if (camera != null) snapshot.Camera = camera;
                 File.WriteAllText(staged, snapshot.ToJson());
                 File.Move(staged, FilePath, overwrite: true);
                 staged = null;
                 if (recordingEnabled is { } committed) RecordingEnabled = committed;
+                if (camera != null) Camera = camera;
             }
             return true;
         }

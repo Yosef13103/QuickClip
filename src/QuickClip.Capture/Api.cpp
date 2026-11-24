@@ -177,6 +177,16 @@ extern "C"
         catch (...) { return 0; }
     }
 
+    __declspec(dllexport) int qc_read_camera_preview(uint8_t* destination, int capacity, int* info)
+    {
+        try
+        {
+            std::shared_lock guard(g_engineLock);
+            return g_engine ? g_engine->ReadCameraPreview(destination, capacity, info) : 0;
+        }
+        catch (...) { return 0; }
+    }
+
     __declspec(dllexport) int qc_test_camera(int test)
     {
         try
