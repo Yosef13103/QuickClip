@@ -497,10 +497,10 @@
                                   AutomationProperties.Name="Overlapping clips" />
                         <TextBlock x:Name="OverlapModeHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
                                    AutomationProperties.LiveSetting="Polite" />
-                        <TextBlock Text="Maximum combined clip length (seconds)" TextWrapping="Wrap" Margin="0,8,0,4" />
+                        <TextBlock Text="Maximum combined clip length" TextWrapping="Wrap" Margin="0,8,0,4" />
                         <StackPanel Orientation="Horizontal">
-                            <TextBox x:Name="OverlapLimitBox" MinWidth="80"
-                                     AutomationProperties.Name="Maximum combined clip length in seconds" />
+                            <ComboBox x:Name="OverlapLimitBox" MinWidth="160"
+                                      AutomationProperties.Name="Maximum combined clip length" />
                             <Button Content="Apply" Click="OverlapLimit_Apply" Margin="8,0,0,0"
                                     AutomationProperties.Name="Apply combined clip length limit" />
                         </StackPanel>
@@ -948,10 +948,12 @@
                         <TextBlock Text="Windows and layout" FontWeight="SemiBold" />
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
                                    Text="Canvas, main window width, and placeholder preferences apply at the start of a recording session." />
-                        <CheckBox x:Name="DiscordMainWindowCheck" Content="Capture main window"
-                                  Style="{StaticResource SwitchCheckBox}" Margin="0,8,0,3" Click="DiscordLayout_Changed" />
-                        <CheckBox x:Name="DiscordPopoutsCheck" Content="Capture pop-outs"
-                                  Style="{StaticResource SwitchCheckBox}" Margin="0,4,0,3" Click="DiscordLayout_Changed" />
+                        <WrapPanel Margin="0,8,0,3">
+                            <CheckBox x:Name="DiscordMainWindowCheck" Content="Capture main window"
+                                      Style="{StaticResource SwitchCheckBox}" Margin="0,0,20,4" Click="DiscordLayout_Changed" />
+                            <CheckBox x:Name="DiscordPopoutsCheck" Content="Capture pop-outs"
+                                      Style="{StaticResource SwitchCheckBox}" Margin="0,0,0,4" Click="DiscordLayout_Changed" />
+                        </WrapPanel>
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
                                    Text="Up to three pop-outs stack on the right beside Discord. When the main window is hidden, up to four pop-outs fill the layout." />
                         <TextBlock Text="Maximum layout aspect ratio" Style="{StaticResource FieldLabel}" />

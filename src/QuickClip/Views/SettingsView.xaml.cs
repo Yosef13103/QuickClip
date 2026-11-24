@@ -129,7 +129,7 @@ public partial class SettingsView : UserControl
         try
         {
             RefreshDiscordUi();
-            ModalDialog.Run(owner, "Discord recording", CompanionsCard, "Done", null, wide: true);
+            ModalDialog.Run(owner, "Discord recording", CompanionsCard, "Done", null, wide: true, preferredWidth: 760);
         }
         finally
         {

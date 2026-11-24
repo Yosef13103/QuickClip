@@ -63,7 +63,7 @@ internal static class ModalDialog
 
     internal static bool Run(Window owner, string title, FrameworkElement content, string accept, string? cancel,
         bool safeDefault = false, bool destructive = false, IInputElement? initialFocus = null, Button? dismissOnClick = null,
-        bool accent = false, bool wide = false, Func<bool>? validate = null, bool handleTextKeys = false, Func<bool>? canClose = null)
+        bool accent = false, bool wide = false, Func<bool>? validate = null, bool handleTextKeys = false, Func<bool>? canClose = null, double? preferredWidth = null)
     {
         var host = (Panel)owner.Content;
         var overlay = new Grid { Background = new SolidColorBrush(Color.FromArgb(140, 0, 0, 0)) };
@@ -80,7 +80,7 @@ internal static class ModalDialog
 
         var box = new Border
         {
-            Width = Math.Min(wide ? 560 : 480, Math.Max(280, owner.ActualWidth - 64)),
+            Width = Math.Min(preferredWidth ?? (wide ? 560 : 480), Math.Max(280, owner.ActualWidth - 64)),
             MaxHeight = Math.Max(220, owner.ActualHeight - 40),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(12), Padding = new Thickness(22),
@@ -94,13 +94,17 @@ internal static class ModalDialog
             box.SetResourceReference(Border.BackgroundProperty, "OverlayBackgroundBrush");
         }
         AutomationProperties.SetName(box, title);
-        var body = new StackPanel();
+        var body = new Grid();
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.Children.Add(new TextBlock { Text = title, FontSize = 19, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
         var scroll = new ScrollViewer
         {
             Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            MaxHeight = Math.Max(70, box.MaxHeight - 120), Margin = new Thickness(0, 12, 0, 20),
+            Margin = new Thickness(0, 12, 0, 20),
         };
+        Grid.SetRow(scroll, 1);
         body.Children.Add(scroll);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         var primary = new Button { Content = accept, MinWidth = 84, Padding = new Thickness(12, 6, 12, 6) };
@@ -116,6 +120,7 @@ internal static class ModalDialog
             primary.Style = danger;
         if (cancel != null) buttons.Children.Add(secondary);
         buttons.Children.Add(primary);
+        Grid.SetRow(buttons, 2);
         body.Children.Add(buttons);
         box.Child = body;
         overlay.Children.Add(box);

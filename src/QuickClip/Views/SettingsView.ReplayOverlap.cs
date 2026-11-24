@@ -1,4 +1,4 @@
-using System.Globalization;
+
 using System.Windows;
 using System.Windows.Controls;
 
@@ -6,12 +6,15 @@ namespace QuickClip.Views;
 
 public partial class SettingsView
 {
-    private static string OverlapLimitInstructions =>
-        $"Enter a whole number from {AppSettings.MinimumCombinedReplaySeconds} to {AppSettings.MaximumCombinedReplaySecondsLimit}. " +
-        $"The default is {AppSettings.DefaultCombinedReplaySeconds} seconds (10 minutes). " +
-        "Joins also have a 1,000,000 source packet limit. At 60 fps with 17 audio tracks, " +
-        "that covers about 19 minutes 27 seconds of source footage before counting overlap. " +
-        "Saves above either limit stay separate.";
+    private const string OverlapLimitInstructions = "Longer or incompatible clips stay separate.";
+    private static readonly int[] CombinedLengthChoices = [60, 120, 300, 600, 900, 1200, 1800, 3600];
+
+    private void RefreshCombinedLengthChoices(int current)
+    {
+        OverlapLimitBox.ItemsSource = CombinedLengthChoices.Append(current).Distinct().Order()
+            .Select(seconds => new Choice($"{seconds / 60d:0.##} {(seconds == 60 ? "minute" : "minutes")}", seconds)).ToArray();
+        Select(OverlapLimitBox, current);
+    }
 
     private void SetUpReplayOverlapChoices()
     {
@@ -27,7 +30,7 @@ public partial class SettingsView
     {
         Select(OverlapModeCombo, settings.OverlapMode);
         ShowOverlapModeHint(settings.OverlapMode);
-        OverlapLimitBox.Text = settings.MaximumCombinedReplaySeconds.ToString(CultureInfo.CurrentCulture);
+        RefreshCombinedLengthChoices(settings.MaximumCombinedReplaySeconds);
         OverlapLimitHint.Text = OverlapLimitInstructions;
     }
 
@@ -63,7 +66,7 @@ public partial class SettingsView
     private void OverlapLimit_Apply(object sender, RoutedEventArgs e)
     {
         if (_loading || !IsLoaded || !AppProfile.IsPersonal || _guideActive) return;
-        if (!int.TryParse(OverlapLimitBox.Text, out int seconds) ||
+        if (OverlapLimitBox.SelectedItem is not Choice { Value: int seconds } ||
             seconds is < AppSettings.MinimumCombinedReplaySeconds or > AppSettings.MaximumCombinedReplaySecondsLimit)
         {
             OverlapLimitHint.Text = $"Clip length limit was not saved. {OverlapLimitInstructions}";
@@ -76,7 +79,7 @@ public partial class SettingsView
         if (seconds == previous || settings.TrySave())
         {
             if (seconds != previous) Recording.ReplayAutoConsolidation.Current.Reset();
-            OverlapLimitBox.Text = seconds.ToString(CultureInfo.CurrentCulture);
+            RefreshCombinedLengthChoices(seconds);
             OverlapLimitHint.Text = $"Clip length limit saved. {OverlapLimitInstructions}";
             return;
         }

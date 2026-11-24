@@ -180,6 +180,7 @@ public partial class SettingsView
         var image = DiscordPlaceholderImage.TryLoad(path);
         if (image == null)
         {
+            DiscordPlaceholderImageStatus.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
             DiscordPlaceholderImageStatus.Text = "Could not open this image. Your current placeholder is still selected.";
             return;
         }
@@ -226,6 +227,8 @@ public partial class SettingsView
         string path = settings.DiscordPlaceholderImagePath;
         DiscordPlaceholderImageOptions.Visibility = customImage ? Visibility.Visible : Visibility.Collapsed;
         DiscordRemoveImageButton.IsEnabled = path.Length != 0;
+        DiscordPlaceholderImageStatus.SetResourceReference(TextBlock.ForegroundProperty,
+            path.Length != 0 && settings.DiscordCaptureEnabled && image == null ? "DangerBrush" : "SecondaryTextBrush");
         DiscordPlaceholderImageStatus.Text = path.Length == 0 ? "No image selected."
             : !settings.DiscordCaptureEnabled ? "Enable Discord capture to preview this image."
             : image == null ? "Image unavailable. The status message will be used."
