@@ -37,6 +37,26 @@ LRESULT CALLBACK DiscordDwmHost::WindowProc(HWND hwnd, UINT message, WPARAM wp, 
 
 DiscordDwmHost::~DiscordDwmHost() { Close(); }
 
+bool DiscordDwmHost::SourceHidden(HWND window)
+{
+    return IsIconic(window)!=FALSE || IsWindowVisible(window)==FALSE;
+}
+
+bool DiscordDwmHost::RestoredSize(HWND window, int& width, int& height)
+{
+    // Minimized windows report a tiny off-screen rectangle; use the restored
+    // placement so a minimized authorized pop-out can still be added.
+    RECT bounds{};
+    if(IsIconic(window)) {
+        WINDOWPLACEMENT placement{};placement.length=sizeof(placement);
+        if(!GetWindowPlacement(window,&placement)) return false;
+        bounds=placement.rcNormalPosition;
+    } else if(!GetWindowRect(window,&bounds)) return false;
+    width=bounds.right-bounds.left;
+    height=bounds.bottom-bounds.top;
+    return true;
+}
+
 bool DiscordDwmHost::ValidSource() const
 {
     if(!source_.handle || !IsWindow(source_.handle) || !process_ ||
@@ -131,6 +151,9 @@ bool DiscordDwmHost::Refresh(std::string& error)
     }
     // Source may move across physical monitors. Only the exact previously
     // authorized HWND can supply pixels; never switch to another application.
+    // A minimized/hidden source has no meaningful DWM geometry. Keep the exact
+    // authorized HWND and last layout; never fail the whole group or replace it.
+    if(SourceHidden(source_.handle)) return true;
     auto now=GetTickCount64();
     if(layoutInitialized_ && now-lastRefresh_<120) return true;
     lastRefresh_=now;
@@ -145,6 +168,7 @@ bool DiscordDwmHost::Refresh(std::string& error)
     HRESULT hr=DwmQueryThumbnailSourceSize(thumbnail_,&current);
     if(FAILED(hr)||current.cx<=0||current.cy<=0 ||
        current.cx>MaxDimension||current.cy>MaxDimension) {
+        if(SourceHidden(source_.handle)) return true; // minimized during this refresh
         error="Discord window source dimensions unavailable";
         return false;
     }

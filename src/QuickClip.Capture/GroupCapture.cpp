@@ -219,11 +219,9 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         Verify(OwnerValid(target,source->process),"Companion source changed before capture");
         HWND captureWindow = target.handle;
         if (cloakedSources) {
-            RECT sourceBounds{};
-            Verify(GetWindowRect(target.handle,&sourceBounds)!=FALSE,
+            int sourceWidth=0, sourceHeight=0;
+            Verify(DiscordDwmHost::RestoredSize(target.handle,sourceWidth,sourceHeight),
                 "Companion mirror source bounds unavailable");
-            const int sourceWidth=sourceBounds.right-sourceBounds.left;
-            const int sourceHeight=sourceBounds.bottom-sourceBounds.top;
             Verify(sourceWidth >= 64 && sourceHeight >= 64 &&
                 sourceWidth <= MaxDimension && sourceHeight <= MaxDimension,
                 "Companion mirror source dimensions outside capture budget");
@@ -256,10 +254,9 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         // Estimate sizes before WGC pool allocation; checked again against
         // the actual frame sizes after acquisition.
         for (const auto& target:targets) {
-            RECT bounds{};
-            Verify(GetWindowRect(target.handle,&bounds)!=FALSE,"Companion window bounds unavailable");
-            int64_t w=static_cast<int64_t>(bounds.right)-bounds.left;
-            int64_t h=static_cast<int64_t>(bounds.bottom)-bounds.top;
+            int bw=0,bh=0;
+            Verify(DiscordDwmHost::RestoredSize(target.handle,bw,bh),"Companion window bounds unavailable");
+            int64_t w=bw, h=bh;
             Verify(w>0 && h>0 && w<=MaxDimension && h<=MaxDimension,
                 "Companion window geometry exceeds capture budget");
             boundsPixels+=static_cast<uint64_t>(w*h);
@@ -327,8 +324,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             auto& s=*sources[i];
             if(!s.Valid()) { s.have=false;continue; }
             ++live;
-            bool minimized=IsIconic(s.identity.handle)!=FALSE ||
-                IsWindowVisible(s.identity.handle)==FALSE;
+            bool minimized=DiscordDwmHost::SourceHidden(s.identity.handle);
             // A minimized pop-out must not revoke the rest of the group if
             // DWM temporarily stops reporting its source thumbnail geometry.
             if(!minimized && s.mirror) {

@@ -18,6 +18,8 @@ public:
     bool Refresh(std::string& error);
     bool SameSource(const QcGameWindow& source) const;
     QcGameWindow CaptureTarget() const { return capture_; }
+    static bool SourceHidden(HWND window);
+    static bool RestoredSize(HWND window, int& width, int& height);
     void Close();
 private:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
