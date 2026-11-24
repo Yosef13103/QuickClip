@@ -16,6 +16,7 @@ internal static class ReplayOverlap
     {
         internal string Title => Row.Details.Title ?? Path.GetFileNameWithoutExtension(Row.Path);
         internal ReplaySegmentCatalog.PacketSource[] PacketSources { get; init; } = [];
+        internal bool IsStandard => !SharedReplayManifest.IsManifest(Media.Path);
     }
 
     internal sealed record Group(Candidate[] Clips)
@@ -31,7 +32,7 @@ internal static class ReplayOverlap
     internal static Group[] Find(IEnumerable<Candidate> candidates)
     {
         var groups = new List<Group>();
-        foreach (var session in candidates.GroupBy(clip => (clip.Manifest.Session, clip.Manifest.Epoch)))
+        foreach (var session in candidates.GroupBy(clip => (clip.Manifest.Session, clip.Manifest.Epoch, clip.IsStandard)))
         {
             var current = new List<Candidate>();
             long end = -1;
@@ -60,7 +61,8 @@ internal static class ReplayOverlap
         foreach (var clip in clips.Skip(1))
         {
             var manifest = clip.Manifest;
-            if (manifest.Session != first.Session || manifest.Epoch != first.Epoch || manifest.FirstUs > end)
+            if (clip.IsStandard != clips[0].IsStandard ||
+                manifest.Session != first.Session || manifest.Epoch != first.Epoch || manifest.FirstUs > end)
                 throw new InvalidDataException("The selected clips do not cover one continuous recording source.");
             end = Math.Max(end, manifest.LastUs);
         }

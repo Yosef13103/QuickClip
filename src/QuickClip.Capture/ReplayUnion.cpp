@@ -339,6 +339,8 @@ namespace
         {
             Require(avformat_alloc_output_context2(&output.format, nullptr, "mp4", qc::Narrow(destination).c_str()) >= 0 &&
                 output.format, "Could not create staged replay media.");
+            if (const auto* captured = av_dict_get(original->metadata, "creation_time", nullptr, 0))
+                av_dict_set(&output.format->metadata, "creation_time", captured->value, 0);
             for (unsigned s = 0; s < original->nb_streams; ++s)
             {
                 auto* a = original->streams[s];

@@ -37,7 +37,8 @@ internal sealed partial class ReplaySegmentCatalog
     internal sealed record Selection(Guid Id, Guid Session, IReadOnlyList<Part> Parts);
 
     /// <summary>Call only after final published file exists; does not mutate or copy media.</summary>
-    internal Source? Register(ReplaySaveReceipt saved, MediaSource? proof = null, FileStamp? capturedStage = null)
+    internal Source? Register(ReplaySaveReceipt saved, MediaSource? proof = null, FileStamp? capturedStage = null,
+        bool standard = false)
     {
         if (saved.SessionId == Guid.Empty || saved.VideoOutput == null ||
             saved.VideoOutput.Width <= 0 || saved.VideoOutput.Height <= 0 ||
@@ -61,6 +62,11 @@ internal sealed partial class ReplaySegmentCatalog
             ? Math.Min(checked(first + duration.Ticks / 10), videoEnd)
             : videoEnd;
         if (last <= first) return null;
+        long selectionEnd = standard ? saved.LastFrameTime.Ticks / 10 : last;
+        if (selectionEnd <= first || (standard && (saved.FirstSourceId <= 0 ||
+            saved.FirstSourceId != saved.LastSourceId || media.Stamp != capturedStage ||
+            proof is not { Stamp: { Identity: not null, Bytes: > 40 and <= 64_001_000 } })))
+            return null;
 
         lock (_gate)
         {
@@ -110,7 +116,8 @@ internal sealed partial class ReplaySegmentCatalog
             // The original save is already one logical selection of this source.
             // Later editing can create a new selection that references any
             // compatible subset of existing sources without copying their bytes.
-            var selectionId = Guid.NewGuid().ToString("N");
+            // Standard originals are looked up by source ID and exact final PTS.
+            var selectionId = standard ? sourceId : Guid.NewGuid().ToString("N");
             using var clip = Command(db, tx, """
                 INSERT INTO selections(id,session) VALUES($id,$session);
                 """, ("$id", selectionId),
@@ -121,7 +128,7 @@ internal sealed partial class ReplaySegmentCatalog
                 VALUES($selection,0,$source,$first,$last);
                 """, ("$selection", selectionId),
                 ("$source", sourceId),
-                ("$first", first), ("$last", last));
+                ("$first", first), ("$last", selectionEnd));
             part.ExecuteNonQuery();
             tx.Commit();
             return Result(Guid.ParseExact(sourceId, "N"));

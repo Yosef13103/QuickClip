@@ -929,7 +929,8 @@
         "docs/overlapping-replay-research.md"
       ],
       "scope": [
-        "Explicit Gallery selection and packet-verified continuous replay union.",
+        "Standalone MKV replay publication before optional proof registration.",
+        "Explicit Gallery selection and packet-verified continuous replay union to standalone MP4 for standard originals.",
         "Catalog-only supersession and Undo with immutable originals."
       ],
       "acceptance": [
@@ -944,11 +945,12 @@
         "hardware": "pending"
       },
       "evidence": [
+        ".quickclip-local/agent/evidence/standard-replay/REPORT.md",
         ".quickclip-local/agent/evidence/waveb-aac-preroll/REPORT.md",
         ".quickclip-local/agent/owner-stabilization-20261124.md"
       ],
       "blocker": "Foundation review remains blocked on destructive Shell and Project path races. Manual combination does not call those operations.",
-      "next_action": "Review generated independent snapshots and Gallery union, then verify owner-supervised display grants, capture, playback, and save latency on the exact candidate."
+      "next_action": "On the exact candidate, verify owner-supervised display and call grants, first and repeated live saves, physical stems and playback, save latency, and Discord window resizing."
     },
     {
       "id": "W2-B-AUTO",

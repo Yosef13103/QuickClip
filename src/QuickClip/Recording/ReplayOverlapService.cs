@@ -41,19 +41,34 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
 
     internal async Task<ReplayOverlap.Group[]> FindAsync(IEnumerable<string> paths, CancellationToken token)
     {
-        var scope = paths.Where(path => SharedReplayManifest.IsManifest(path) && !SharedReplayManifest.IsCombinedPath(path))
+        var scope = paths.Where(path =>
+                (SharedReplayManifest.IsManifest(path) && !SharedReplayManifest.IsCombinedPath(path)) ||
+                Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase))
             .ToHashSet(SavedRecordingFolders.Paths);
         if (scope.Count < 2) return [];
         var rows = await index.ReadGalleryAsync(null, null, token).ConfigureAwait(false);
         return await Task.Run(() =>
         {
             var candidates = new List<ReplayOverlap.Candidate>();
+            var standard = catalog.ReadStandardUnionSources(scope.Where(path => !SharedReplayManifest.IsManifest(path)), token);
             foreach (var row in rows)
             {
                 token.ThrowIfCancellationRequested();
                 if (!scope.Contains(row.Path) || row.Details.IsHidden || row.Identity == null ||
                     ClipLibrary.IsMomentsPath(row.Path)) continue;
                 var file = new MediaSource(row.Path, new(row.Stamp.Created.Ticks, row.Stamp.Modified.Ticks, row.Stamp.Length, row.Identity));
+                if (!SharedReplayManifest.IsManifest(row.Path))
+                {
+                    if (standard.TryGetValue(row.Path, out var registered) && registered.Packets.Source.Media.Stamp == file.Stamp)
+                    {
+                        var source = registered.Packets.Source;
+                        // Timeline values for the existing selection/index logic. No manifest is written.
+                        candidates.Add(new(row, file, new(SharedReplayManifest.CurrentVersion, source.Id,
+                            source.Session, source.FirstSourceId, row.Details.CapturedAt, row.Details.Game,
+                            source.FirstUs, registered.LastFrameUs, [])) { PacketSources = [registered.Packets] });
+                    }
+                    continue;
+                }
                 try
                 {
                     using var handle = file.OpenVerified();
@@ -65,9 +80,10 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             }
             // Only open the packet proofs for clips in an actual interval component.
             var possible = ReplayOverlap.Find(candidates).SelectMany(group => group.Clips).ToArray();
-            var sealedSelections = catalog.VerifyUnionSelections(possible.Select(clip => clip.Manifest).ToArray(), token);
-            return ReplayOverlap.Find(possible.Where(clip => sealedSelections.ContainsKey(clip.Manifest))
-                .Select(clip => clip with { PacketSources = sealedSelections[clip.Manifest] }));
+            var sealedSelections = catalog.VerifyUnionSelections(possible.Where(clip => !clip.IsStandard)
+                .Select(clip => clip.Manifest).ToArray(), token);
+            return ReplayOverlap.Find(possible.Where(clip => clip.IsStandard || sealedSelections.ContainsKey(clip.Manifest))
+                .Select(clip => clip.IsStandard ? clip : clip with { PacketSources = sealedSelections[clip.Manifest] }));
         }, token).ConfigureAwait(false);
     }
 
@@ -91,6 +107,8 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             if (previous != null) replayIds.Add(previous.Manifest.Id);
             using var ownership = await ReserveVisibilityAsync(affected, waitForPlayback: commit != null, token, replayIds)
                 .ConfigureAwait(false);
+            if (first.IsStandard)
+                return await CombineStandardAsync(group, token).ConfigureAwait(false);
             using var previousReads = previous == null ? null :
                 MediaSource.HoldVerifiedReads([previous.Media, previous.Playback], token);
             // A draft on an earlier result has its own timeline. Keep that
@@ -197,6 +215,88 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
                 previous: previous, commit: commit).ConfigureAwait(false);
             return new Published(published, result, playback, output);
         }, token);
+
+    private async Task<Published> CombineStandardAsync(ReplayOverlap.Group group, CancellationToken token)
+    {
+        var first = group.Clips[0];
+        var registered = catalog.ReadStandardUnionSources(group.Clips.Select(clip => clip.Media.Path), token);
+        var packets = new List<ReplaySegmentCatalog.PacketSource>(group.Clips.Length);
+        foreach (var clip in group.Clips)
+        {
+            if (!registered.TryGetValue(clip.Media.Path, out var entry) ||
+                entry.Packets != clip.PacketSources.SingleOrDefault() ||
+                entry.Packets.Source.Media.Stamp != clip.Media.Stamp ||
+                entry.LastFrameUs != clip.Manifest.LastUs)
+                throw new LibraryConflictException("Original packet proof is missing or changed. Find overlapping clips again.");
+            packets.Add(entry.Packets);
+        }
+        if (ReplayOverlap.CountSourcePackets(packets) > ReplayOverlap.MaxSourcePackets)
+            throw new ExportException(ReplayOverlap.SourcePacketLimitMessage);
+
+        var verified = MediaSource.HoldVerifiedPaths(packets.Select(p => p.Source.Media)
+            .Concat(packets.Select(p => p.Proof)).ToArray(), token);
+        using var reads = verified.Reads;
+        string folder = Path.GetDirectoryName(first.Media.Path)!;
+        using var pinned = LibraryFiles.OpenSafeDirectory(folder);
+        string stableFolder = LibraryFiles.StablePath(pinned);
+        if (!SavedRecordingFolders.Paths.Equals(stableFolder, Path.GetDirectoryName(verified.Paths[0])) ||
+            ClipLibrary.IsMomentsPath(stableFolder) || ClipLibrary.IsSourcePoolPath(stableFolder))
+            throw new LibraryConflictException("The verified Gallery folder changed.");
+        (checkFreeSpace ?? MediaProcessing.CheckFreeSpace)(stableFolder, packets.Sum(p => p.Source.Media.Stamp.Bytes));
+        string staging = ClipNaming.ReserveStagingPath(stableFolder, ".mp4");
+        try
+        {
+            int count = packets.Count;
+            long decodeStart = VerifyOrPack(verified.Paths[..count], verified.Paths[count..], first.Manifest.Epoch,
+                group.FirstUs, group.LastUs, staging, token);
+            if (decodeStart != group.FirstUs)
+                throw new ExportException("The originals do not begin at the verified replay boundary.");
+            using (var file = new FileStream(staging, FileMode.Open, FileAccess.Write, FileShare.None))
+                file.Flush(flushToDisk: true);
+            var staged = MediaSource.Capture(staging);
+            string output = ClipNaming.Publish(staging, stableFolder, "Combined replay", ".mp4", () =>
+            {
+                token.ThrowIfCancellationRequested();
+                return true;
+            });
+            var result = new MediaSource(Path.Combine(folder, Path.GetFileName(output)), staged.Stamp);
+            using var resultRead = result.OpenVerified();
+            if (!SavedRecordingFolders.Paths.Equals(LibraryFiles.StablePath(resultRead), output))
+                throw new LibraryConflictException("The Gallery folder changed while combining.");
+
+            var timeline = first.Manifest with
+            {
+                Id = Guid.NewGuid(), LastUs = group.LastUs, IsCombined = true,
+            };
+            var mix = ClipDetailsStore.Read(new FileInfo(first.Media.Path), timeline.Game, null).InitialAudioMix;
+            ClipDetailsStore.TryWrite(result.Path, new(timeline.CapturedAt, timeline.Game)
+            {
+                InitialAudioMix = mix,
+                GameId = first.Row.Details.GameId,
+                RecordingSessionId = timeline.Session,
+                Bookmarks = group.Clips.SelectMany(clip => clip.Row.Details.Bookmarks
+                    .Where(mark => mark.Seconds < clip.Manifest.Duration)
+                    .Select(mark => mark with { Seconds = mark.Seconds + (clip.Manifest.FirstUs - group.FirstUs) / 1_000_000d }))
+                    .ToArray(),
+            });
+            try
+            {
+                var id = await index.PublishReplayUnionAsync(group, timeline, result, result, token).ConfigureAwait(false);
+                return new Published(id, result, result, timeline);
+            }
+            catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is Microsoft.Data.Sqlite.SqliteException or
+                InvalidDataException or LibraryConflictException or ExportException)
+            {
+                throw new LibraryConflictException("The combined MP4 was saved. Gallery registration failed and the original clips remain available.");
+            }
+        }
+        finally
+        {
+            try { File.Delete(staging); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
 
     internal static async Task<IDisposable> ReserveVisibilityAsync(MediaSource[] sources, bool waitForPlayback,
         CancellationToken token, IReadOnlyList<Guid>? replayIds = null)

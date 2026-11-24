@@ -135,18 +135,22 @@ public partial class SettingsView
     }
 
     private void DiscordPreview_Changed(object sender, SelectionChangedEventArgs e) => UpdateDiscordLayoutPreview();
+    private void DiscordPreviewAspect_Changed(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateDiscordLayoutPreview();
 
     private void DiscordPreviewDivider_DragDelta(object sender, DragDeltaEventArgs e) =>
         DiscordMainWidthSlider.Value = Math.Round(100 * Mouse.GetPosition(DiscordLayoutCanvas).X / DiscordLayoutCanvas.Width);
 
     private void UpdateDiscordLayoutPreview()
     {
-        if (DiscordPreviewTiles == null || DiscordMainWidthSlider == null || DiscordCanvasPreviewSize == null) return;
+        if (DiscordPreviewTiles == null || DiscordMainWidthSlider == null ||
+            DiscordCanvasPreviewSize == null || DiscordPreviewMainAspect == null) return;
         int scenario = DiscordLayoutScenario.SelectedIndex;
         bool includeMain = DiscordMainWindowCheck.IsChecked == true;
         bool main = includeMain && scenario != 3;
         int popouts = DiscordPopoutsCheck.IsChecked == true ? scenario switch { 1 => 1, 2 => 3, 3 => 4, _ => 0 } : 0;
         bool allowWide = DiscordLayoutAspectCombo.SelectedValue as string == AppSettings.DiscordDefaultLayoutAspectRatio;
+        bool varyMainAspect = main && popouts == 0 && allowWide;
+        DiscordPreviewMainAspect.Visibility = varyMainAspect ? Visibility.Visible : Visibility.Collapsed;
         const int height = 1080;
         int width = allowWide && includeMain ? 2560 : 1920;
         DiscordLayoutCanvas.Width = width;
@@ -164,7 +168,7 @@ public partial class SettingsView
             if ((displayed & (1 << i)) == 0) continue;
             var tile = tiles[i];
             double tileWidth = tile.Right - tile.Left, tileHeight = tile.Bottom - tile.Top;
-            double aspect = i == 0 && scenario == 0 && allowWide ? 2560d / height : 16d / 9;
+            double aspect = i == 0 && varyMainAspect ? DiscordPreviewMainAspect.Value : 16d / 9;
             double fittedWidth = Math.Min(tileWidth, tileHeight * aspect);
             double fittedHeight = fittedWidth / aspect;
             var sample = new Border

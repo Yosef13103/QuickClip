@@ -237,6 +237,18 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
                 view.DiscordLayoutScenario.SelectedIndex = 0;
                 Assert.Single(view.DiscordPreviewTiles.Children);
                 Assert.Equal(Visibility.Collapsed, view.DiscordPreviewDivider.Visibility);
+                Assert.Equal(Visibility.Visible, view.DiscordPreviewMainAspect.Visibility);
+                foreach (double width in new[] { 1920d, 2095.5, 2280d, 2560d })
+                {
+                    view.DiscordPreviewMainAspect.Value = width / 1080;
+                    var sample = Assert.IsType<Border>(Assert.Single(view.DiscordPreviewTiles.Children));
+                    Assert.Equal(2560, view.DiscordLayoutCanvas.Width);
+                    Assert.Equal(1080, view.DiscordLayoutCanvas.Height);
+                    Assert.Equal(1080, sample.Height, 7);
+                    Assert.Equal(width, sample.Width, 7);
+                    Assert.Equal((2560 - width) / 2, Canvas.GetLeft(sample), 7);
+                    Assert.Equal(0, Canvas.GetTop(sample), 7);
+                }
                 view.DiscordLayoutScenario.SelectedIndex = 2;
                 Assert.Equal(4, view.DiscordPreviewTiles.Children.Count);
                 Assert.Equal(Visibility.Visible, view.DiscordPreviewDivider.Visibility);

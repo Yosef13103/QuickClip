@@ -82,19 +82,27 @@ internal sealed partial class LibraryIndex
         ReplayOverlapService.Published? previous = null, Action<Action>? commit = null) =>
         Run(token, cancellation =>
         {
-            if (!manifest.IsCombined || !SharedReplayManifest.IsCombinedPath(result.Path) ||
+            bool standard = selection.Clips[0].IsStandard;
+            bool validOutput = standard
+                ? result == playback && Path.GetExtension(result.Path).Equals(".mp4", StringComparison.OrdinalIgnoreCase) &&
+                    !ClipLibrary.IsSourcePoolPath(result.Path) && !ClipLibrary.IsMomentsPath(result.Path)
+                : SharedReplayManifest.IsCombinedPath(result.Path);
+            if (!manifest.IsCombined || !validOutput ||
                 manifest.FirstUs != selection.FirstUs || manifest.LastUs != selection.LastUs ||
                 manifest.Session != selection.Clips[0].Manifest.Session || manifest.Epoch != selection.Clips[0].Manifest.Epoch)
                 throw new InvalidDataException("Invalid combined clip publication.");
             using var reads = MediaSource.HoldVerifiedReads(selection.Clips.Select(clip => clip.Media)
-                .Append(result).Append(playback), cancellation);
-            using var resultHandle = result.OpenVerified();
-            var written = SharedReplayManifest.Read(LibraryFiles.StablePath(resultHandle));
-            var stampOfPlayback = playback.Stamp;
-            var slice = manifest.Slices.Single();
-            if (written != (manifest with { Slices = written.Slices }) || !written.Slices.SequenceEqual(manifest.Slices) ||
-                stampOfPlayback != new FileStamp(slice.CreatedTicks, slice.ModifiedTicks, slice.Bytes, slice.Identity))
-                throw new InvalidDataException("Combined clip publication did not match the verified result.");
+                .Append(result).Append(playback).Distinct(), cancellation);
+            if (!standard)
+            {
+                using var resultHandle = result.OpenVerified();
+                var written = SharedReplayManifest.Read(LibraryFiles.StablePath(resultHandle));
+                var stampOfPlayback = playback.Stamp;
+                var slice = manifest.Slices.Single();
+                if (written != (manifest with { Slices = written.Slices }) || !written.Slices.SequenceEqual(manifest.Slices) ||
+                    stampOfPlayback != new FileStamp(slice.CreatedTicks, slice.ModifiedTicks, slice.Bytes, slice.Identity))
+                    throw new InvalidDataException("Combined clip publication did not match the verified result.");
+            }
             using var db = _database.Open();
             using var tx = db.BeginTransaction(deferred: false);
             var first = selection.Clips[0];
@@ -149,6 +157,7 @@ internal sealed partial class LibraryIndex
                 GameId = first.Row.Details.GameId,
                 RecordingSessionId = manifest.Session,
                 RecordedDurationSeconds = manifest.Duration,
+                InitialAudioMix = standard ? first.Row.Details.InitialAudioMix : null,
             };
             string pathKey = LibraryFiles.PathKey(result.Path);
             ApplyObservation(db, tx, outputRoot, pathKey, new(result.Path, result.Stamp,
@@ -287,6 +296,7 @@ internal sealed partial class LibraryIndex
             foreach (var source in originals)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (!SharedReplayManifest.IsManifest(source.Path)) continue;
                 using var handle = source.OpenVerified();
                 footage.AddRange(SharedReplayManifest.Read(LibraryFiles.StablePath(handle)).ResolveSources(source.Path, settings));
             }

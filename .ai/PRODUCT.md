@@ -18,7 +18,7 @@ This is a contract, not a claim of completeness. Verify current code. Read only 
 ## Editor, Gallery and storage
 - WPF/libmpv native preview, preserve edit state across theme/navigation/minimize, no repeated player initialization. Non-destructive metadata autosave separate from actual media editing, trim/crop/audio export, source preservation and safe recovery. Keep original capture UTC vs edited/export timestamps.
 - Gallery clips remain useful without database; SQLite catalog IDs, tags, favorites, bookmarks/markers, source relationships, legacy sidecars and user overrides survive reindex. Gallery additional roots supported, exclusion paths apply relative to each root. Bulk delete uses Recycle Bin/Undo; no real deletion in tests.
-- Default filename {game}__{yyyy-MM-dd}-{HH-mm-ss} - {custom_title}.mp4 (omit separator if title empty); metadata title/game edit should not silently rename file. Preserve older templates.
+- Replay originals use standalone MKV with all recorded stems. Exports use MP4. The default original filename is {game}__{yyyy-MM-dd}-{HH-mm-ss} - {custom_title}.mkv (omit separator if title empty). Metadata title/game edits should not silently rename files. Preserve older templates and read existing .qclip footage in place.
 - Previous clip marker anchored to save request; actual publication sound may be later. Retain timestamp freshness and only markers whose anchored frames survive. Historical extra duration shortcuts and auto highlights retired; don't confuse old retired bookmark UI with current shipped marker/tag behavior. Re-audit rather than assume.
 
 ## UI and lifecycle

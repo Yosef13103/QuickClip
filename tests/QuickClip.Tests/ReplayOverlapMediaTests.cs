@@ -18,49 +18,82 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         string root = Directory.CreateDirectory(media.Out("independent-gallery")).FullName;
         string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
         var catalog = new ReplaySegmentCatalog(media.Out("independent-sources.sqlite3"));
-        var store = new SharedReplayStore(root, catalog);
         var (master, _) = await GenerateAsync("independent-master", audio: true);
         var session = Guid.NewGuid();
         var gate = new object();
 
-        string Save(SharedReplayStore target, string name, long first, long last)
+        string Save(ReplaySegmentCatalog target, string name, long first, long last, bool proof = true,
+            bool writeDetails = true)
         {
             string path = ClipNaming.ReserveStagingPath(directory, ".mkv");
             var span = Snapshot(master, path, first, last);
             var receipt = new ReplaySaveReceipt(path, "Fixture", session, 15, null, TimeSpan.Zero,
                 TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
                 DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
-            return target.PublishSnapshot(receipt, directory, name, () => true, gate, default);
+            if (!proof) File.Delete(SharedReplayStore.ProofPath(path));
+            string published = StandardReplayPublication.Publish(receipt, directory, name, () => true, gate, target);
+            if (writeDetails) ClipDetailsStore.Write(published, new(receipt.CapturedAt!.Value, receipt.Game));
+            return published;
         }
 
-        string a = Save(store, "startup", 1, 4_043_000);
-        string b = Save(store, "overlap", 2_043_000, 6_043_000);
-        string c = Save(store, "again", 3_043_000, 7_043_000);
+        string a = Save(catalog, "replay", 1, 4_043_000);
+        string b = Save(catalog, "replay", 2_043_000, 6_043_000, writeDetails: false);
+        string c = Save(catalog, "replay", 3_043_000, 7_043_000);
         string[] originals = [a, b, c];
-        var manifests = originals.Select(SharedReplayManifest.Read).ToArray();
-        var sources = manifests.Select(m => Assert.Single(m.VerifiedPaths(root))).ToArray();
-        Assert.Equal(3, sources.Distinct().Count());
-        Assert.All(sources, path => Assert.True(File.Exists(SharedReplayStore.ProofPath(path))));
-        var occupants = originals.Concat(sources).Select(MediaSource.Capture).ToArray();
+        Assert.Equal(3, originals.Distinct().Count());
+        Assert.All(originals, path =>
+        {
+            Assert.EndsWith(".mkv", path);
+            Assert.True(File.Exists(SharedReplayStore.ProofPath(path)));
+        });
+        Assert.False(Directory.Exists(SharedReplayManifest.Pool(root)));
+        var occupants = originals.Select(MediaSource.Capture).ToArray();
 
         string badCatalog = media.Out("independent-unavailable.sqlite3");
         Directory.CreateDirectory(badCatalog);
-        string fallback = Save(new(root, new(badCatalog)), "fallback", 1, 4_043_000);
+        string fallback = Save(new(badCatalog), "fallback", 1, 4_043_000);
+        string noProof = Save(catalog, "no proof", 1, 4_043_000, proof: false);
         Assert.EndsWith(".mkv", fallback);
         Assert.Equal((await FrameHashesAsync(master))[..122], await FrameHashesAsync(fallback));
+        Assert.Equal(await FrameHashesAsync(fallback), await FrameHashesAsync(noProof));
         var fallbackInfo = await MediaInfo.ProbeAsync(fallback);
         Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, fallbackInfo.Audio.Select(a => a.Title));
 
-        var index = new LibraryIndex(media.Out("independent-library.sqlite3"));
+        var index = new LibraryIndex(media.Out("independent-library.sqlite3"),
+            Path.Combine(AppProfile.LocalDirectory, "clip-details"));
         var settings = new AppSettings { ClipsFolder = root };
         var rootId = await index.RegisterRootAsync(root);
         await index.ReconcileAsync(rootId);
+        var captured = DateTimeOffset.UnixEpoch.AddSeconds(2);
+        ClipDetailsStore.Write(b, new(captured, "Fixture")
+        {
+            RecordingSessionId = session,
+            RecordedDurationSeconds = 4,
+            Bookmarks = [new(1, "Fixture marker") { SessionId = session }],
+        });
+        Assert.True(await index.RepairRecordedCollectionAsync(b));
+        var repaired = Assert.Single(await index.ReadGalleryAsync(rootId, b));
+        Assert.Equal(captured, repaired.Details.CapturedAt);
+        Assert.Equal(session, repaired.Details.RecordingSessionId);
+        Assert.Equal(4, repaired.Duration);
+        Assert.Equal(1, Assert.Single(repaired.Details.Bookmarks).Seconds);
         var service = new ReplayOverlapService(index, catalog);
-        var group = Assert.Single(await service.FindAsync(originals, default));
-        await service.CombineAsync(group, settings, 60, default);
-        var combined = (await index.ReadGalleryAsync(rootId, null)).Single(row => SharedReplayManifest.IsCombinedPath(row.Path));
-        string packed = Assert.Single(SharedReplayManifest.Read(combined.Path).VerifiedPaths(root));
-        await MatchDecodedAsync(master, packed, group.LastUs);
+        var group = Assert.Single(await service.FindAsync([.. originals, fallback, noProof], default));
+        Assert.Equal(originals, group.Clips.Select(clip => clip.Media.Path));
+        using (MediaOwnership.Current.TryReserveVisibility([occupants[0]]))
+            await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
+        var id = await service.CombineAsync(group, settings, 60, default);
+        var combined = (await index.ReadGalleryAsync(rootId, null)).Single(row => row.Details.IndexId == id);
+        Assert.EndsWith(".mp4", combined.Path);
+        Assert.Equal(DateTimeOffset.UnixEpoch, combined.Details.CapturedAt);
+        Assert.Equal(3, Assert.Single(combined.Details.Bookmarks).Seconds);
+        await MatchDecodedAsync(master, combined.Path, group.LastUs);
+        Assert.True(await index.UndoReplayUnionAsync(settings, default));
+        await index.ReconcileAsync(rootId);
+        var restored = await index.ReadGalleryAsync(rootId, null);
+        Assert.All(originals, path => Assert.Contains(restored, row => row.Path == path));
+        File.Delete(SharedReplayStore.ProofPath(b));
+        await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
         foreach (var occupant in occupants) occupant.Verify();
     }
 
@@ -69,7 +102,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     {
         string root = Directory.CreateDirectory(media.Out("independent-epoch")).FullName;
         string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
-        var store = new SharedReplayStore(root, new(media.Out("independent-epoch.sqlite3")));
+        var catalog = new ReplaySegmentCatalog(media.Out("independent-epoch.sqlite3"));
         var (master, _) = await GenerateAsync("independent-epoch-master", audio: true);
         const long switchUs = 2_013_000;
         string staged = ClipNaming.ReserveStagingPath(directory, ".mkv");
@@ -78,13 +111,27 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var receipt = new ReplaySaveReceipt(staged, "Fixture", Guid.NewGuid(), 15, null, TimeSpan.Zero,
             TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
             DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
-        string visible = store.PublishSnapshot(receipt, directory, "After handoff", () => true, new object(), default);
-        var manifest = SharedReplayManifest.Read(visible);
-        Assert.Equal(17, manifest.Epoch);
-        Assert.Equal(span.First, manifest.FirstUs);
-        Assert.Equal(span.Last, manifest.LastUs);
-        string original = Assert.Single(manifest.VerifiedPaths(root));
-        Assert.Equal((await FrameHashesAsync(master))[90..151], await FrameHashesAsync(original));
+        Assert.Throws<IOException>(() =>
+            StandardReplayPublication.Publish(receipt, directory, "Revoked", () => false, new object(), catalog));
+        Assert.Empty(Directory.EnumerateFiles(directory, "Revoked*"));
+        span = Snapshot(master, staged, switchUs, 5_023_000, switchUs: switchUs);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() =>
+            StandardReplayPublication.Publish(receipt, directory, "Cancelled", () =>
+            {
+                cancelled.Token.ThrowIfCancellationRequested();
+                return true;
+            }, new object(), catalog));
+        Assert.Empty(Directory.EnumerateFiles(directory, "Cancelled*"));
+
+        span = Snapshot(master, staged, switchUs, 5_023_000, switchUs: switchUs);
+        string visible = StandardReplayPublication.Publish(receipt, directory, "After handoff", () => true, new object(), catalog);
+        var source = catalog.ReadStandardUnionSources([visible], default)[visible];
+        Assert.Equal(17, source.Packets.Source.FirstSourceId);
+        Assert.Equal(span.First, source.Packets.Source.FirstUs);
+        Assert.Equal(span.Last, source.LastFrameUs);
+        Assert.Equal((await FrameHashesAsync(master))[90..151], await FrameHashesAsync(visible));
     }
 
     [Fact]

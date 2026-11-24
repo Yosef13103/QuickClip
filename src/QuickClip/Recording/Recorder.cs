@@ -984,8 +984,7 @@ internal sealed partial class Recorder
                     : null,
             };
             string path = AppProfile.IsPersonal
-                ? new SharedReplayStore(s.ClipsFolder, ReplaySegmentCatalog.Current)
-                    .PublishSnapshot(receipt, dir, stem, MayPublish, _gate, cancellationToken)
+                ? StandardReplayPublication.Publish(receipt, dir, stem, MayPublish, _gate, ReplaySegmentCatalog.Current)
                 : ClipNaming.Publish(stagingPath, dir, stem, extension, MayPublish, _gate);
             complete = true;
             receipt = receipt with { Path = path };
