@@ -834,9 +834,9 @@
         "hardware": "pending"
       },
       "evidence": [
-        "Strict Personal Release build passed. Theme tests passed 53/53. Off-screen WPF theme workflow passed 1/1.",
-        "Serial Personal headless tests passed 1098 with 25 opt-in skips. One registry-writing fixture was excluded.",
-        "Exact local commit and raw validation records are in .quickclip-local/agent/theme-designer/validation.md."
+        "Three audit fixtures reproduced on c8b60a08bd49c8fe91a50f9bfdabba56f424ba3b and passed after the contrast, status color and shared fallback fixes.",
+        "Strict Personal Release build passed. Focused tests passed 62/62, off-screen WPF passed 1/1, and serial headless passed 1101 with 25 skips. One registry-writing fixture was excluded.",
+        "Exact local candidate and raw checks are recorded in .quickclip-local/agent/theme-gradient-audit-fixes/validation.md."
       ],
       "blocker": null,
       "next_action": "Owner visual acceptance and screenshots are pending, including keyboard focus, narrow layouts, scaling and Windows High Contrast."

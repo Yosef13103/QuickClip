@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Text;
 using System.Windows;
 using System.Windows.Media;
+using QuickClip.Shell;
 
 namespace QuickClip.Themes;
 
@@ -35,15 +36,12 @@ internal sealed class ThemeResources
     internal void Apply(Application application, AppSettings settings)
     {
         _settings = settings;
-        var choice = AppProfile.IsPersonal ? ThemeChoiceFrom(settings.Theme) : ThemeChoice.Dark;
         if (!AppProfile.IsPersonal)
         {
             Apply(_resources, ThemeChoice.Dark, overrideFluent: false);
             return;
         }
-        ThemeDocument? custom = choice == ThemeChoice.Custom ? ReadSaved(settings.CustomThemeJson) : null;
-        if (choice == ThemeChoice.Custom && (custom == null || custom.ReadabilityWarnings().Any()))
-            choice = ThemeChoice.Dark;
+        var (choice, custom) = ResolveSavedTheme(settings);
         var mode = SystemParameters.HighContrast ? ThemeMode.System :
             choice == ThemeChoice.Light || choice == ThemeChoice.Custom &&
             ThemePalette.Contrast(custom!.Palette[ThemeColor.Background], Colors.Black) > 5
@@ -51,7 +49,7 @@ internal sealed class ThemeResources
         if (!Equals(application.ThemeMode, mode)) application.ThemeMode = mode;
         if (SystemParameters.HighContrast)
         {
-            Apply(_resources, ThemeChoice.Custom, HighContrastPalette(), overrideFluent: false);
+            Apply(_resources, ThemeChoice.Custom, HighContrastPalette(), overrideFluent: false, highContrast: true);
             return;
         }
         Apply(_resources, choice, custom?.Palette, gradients: custom?.Gradients);
@@ -59,16 +57,16 @@ internal sealed class ThemeResources
 
     internal void ApplyPreview(ResourceDictionary resources, ThemeDocument draft, bool highContrast) =>
         Apply(resources, ThemeChoice.Custom, highContrast ? HighContrastPalette() : draft.Palette,
-            overrideFluent: false, gradients: highContrast ? null : draft.Gradients);
+            overrideFluent: false, gradients: highContrast ? null : draft.Gradients, highContrast: highContrast);
 
     internal void Apply(ResourceDictionary resources, ThemeChoice choice, IReadOnlyDictionary<ThemeColor, Color>? custom = null,
-        bool overrideFluent = true, IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null)
+        bool overrideFluent = true, IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null, bool highContrast = false)
     {
         var cacheKey = (choice, overrideFluent);
         if (choice != ThemeChoice.Custom && !_builtIns.ContainsKey(cacheKey))
             _builtIns.Add(cacheKey, BrushesFor(ThemePalette.Get(choice), overrideFluent));
         var brushes = choice == ThemeChoice.Custom
-            ? BrushesFor(custom ?? ThemePalette.Get(ThemeChoice.Dark), overrideFluent, gradients)
+            ? BrushesFor(custom ?? ThemePalette.Get(ThemeChoice.Dark), overrideFluent, gradients, highContrast)
             : _builtIns[cacheKey];
         foreach (object key in resources.Keys.Cast<object>().Except(brushes.Keys).ToArray()) resources.Remove(key);
         foreach (var (key, brush) in brushes)
@@ -77,6 +75,16 @@ internal sealed class ThemeResources
 
     internal static ThemeChoice ThemeChoiceFrom(string? name) =>
         Enum.TryParse(name, out ThemeChoice choice) && Enum.IsDefined(choice) ? (choice == ThemeChoice.Broadcast ? ThemeChoice.Amoled : choice) : ThemeChoice.Dark;
+
+    internal static (ThemeChoice Choice, ThemeDocument? Custom) ResolveSavedTheme(AppSettings settings)
+    {
+        var choice = ThemeChoiceFrom(settings.Theme);
+        if (choice != ThemeChoice.Custom) return (choice, null);
+        var custom = ReadSaved(settings.CustomThemeJson);
+        return custom != null && !custom.ReadabilityWarnings().Any()
+            ? (ThemeChoice.Custom, custom)
+            : (ThemeChoice.Dark, null);
+    }
 
     internal static ThemeDocument? ReadSaved(string? json)
     {
@@ -97,7 +105,7 @@ internal sealed class ThemeResources
     }
 
     private static Dictionary<object, Brush> BrushesFor(IReadOnlyDictionary<ThemeColor, Color> colors, bool overrideFluent,
-        IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null)
+        IReadOnlyDictionary<ThemeColor, ThemeGradient>? gradients = null, bool highContrast = false)
     {
         var brushes = new Dictionary<object, Brush>();
         foreach (var (key, color) in colors) brushes[key + "Brush"] = Frozen(color);
@@ -122,7 +130,9 @@ internal sealed class ThemeResources
         Map(ThemeColor.ElevatedSurface, "CardBrush");
         Map(ThemeColor.Sidebar, "RailBrush");
         Map(ThemeColor.SecondaryText, "SubtleText");
-        Map(ThemeColor.Danger, "RecordingRed");
+        foreach (var badge in new[] { RecordingBadge.Game, RecordingBadge.Desktop, RecordingBadge.Standby })
+            brushes[RecordingStatusIcon.BrushKey(badge)] = highContrast
+                ? brushes["PrimaryTextBrush"] : Frozen(RecordingStatusIcon.ColorFor(badge));
         brushes["ModalScrimBrush"] = Frozen(Color.FromArgb(140, 0, 0, 0));
         var danger = colors[ThemeColor.Danger];
         // Move away from the chosen foreground to keep destructive states readable.

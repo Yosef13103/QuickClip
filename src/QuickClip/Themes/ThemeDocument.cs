@@ -57,23 +57,32 @@ internal sealed record ThemeDocument(string Name, IReadOnlyDictionary<ThemeColor
     }
 
     internal IEnumerable<string> ReadabilityWarnings() => ThemePalette.ReadabilityWarnings(Palette)
-        .Concat(Gradients.SelectMany(pair => GradientReadabilityWarnings(pair.Key, pair.Value)));
+        .Concat(Gradients.SelectMany(pair => GradientReadabilityWarnings(pair.Key, pair.Value)))
+        .Concat(WarningTextReadabilityWarnings());
+
+    private IEnumerable<string> WarningTextReadabilityWarnings()
+    {
+        foreach (var role in new[] { ThemeColor.ElevatedSurface, ThemeColor.OverlayBackground })
+            if (!Gradients.ContainsKey(role) && ThemePalette.Contrast(Palette[ThemeColor.Warning], Palette[role]) < 4.5)
+                yield return $"Warning on {role} is below 4.5:1.";
+    }
 
     private IEnumerable<string> GradientReadabilityWarnings(ThemeColor role, ThemeGradient gradient)
     {
         Color background = Palette[role];
-        var backgrounds = gradient.Stops.Select(stop => stop.CompositeOver(background)).ToArray();
+        var luminances = gradient.Stops.Select(stop => ThemePalette.Luminance(stop.CompositeOver(background))).ToArray();
+        double darkest = luminances.Min(), lightest = luminances.Max();
         foreach (var foreground in new[] { ThemeColor.PrimaryText, ThemeColor.SecondaryText, ThemeColor.Accent,
                      ThemeColor.AccentHover, ThemeColor.Success, ThemeColor.Warning, ThemeColor.Danger })
         {
-            Color ink = Palette[foreground];
-            double minimum = foreground is ThemeColor.PrimaryText or ThemeColor.SecondaryText ? 4.5 : 3;
+            double ink = ThemePalette.Luminance(Palette[foreground]);
             // Linear-light interpolation stays readable across a segment only if both ends
             // meet the threshold on the same side of the foreground luminance.
-            bool lightInk = ThemePalette.Luminance(ink) > ThemePalette.Luminance(backgrounds[0]);
-            if (backgrounds.Any(color => ThemePalette.Contrast(ink, color) < minimum ||
-                    lightInk != (ThemePalette.Luminance(ink) > ThemePalette.Luminance(color))))
-                yield return $"{foreground} needs {minimum}:1 contrast across the {role} gradient.";
+            double closest = Math.Clamp(ink, darkest, lightest);
+            bool normalText = foreground is ThemeColor.PrimaryText or ThemeColor.SecondaryText or ThemeColor.Warning;
+            double minimum = normalText ? 4.5 : 3;
+            if ((Math.Max(ink, closest) + .05) / (Math.Min(ink, closest) + .05) < minimum)
+                yield return $"{foreground} needs {(normalText ? "4.5" : "3")}:1 contrast across the {role} gradient.";
         }
     }
 

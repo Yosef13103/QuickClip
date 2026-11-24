@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Media;
+using QuickClip.Shell;
 using QuickClip.Themes;
 
 namespace QuickClip.Tests;
@@ -102,6 +103,106 @@ public sealed class ThemeTests
         var json = JsonNode.Parse(ExportedPalette())!;
         json["gradients"]![role] = JsonNode.Parse(gradient);
         Assert.Null(ThemeResources.ReadSaved(json.ToJsonString()));
+    }
+
+    [Fact]
+    public void Armed_warning_text_rejects_the_3342_contrast_gradient()
+    {
+        var palette = new Dictionary<ThemeColor, Color>(ThemePalette.Get(ThemeChoice.Dark))
+        {
+            [ThemeColor.Warning] = Color.FromRgb(128, 128, 128),
+        };
+        var stop = Color.FromRgb(48, 48, 48);
+        var theme = new ThemeDocument("Unreadable Armed label", palette)
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient>
+            {
+                [ThemeColor.ElevatedSurface] = new(0, [new(0, stop, 100), new(100, stop, 100)]),
+            },
+        };
+
+        Assert.Equal(3.342, ThemePalette.Contrast(palette[ThemeColor.Warning], stop), 3);
+        Assert.Contains(theme.ReadabilityWarnings(), warning =>
+            warning.StartsWith("Warning") && warning.Contains("4.5:1") && warning.Contains("ElevatedSurface gradient"));
+        Assert.Throws<InvalidDataException>(() => SavedThemes.Put([], theme));
+        Assert.Empty(SavedThemes.Normalize([SavedThemes.Encode(theme)], null));
+
+        palette[ThemeColor.ElevatedSurface] = Colors.Black;
+        var translucent = theme with
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient>
+            {
+                [ThemeColor.ElevatedSurface] = new(0, [new(0, Colors.White, 0), new(100, Colors.White, 0)]),
+            },
+        };
+        Assert.DoesNotContain(translucent.ReadabilityWarnings(), warning => warning.Contains("ElevatedSurface"));
+
+        palette[ThemeColor.OverlayBackground] = stop;
+        Assert.Contains(translucent.ReadabilityWarnings(), warning => warning == "Warning on OverlayBackground is below 4.5:1.");
+    }
+
+    [Fact]
+    public void Gray_custom_palette_preserves_recording_badge_colors()
+    {
+        var gray = Color.FromRgb(176, 176, 176);
+        var palette = new Dictionary<ThemeColor, Color>(ThemePalette.Get(ThemeChoice.Dark))
+        {
+            [ThemeColor.Danger] = gray,
+            [ThemeColor.Accent] = gray,
+            [ThemeColor.Warning] = gray,
+        };
+        var theme = new ThemeDocument("Neutral", palette);
+        Assert.Empty(theme.ReadabilityWarnings());
+        var resources = new ResourceDictionary();
+        var themes = new ThemeResources();
+        themes.Apply(resources, ThemeChoice.Custom, palette);
+
+        Assert.Equal(Color.FromRgb(239, 72, 85), BadgeColor(RecordingBadge.Game));
+        Assert.Equal(Color.FromRgb(67, 169, 255), BadgeColor(RecordingBadge.Desktop));
+        Assert.Equal(Color.FromRgb(250, 194, 70), BadgeColor(RecordingBadge.Standby));
+        foreach (var role in new[] { ThemeColor.Danger, ThemeColor.Accent, ThemeColor.Warning })
+            Assert.Equal(gray, Assert.IsType<SolidColorBrush>(resources[role + "Brush"]).Color);
+        themes.ApplyPreview(resources, theme, highContrast: true);
+        Assert.Equal(SystemColors.WindowTextColor, BadgeColor(RecordingBadge.Game));
+        Assert.Equal(SystemColors.WindowTextColor, BadgeColor(RecordingBadge.Desktop));
+        Assert.Equal(SystemColors.WindowTextColor, BadgeColor(RecordingBadge.Standby));
+
+        Color BadgeColor(RecordingBadge badge) =>
+            Assert.IsType<SolidColorBrush>(resources[RecordingStatusIcon.BrushKey(badge)]).Color;
+    }
+
+    [Fact]
+    public void Rejected_white_surface_gradient_uses_dark_letterbox()
+    {
+        if (!AppProfile.IsPersonal || SystemParameters.HighContrast) return;
+        var palette = new Dictionary<ThemeColor, Color>(ThemePalette.Get(ThemeChoice.Dark))
+        {
+            [ThemeColor.Surface] = Color.FromRgb(37, 48, 65),
+        };
+        var theme = new ThemeDocument("Invalid white gradient", palette)
+        {
+            Gradients = new Dictionary<ThemeColor, ThemeGradient>
+            {
+                [ThemeColor.Surface] = new(0, [new(0, Colors.White, 100), new(100, Colors.White, 100)]),
+            },
+        };
+        var settings = new AppSettings { Theme = "Custom", CustomThemeJson = SavedThemes.Encode(theme) };
+        Assert.Empty(ThemePalette.ReadabilityWarnings(palette));
+        var (choice, custom) = ThemeResources.ResolveSavedTheme(settings);
+        Assert.Equal(ThemeChoice.Dark, choice);
+        Assert.Null(custom);
+        var resources = new ResourceDictionary();
+        new ThemeResources().Apply(resources, choice);
+        var wpfSurface = Assert.IsType<SolidColorBrush>(resources["SurfaceBrush"]);
+        Assert.Equal("#202329", ThemePalette.Hex(wpfSurface.Color));
+        Assert.Equal(ThemePalette.Hex(wpfSurface.Color), Mpv.MpvPlayer.ThemeLetterboxColor(settings));
+
+        settings.CustomThemeJson = SavedThemes.Encode(theme with { Gradients = new Dictionary<ThemeColor, ThemeGradient>
+        {
+            [ThemeColor.Surface] = new(0, [new(0, Colors.White, 0), new(100, Colors.White, 0)]),
+        }});
+        Assert.Equal(ThemeChoice.Custom, ThemeResources.ResolveSavedTheme(settings).Choice);
+        Assert.Equal("#253041", Mpv.MpvPlayer.ThemeLetterboxColor(settings));
     }
 
     [Fact]
