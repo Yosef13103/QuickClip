@@ -40,6 +40,7 @@ public partial class EditorView
         {
             RestoreGalleryUndo();
             RevealNativePreview();
+            FocusEditor();
         }
         else SuspendPagePreview();
     }

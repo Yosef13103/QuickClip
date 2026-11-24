@@ -7,20 +7,18 @@ internal sealed record DiscordCompositionOptions(
     int DiscordMainWindowWidthPercent = AppSettings.DiscordMainWidthDefault,
     string DiscordMaxLayoutAspectRatio = AppSettings.DiscordDefaultLayoutAspectRatio,
     string DiscordPlaceholderMode = AppSettings.DiscordMessagePlaceholder,
-    string DiscordPlaceholderText = AppSettings.DiscordDefaultPlaceholderText,
     string DiscordPlaceholderImagePath = "")
 {
     internal static DiscordCompositionOptions Default { get; } = new();
     internal static DiscordCompositionOptions FromSettings(AppSettings settings) => new(
         settings.DiscordIncludeMainWindow, settings.DiscordIncludePopouts, settings.DiscordMainWindowWidthPercent,
-        settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode, settings.DiscordPlaceholderText,
+        settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode,
         settings.DiscordPlaceholderImagePath);
 
     internal int MainWidth => Math.Clamp(DiscordMainWindowWidthPercent,
         AppSettings.DiscordMainWidthMinimum, AppSettings.DiscordMainWidthMaximum);
     internal bool AllowWide => DiscordMaxLayoutAspectRatio == AppSettings.DiscordDefaultLayoutAspectRatio;
-    internal string Message => string.IsNullOrWhiteSpace(DiscordPlaceholderText) ? Default.DiscordPlaceholderText
-        : DiscordPlaceholderText[..Math.Min(DiscordPlaceholderText.Length, 160)];
+    internal const string PlaceholderTitle = "Discord is Minimized";
     internal string? ImagePath => DiscordPlaceholderMode == AppSettings.DiscordImagePlaceholder
         ? DiscordPlaceholderImage.LocalImagePath(DiscordPlaceholderImagePath) : null;
 

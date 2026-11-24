@@ -212,17 +212,28 @@ internal sealed partial class Recorder
         StateChanged?.Invoke(State);
     });
 
-    internal Task<bool> SetGameCaptureSourceAsync(AutomaticGameCaptureSource source) => Task.Run(() =>
+    internal Task<bool> SetGameCaptureSourceAsync(AutomaticGameCaptureSource source, string? confirmedDisplay = null) => Task.Run(() =>
     {
         lock (_gate)
         {
             var settings = AppSettings.Current;
             var previous = settings.AutomaticGameCaptureSource;
-            if (previous == source) return true;
-            settings.AutomaticGameCaptureSource = source;
+            var previousDisplay = settings.Windows10GameDisplayIdentity;
+            var next = source;
+            if (!CaptureSourcePolicy.GameWindowOptionsAvailable)
+            {
+                if (source != AutomaticGameCaptureSource.Automatic || confirmedDisplay == null ||
+                    !CaptureSourcePolicy.AllowsRecordingDisplay(settings, confirmedDisplay) ||
+                    Monitors.FindPhysicalDisplay(Monitors.List(), confirmedDisplay) == null) return false;
+                settings.Windows10GameDisplayIdentity = confirmedDisplay;
+                next = previous;
+            }
+            if (previous == next && previousDisplay == settings.Windows10GameDisplayIdentity) return true;
+            settings.AutomaticGameCaptureSource = next;
             if (!settings.TrySave())
             {
                 settings.AutomaticGameCaptureSource = previous;
+                settings.Windows10GameDisplayIdentity = previousDisplay;
                 return false;
             }
             _gameWindowLoss = null;
@@ -376,15 +387,16 @@ internal sealed partial class Recorder
         _poll = new Timer(_ => Poll(generation), null, 2000, 2000);
     }
 
-    private void ReconcilePersonal()
+    private void ReconcilePersonal(bool submitDiscordProbe = true)
     {
         var s = AppSettings.Current;
         IReadOnlyList<MonitorInfo>? displays = null;
         IReadOnlyList<MonitorInfo> Displays() => displays ??= Monitors.List();
         bool AllowsDisplay(string identity) => CaptureSourcePolicy.AllowsRecordingDisplay(s, identity);
+        bool AllowsGameDisplay(string identity) => CaptureSourcePolicy.AllowsGameDisplay(s, identity, CaptureSourcePolicy.GameWindowOptionsAvailable);
         string? AuthorizedDisplay(GameCaptureObservation game) =>
             CaptureSourcePolicy.ResolveGameDisplay(game, Displays(), Monitors.ForWindow)?.CaptureIdentity is { } identity &&
-                AllowsDisplay(identity) ? identity : null;
+                AllowsGameDisplay(identity) ? identity : null;
 
         if (s.RecordingEnabled)
             _observedGame = _games.ObserveEligibleGame(_observedGame, (retained, foreground) =>
@@ -431,9 +443,9 @@ internal sealed partial class Recorder
             _lifecycle.MarkHealthy();
         _lifecycle.Reconcile(s.RecordingEnabled, _manualDisplay, _observedGame,
             s.RecordingEnabled && (_observedGame != null || _manualDisplay != null) ? Displays() : [],
-            Monitors.ForWindow, AllowsDisplay);
+            Monitors.ForWindow, _manualDisplay != null ? AllowsDisplay : AllowsGameDisplay);
         Error = _lifecycle.Error ?? (_lifecycle.Mode == RecordingMode.Armed ? _gameWindowLoss : null);
-        ReconcileDiscord(s, higherPriority || _lifecycle.Mode is RecordingMode.Unavailable or RecordingMode.Recovering);
+        ReconcileDiscord(s, higherPriority || _lifecycle.Mode is RecordingMode.Unavailable or RecordingMode.Recovering, submitDiscordProbe);
         if (IsRunning && _readyCapture == null && _captureDevice is { } device && CaptureEngine.HasVideoOutput())
             Volatile.Write(ref _readyCapture, new(_replayGeneration,
                 _discordActive ? RecordingMode.Companion : _lifecycle.Mode, device, State.Summary,
@@ -456,13 +468,15 @@ internal sealed partial class Recorder
             bool permitted = s.RecordingEnabled && CaptureSourcePolicy.AllowsRecordingDisplay(s, activation.Display.Identity);
             if (activation.GameOwner == null)
                 return permitted && ManualDesktopRequested ? null : "Manual desktop permission has expired.";
-            if (!permitted) return "The game's display needs permission.";
+            if (!permitted || !CaptureSourcePolicy.AllowsGameDisplay(s, activation.Display.Identity, CaptureSourcePolicy.GameWindowOptionsAvailable))
+                return "Choose an allowed display for automatic game capture.";
             return game != null && Eligible(game) ? null : "The eligible game window is no longer available.";
         }
         CaptureEngine.StartResult Start(CaptureEngine.MonitorBackend backend) => StartCore(activation.Display.Device,
             backend, activation.Display.Identity, activation.GameOwner, activation.GameId);
-        var result = CaptureSourcePolicy.StartGame(activation.GameOwner != null ? s.AutomaticGameCaptureSource : AutomaticGameCaptureSource.Automatic,
-            Validate, Start);
+        var source = activation.GameOwner != null && CaptureSourcePolicy.GameWindowOptionsAvailable
+            ? s.AutomaticGameCaptureSource : AutomaticGameCaptureSource.Automatic;
+        var result = CaptureSourcePolicy.StartGame(source, Validate, Start);
         if (result.Error != null) return result.Error;
         if (!IsRunning) return "The selected source could not be recorded.";
         if (Validate() is { } invalid)
@@ -949,9 +963,10 @@ internal sealed partial class Recorder
             cancellationToken.ThrowIfCancellationRequested();
             bool MayPublish()
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                return !AppProfile.IsPersonal || SourceAuthorized() &&
+                bool authorized = !AppProfile.IsPersonal || SourceAuthorized() &&
                     span.FirstSource == position.Source && span.LastSource == position.Source;
+                cancellationToken.ThrowIfCancellationRequested();
+                return authorized;
             }
 
             TimeSpan? actual = span.DurationUs > 0 ? ReplayMarkers.Time(span.DurationUs) : null;
@@ -1030,7 +1045,7 @@ internal sealed partial class Recorder
     internal static bool MaySaveFromDisplay(AppSettings settings, RecordingMode mode, string? identity, bool manualGranted) =>
         settings.RecordingEnabled && identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity) && (mode switch
         {
-            RecordingMode.GameTriggered => true,
+            RecordingMode.GameTriggered => CaptureSourcePolicy.AllowsGameDisplay(settings, identity, CaptureSourcePolicy.GameWindowOptionsAvailable),
             RecordingMode.ManualDesktop => manualGranted,
             _ => false,
         });

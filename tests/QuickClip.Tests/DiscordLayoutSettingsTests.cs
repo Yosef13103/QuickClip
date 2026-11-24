@@ -211,7 +211,7 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
             settings.DiscordMainWindowWidthPercent = 68;
             settings.DiscordMaxLayoutAspectRatio = "21:9";
             settings.DiscordPlaceholderMode = "Message";
-            settings.DiscordPlaceholderText = "Discord is minimized";
+            settings.DiscordPlaceholderText = "Old custom message";
             settings.DiscordPlaceholderImagePath = "";
             var view = new SettingsView();
             Assert.False(view.DiscordLayoutPanel.IsEnabled);
@@ -220,30 +220,50 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
             Assert.Equal(68, view.DiscordMainWidthSlider.Value);
             Assert.Equal("68%", view.DiscordMainWidthValue.Text);
             Assert.Equal("21:9", view.DiscordLayoutAspectCombo.SelectedValue);
-            Assert.Equal("Discord is minimized", view.DiscordPlaceholderPreviewMessage.Text);
+            Assert.Equal("Discord is Minimized", view.DiscordPlaceholderPreviewMessage.Text);
             Assert.Equal(Visibility.Collapsed, view.DiscordPlaceholderImageOptions.Visibility);
 
             view.DiscordEnableCheck.IsChecked = true;
             view.DiscordEnableCheck.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             Assert.True(settings.DiscordCaptureEnabled);
             Assert.True(view.DiscordLayoutPanel.IsEnabled);
+            if (CaptureEngine.IsAvailable)
+            {
+                Assert.Equal(2, view.DiscordPreviewTiles.Children.Count);
+                Assert.Equal(2560, view.DiscordLayoutCanvas.Width);
+                double originalDivider = Canvas.GetLeft(view.DiscordPreviewDivider);
+                view.DiscordMainWidthSlider.Value = 75;
+                Assert.True(Canvas.GetLeft(view.DiscordPreviewDivider) > originalDivider);
+                view.DiscordLayoutScenario.SelectedIndex = 0;
+                Assert.Single(view.DiscordPreviewTiles.Children);
+                Assert.Equal(Visibility.Collapsed, view.DiscordPreviewDivider.Visibility);
+                view.DiscordLayoutScenario.SelectedIndex = 2;
+                Assert.Equal(4, view.DiscordPreviewTiles.Children.Count);
+                Assert.Equal(Visibility.Visible, view.DiscordPreviewDivider.Visibility);
+                view.DiscordLayoutScenario.SelectedIndex = 3;
+                Assert.Equal(4, view.DiscordPreviewTiles.Children.Count);
+                Assert.Equal(Visibility.Collapsed, view.DiscordPreviewDivider.Visibility);
+                view.DiscordLayoutAspectCombo.SelectedValue = "16:9";
+                Assert.Equal(1920, view.DiscordLayoutCanvas.Width);
+                view.DiscordLayoutAspectCombo.SelectedValue = "21:9";
+            }
             view.DiscordMainWindowCheck.IsChecked = false;
             view.DiscordMainWindowCheck.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             view.DiscordPopoutsCheck.IsChecked = false;
             view.DiscordPopoutsCheck.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             view.DiscordMainWidthSlider.Value = 75;
             Assert.Equal("75%", view.DiscordMainWidthValue.Text);
-            view.DiscordPlaceholderMessageBox.Text = "Taking a break";
             view.DiscordLayoutAspectCombo.SelectedValue = "16:9";
             Assert.False(settings.DiscordIncludeMainWindow);
             Assert.False(settings.DiscordIncludePopouts);
             Assert.Equal(75, settings.DiscordMainWindowWidthPercent);
             Assert.Equal("16:9", settings.DiscordMaxLayoutAspectRatio);
-            Assert.Equal("Taking a break", view.DiscordPlaceholderPreviewMessage.Text);
+            Assert.Equal("Discord is Minimized", view.DiscordPlaceholderPreviewMessage.Text);
+            Assert.Equal("Old custom message", settings.DiscordPlaceholderText);
 
             view.DiscordPlaceholderModeCombo.SelectedValue = "CustomImage";
             Assert.Equal(Visibility.Visible, view.DiscordPlaceholderImageOptions.Visibility);
-            Assert.Equal(Visibility.Visible, view.DiscordPlaceholderPreviewMessage.Visibility);
+            Assert.Equal(Visibility.Visible, view.DiscordPlaceholderPreviewGraphic.Visibility);
             Assert.Equal(Visibility.Collapsed, view.DiscordPlaceholderPreviewImage.Visibility);
             var path = Path.Combine(scratch.FullName, "status.png");
             WriteImage(path, new PngBitmapEncoder(), 12, 8);
@@ -267,8 +287,8 @@ public sealed class DiscordLayoutSettingsTests(ITestOutputHelper output)
             view.DiscordPlaceholderModeCombo.SelectedValue = "Message";
             view.DiscordPlaceholderModeCombo.SelectedValue = "CustomImage";
             Assert.Equal(Visibility.Collapsed, view.DiscordPlaceholderPreviewImage.Visibility);
-            Assert.Equal("Taking a break", view.DiscordPlaceholderPreviewMessage.Text);
-            Assert.Equal(Visibility.Visible, view.DiscordPlaceholderPreviewMessage.Visibility);
+            Assert.Equal("Discord is Minimized", view.DiscordPlaceholderPreviewMessage.Text);
+            Assert.Equal(Visibility.Visible, view.DiscordPlaceholderPreviewGraphic.Visibility);
             view.DiscordRemoveImageButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.Empty(settings.DiscordPlaceholderImagePath);
             Assert.False(settings.RecordingEnabled);

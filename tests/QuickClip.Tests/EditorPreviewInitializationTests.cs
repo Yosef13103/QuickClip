@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using QuickClip.Gallery;
 using QuickClip.Media;
@@ -55,6 +56,47 @@ public sealed class EditorPreviewInitializationTests
             await OnDispatcher(() => ExerciseGalleryRetry(path));
         }
         finally { fixture.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Gallery_presentation_restores_playback_focus_over_bookmarks()
+    {
+        using var fixture = new SharedPlaybackFixture();
+        var shared = await fixture.CreateAsync("bookmark-focus");
+        ClipDetailsStore.TryWrite(shared.Clip, new ClipDetails(DateTimeOffset.UtcNow, "Fixture")
+            { Bookmarks = [new(0.4, "Fixture bookmark")] });
+        await OnDispatcher(async () =>
+        {
+            MpvPlayer? player = null;
+            var editor = new EditorView { PreviewPlayerFactory = (_, _) => player = new MpvPlayer(IntPtr.Zero, HeadlessOptions) };
+            var window = CreateWindow(editor);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                editor.BeginGalleryPreview();
+                window.Show();
+                Assert.True(await editor.PreparePreviewAsync(shared.Clip, timeout.Token));
+                var details = (ClipDetailsEditor)editor.FindName("MetadataEditor");
+                var row = Assert.IsAssignableFrom<Panel>(Assert.Single(details.BookmarkRows.Children));
+                var button = Assert.IsType<Button>(row.Children[0]);
+                var root = (UIElement)editor.FindName("Root");
+                var scope = FocusManager.GetFocusScope(root);
+                FocusManager.SetFocusedElement(scope, button);
+                editor.EndGalleryPreview(present: true);
+                Assert.Same(root, FocusManager.GetFocusedElement(scope));
+                Assert.Equal("yes", player!.GetString("pause"));
+                var space = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(root), Environment.TickCount, Key.Space)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                root.RaiseEvent(space);
+                Assert.True(space.Handled);
+                Assert.Equal("no", player.GetString("pause"));
+            }
+            finally
+            {
+                try { Assert.True(await editor.CloseAsync()); }
+                finally { window.Close(); }
+            }
+        });
     }
 
     [Fact]

@@ -8,6 +8,23 @@ public sealed class CaptureSourcePolicyTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void Windows10_keeps_saved_isolation_blocked_until_an_allowed_physical_display_is_confirmed(bool fallback)
+    {
+        var saved = fallback ? AutomaticGameCaptureSource.AllowDisplayFallback : AutomaticGameCaptureSource.GameWindowOnly;
+        var settings = new AppSettings { AutomaticGameCaptureSource = saved, AllowRecordingDisplaysByDefault = true };
+        Assert.False(CaptureSourcePolicy.AllowsGameDisplay(settings, "A", windowOptionsAvailable: false));
+        Assert.True(CaptureSourcePolicy.AllowsGameDisplay(settings, "A", windowOptionsAvailable: true));
+        settings.Windows10GameDisplayIdentity = "A";
+        Assert.True(CaptureSourcePolicy.AllowsGameDisplay(settings, "a", windowOptionsAvailable: false));
+        Assert.False(CaptureSourcePolicy.AllowsGameDisplay(settings, "B", windowOptionsAvailable: false));
+        Assert.True(CaptureSourcePolicy.AllowsGameDisplay(settings, "B", windowOptionsAvailable: true));
+        settings.ExcludedGameDisplays = ["A"];
+        Assert.False(CaptureSourcePolicy.AllowsGameDisplay(settings, "A", windowOptionsAvailable: false));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Game_window_only_starts_fixed_hwnd_wgc_and_never_falls_back(bool available)
     {
         var result = CaptureSourcePolicy.StartGame(AutomaticGameCaptureSource.GameWindowOnly, () => null, backend =>

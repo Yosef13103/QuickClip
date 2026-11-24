@@ -304,7 +304,8 @@ public partial class MainWindow : Window
             _editor.RefreshTheme();
             _ = _editor.ResumePagePreviewAsync();
             _ = _editor.RefreshMetadataOnReturnAsync();
-            Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
+            if (_editor != _galleryStagedEditor)
+                Dispatcher.BeginInvoke(_editor.FocusEditor, DispatcherPriority.Input);
         }
         if (page == _player) Dispatcher.BeginInvoke(_player.FocusPlayer, DispatcherPriority.Input);
         if (page == _settings) _settings.Refresh();

@@ -21,11 +21,14 @@ internal static partial class CaptureEngine
     private readonly record struct GameWindow(IntPtr Handle, uint Thread, uint Process, long Started, IntPtr Monitor = default);
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct DiscordConfig(int MainWidth, int AllowWide, IntPtr Message, IntPtr ImagePath, long GrantUntil);
+    private readonly record struct DiscordConfig(int MainWidth, int AllowWide, IntPtr ImagePath, long GrantUntil);
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct DiscordLayout(long Sequence, long FrameUs, int SourceRevision,
-        int DrawableMask, int DrawableCount, int MainDrawable, int Wide, int Width, int Height);
+        int DrawableMask, int DrawableCount, int MainDrawable, int Wide, int Width, int Height, int Placeholder);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct DiscordTile(int Left, int Top, int Right, int Bottom);
 
     private const string Dll = "QuickClipCapture.dll";
 
@@ -231,7 +234,7 @@ internal static partial class CaptureEngine
             int started = companion != null
                 ? qc_start_discord_group(ref config, tracks, count, ref video, DiscordWindows(companion, discordMonitor!),
                     companion.Targets.Count, companion.Main?.Handle ?? IntPtr.Zero,
-                    new(composition.MainWidth, composition.AllowWide ? 1 : 0, Uni(composition.Message),
+                    new(composition.MainWidth, composition.AllowWide ? 1 : 0,
                         Uni(composition.ImagePath), discordGrantUntil), error, error.Length)
                 : game is { } owner
                 ? qc_start_with_source(ref config, tracks, count, ref video, displayIdentity,
@@ -263,6 +266,10 @@ internal static partial class CaptureEngine
 
     internal static DiscordLayout? GetDiscordLayout() =>
         qc_get_discord_layout(out var layout) != 0 ? layout : null;
+
+    internal static int PlanDiscordPreview(int width, int height, bool allowWide, int mainWidth,
+        int mainSlot, int mask, DiscordTile[] tiles) => IsAvailable && tiles.Length == DiscordGroupPolicy.MaxWindows
+        ? qc_plan_discord_layout(width, height, allowWide ? 1 : 0, mainWidth, mainSlot, mask, tiles) : 0;
 
     public static void Stop() => qc_stop();
 
@@ -411,6 +418,10 @@ internal static partial class CaptureEngine
     private static extern int qc_update_discord_group([In] GameWindow[] windows, int count, IntPtr main);
     [DllImport(Dll)]
     private static extern int qc_get_discord_layout(out DiscordLayout layout);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int qc_plan_discord_layout(int width, int height, int allowWide, int mainWidth,
+        int mainSlot, int mask, [Out] DiscordTile[] tiles);
     [DllImport(Dll)] private static extern void qc_stop();
     [DllImport(Dll)] private static extern void qc_restart_video();
     [DllImport(Dll)] private static extern void qc_set_capture_window(ulong window, int width, int height, int videoKbps);

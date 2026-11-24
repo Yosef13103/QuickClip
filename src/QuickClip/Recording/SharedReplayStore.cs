@@ -49,8 +49,9 @@ internal sealed class SharedReplayStore
         bool published = false;
         bool MayPublish()
         {
+            bool authorized = stillAuthorized();
             token.ThrowIfCancellationRequested();
-            return stillAuthorized();
+            return authorized;
         }
 
         // Reclamation shares this lock. Keep the snapshot owned until either
@@ -74,8 +75,13 @@ internal sealed class SharedReplayStore
                         throw new InvalidDataException("Replay packet proof is unavailable.");
                     Directory.CreateDirectory(pool);
                     string final = Path.Combine(pool, $"source-{Guid.NewGuid():N}.mkv");
-                    _moveSource(mediaPath, final);
-                    mediaPath = final;
+                    lock (authorizationGate)
+                    {
+                        if (!MayPublish()) throw new IOException("The recording source changed before the replay could be saved.");
+                        _moveSource(mediaPath, final);
+                        mediaPath = final;
+                        if (!MayPublish()) throw new IOException("The recording source changed before the replay could be saved.");
+                    }
                     File.Move(stagedProof.Path, ProofPath(final));
                     movedProof = ProofPath(final);
                     var proof = MediaSource.Capture(movedProof);

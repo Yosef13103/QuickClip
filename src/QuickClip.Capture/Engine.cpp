@@ -942,7 +942,7 @@ namespace qc
                     if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant))
                         throw std::runtime_error(error);
                     if (!displaysCurrent()) throw std::runtime_error("Discord recording display changed");
-                    if (revision != s->companionRevision) continue;
+                    if (!frame->buf[0] || revision != s->companionRevision) continue;
                     submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
                     frame->pts=index;
                     if (revised || lastKey < 0 || index - lastKey >= s->fps)
@@ -1456,8 +1456,6 @@ namespace qc
             shared_->discordOptions.mainWidth = std::clamp(discord->mainWidth, DiscordMainWidthMinimum,
                 DiscordMainWidthMaximum);
             shared_->discordOptions.allowWide = discord->allowWide != 0;
-            if (discord->message && *discord->message)
-                shared_->discordOptions.message.assign(discord->message, wcsnlen_s(discord->message, 160));
             if (discord->imagePath && wcsnlen_s(discord->imagePath, 32768) < 32768)
                 shared_->discordOptions.imagePath = discord->imagePath;
         }
@@ -1501,8 +1499,8 @@ namespace qc
         if (shared_->companionMode)
         {
             MONITORINFOEXW mi{}; mi.cbSize=sizeof mi;
-            if (!GetMonitorInfoW(MonitorFromWindow(shared_->companionWindows.front().handle,
-                MONITOR_DEFAULTTONEAREST), &mi) || !FindMonitor(mi.szDevice, monitor))
+            const auto& first = shared_->companionWindows.front();
+            if (!DiscordDisplayCurrent(first) || !GetMonitorInfoW(first.monitor, &mi) || !FindMonitor(mi.szDevice, monitor))
             {
                 error="Companion GPU adapter unavailable.";
                 return false;
@@ -2076,7 +2074,7 @@ namespace qc
 
             // PTS uses the same offset as the muxer. Repeated composition is
             // implicit through the next transition, even at a retained-ring boundary.
-            constexpr const char* names[] = { "placeholder", "main", "popouts", "mixed" };
+            constexpr const char* names[] = { "placeholder", "main", "popouts", "mixed", "transition" };
             json << "{\"pts\":" << entry.packet->pts - originPts <<
                 ",\"revision\":" << status.sourceRevision <<
                 ",\"type\":\"" << names[static_cast<int>(layout->type)] << "\",\"crop\":";

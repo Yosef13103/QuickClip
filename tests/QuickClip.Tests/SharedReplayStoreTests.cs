@@ -9,6 +9,37 @@ public sealed class SharedReplayStoreTests
 {
     private readonly object _authorizationGate = new();
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Independent_snapshot_refuses_manifest_and_fallback_after_revocation_or_cancellation(bool cancel)
+    {
+        var root = Directory.CreateTempSubdirectory("qc-independent-revoke-");
+        try
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root.FullName, "Game")).FullName;
+            string staged = ClipNaming.ReserveStagingPath(folder, ".mkv");
+            File.WriteAllText(staged, "generated media");
+            File.WriteAllBytes(SharedReplayStore.ProofPath(staged), new byte[128]);
+            bool authorized = true;
+            using var cts = new CancellationTokenSource();
+            var store = new SharedReplayStore(root.FullName, new(Path.Combine(root.FullName, "index.sqlite3")), (from, to) =>
+            {
+                File.Move(from, to);
+                if (cancel) cts.Cancel();
+                else authorized = false;
+            });
+            void Publish() => store.PublishSnapshot(Receipt(staged, Guid.NewGuid(), 1_000_000, 8_000_000),
+                folder, "refused", () => authorized, _authorizationGate, cts.Token);
+
+            if (cancel) Assert.Throws<OperationCanceledException>(Publish);
+            else Assert.Throws<IOException>(Publish);
+            Assert.Empty(Directory.GetFiles(root.FullName, "*.qclip", SearchOption.AllDirectories));
+            Assert.Empty(Directory.GetFiles(root.FullName, "*.mkv", SearchOption.AllDirectories));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Fact]
     public void Two_overlapping_hotkey_saves_persist_only_uncovered_new_media()
     {

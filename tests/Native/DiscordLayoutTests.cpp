@@ -122,6 +122,10 @@ void Freshness()
     assert(!state.CanAccept(103, 102));
     assert(state.CanAccept(102, 102));
     state.Accept(102);
+    state.BeginResize(104);
+    assert(state.Drawable(104));
+    assert(!state.CanAccept(103, 104));
+    assert(state.CanAccept(104, 104));
     assert(!state.CanAccept(102, 103));
     assert(state.Drawable(102 + DiscordFrameLifetime - 1));
     assert(!state.Drawable(102 + DiscordFrameLifetime));
@@ -133,6 +137,14 @@ void Freshness()
     state.Accept(restored);
     assert(state.Drawable(restored));
 }
+
+void EmptyFrames()
+{
+    assert(PlanDiscordEmptyFrame(true, true) == DiscordEmptyFrame::Wait);
+    assert(PlanDiscordEmptyFrame(true, false) == DiscordEmptyFrame::Wait);
+    assert(PlanDiscordEmptyFrame(false, true) == DiscordEmptyFrame::Transition);
+    assert(PlanDiscordEmptyFrame(false, false) == DiscordEmptyFrame::Placeholder);
+}
 }
 
 int main()
@@ -143,5 +155,6 @@ int main()
     MainOnlyResizing();
     Bounds();
     Freshness();
-    std::cout << "6 Discord layout, source bounds and freshness fixtures passed\n";
+    EmptyFrames();
+    std::cout << "7 Discord layout, source bounds, freshness and transition fixtures passed\n";
 }

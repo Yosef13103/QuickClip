@@ -207,7 +207,12 @@ public partial class EditorView : UserControl
     }
 
     /// <summary>Gives keyboard focus to the editor so its shortcuts work.</summary>
-    public void FocusEditor() => Root.Focus();
+    public void FocusEditor()
+    {
+        if (!IsVisible || !IsEnabled) return;
+        FocusManager.SetFocusedElement(FocusManager.GetFocusScope(Root), Root);
+        Keyboard.Focus(Root);
+    }
 
     private void Back_Click(object sender, RoutedEventArgs e) => BackRequested?.Invoke();
 

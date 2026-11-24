@@ -427,6 +427,8 @@
                                   AutomationProperties.Name="Automatic game capture source" />
                     </StackPanel>
                     <TextBlock x:Name="CaptureTargetHint" Style="{StaticResource Hint}" Margin="0,6,0,4" TextWrapping="Wrap" />
+                    <Button x:Name="Windows10GameDisplayButton" Content="Use selected display for games" HorizontalAlignment="Left"
+                            Visibility="Collapsed" Click="Windows10GameDisplay_Click" />
                     <TextBlock x:Name="RecorderStatus" Margin="0,4,0,0" Style="{StaticResource Hint}" TextWrapping="Wrap" />
                     <Border x:Name="CapturePermissionCard" Background="{DynamicResource CardBrush}" CornerRadius="9" Padding="14" Margin="0,12,0,0">
                         <StackPanel>
@@ -493,7 +495,7 @@
 
                     <StackPanel x:Name="ReplayOverlapPanel" Visibility="Collapsed" IsEnabled="False" Margin="0,14,0,0">
                         <TextBlock Text="Overlapping clips" FontWeight="SemiBold" Margin="0,0,0,4" />
-                        <TextBlock Text="Replays save separately. Use Combine Overlapping Clips in Gallery to join compatible saves."
+                        <TextBlock Text="Replays save separately. Use Find overlapping clips in Gallery to join compatible saves."
                                    Style="{StaticResource Hint}" Margin="0,4,0,0" />
                         <TextBlock Text="Maximum combined clip length" TextWrapping="Wrap" Margin="0,8,0,4" />
                         <StackPanel Orientation="Horizontal">
@@ -960,6 +962,30 @@
                             <ComboBoxItem Content="16:9" Tag="16:9" />
                             <ComboBoxItem Content="Up to 21:9" Tag="21:9" />
                         </ComboBox>
+                        <TextBlock Text="Layout preview" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="DiscordLayoutScenario" SelectedIndex="1" SelectionChanged="DiscordPreview_Changed"
+                                  AutomationProperties.Name="Discord layout preview scenario">
+                            <ComboBoxItem Content="Main window only" />
+                            <ComboBoxItem Content="Main window and one pop-out" />
+                            <ComboBoxItem Content="Main window and three pop-outs" />
+                            <ComboBoxItem Content="Minimized main window and four pop-outs" />
+                        </ComboBox>
+                        <Viewbox Stretch="Uniform" MaxHeight="174" HorizontalAlignment="Center" Margin="0,6,0,0">
+                            <Canvas x:Name="DiscordLayoutCanvas" Background="Black" Width="1920" Height="1080" ClipToBounds="True">
+                                <Canvas x:Name="DiscordPreviewTiles" IsHitTestVisible="False" />
+                                <Thumb x:Name="DiscordPreviewDivider" Width="68" Cursor="SizeWE" Focusable="False"
+                                       DragDelta="DiscordPreviewDivider_DragDelta" ToolTip="Drag to resize the main window's share">
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Border Background="Transparent">
+                                                <Border Background="#9096FF" Width="16" CornerRadius="8" HorizontalAlignment="Center" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Canvas>
+                        </Viewbox>
+                        <TextBlock x:Name="DiscordCanvasPreviewSize" Style="{StaticResource Hint}" HorizontalAlignment="Center" />
                         <TextBlock Text="Main window width" Style="{StaticResource FieldLabel}" />
                         <DockPanel Margin="0,0,0,4">
                             <TextBlock x:Name="DiscordMainWidthValue" DockPanel.Dock="Right" MinWidth="36"
@@ -969,17 +995,14 @@
                                     AutomationProperties.Name="Main Discord window width percent" />
                         </DockPanel>
                         <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                   Text="Default 75%. This sets the main window's share of a mixed layout. Each window keeps its shape, with black bars where needed." />
+                                   Text="Drag the preview divider or use the slider and arrow keys. This sets the main window's share of a mixed layout (60–85%). Windows keep their shape. The encoder canvas is fixed until the next session." />
 
                         <TextBlock Text="When no eligible windows are available" Style="{StaticResource FieldLabel}" />
                         <ComboBox x:Name="DiscordPlaceholderModeCombo" SelectedValuePath="Tag" SelectionChanged="DiscordLayout_Changed"
                                   AutomationProperties.Name="Discord placeholder type">
-                            <ComboBoxItem Content="Status message" Tag="Message" />
+                            <ComboBoxItem Content="Discord is Minimized" Tag="Message" />
                             <ComboBoxItem Content="Custom image" Tag="CustomImage" />
                         </ComboBox>
-                        <TextBlock Text="Status message" Style="{StaticResource FieldLabel}" />
-                        <TextBox x:Name="DiscordPlaceholderMessageBox" TextChanged="DiscordLayoutEdited"
-                                 LostKeyboardFocus="DiscordLayout_Changed" AutomationProperties.Name="Discord placeholder message" />
                         <StackPanel x:Name="DiscordPlaceholderImageOptions" Visibility="Collapsed" Margin="0,6,0,0">
                             <WrapPanel>
                                 <Button x:Name="DiscordChooseImageButton" Content="Choose image…" Style="{StaticResource TextButton}"
@@ -988,18 +1011,26 @@
                                         Margin="8,0,0,0" Click="DiscordRemoveImage_Click" />
                             </WrapPanel>
                             <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                       Text="Local PNG or JPEG, or WebP with a Windows decoder. Up to 8 MiB and 4096 × 4096 pixels. The status message is used if the image is unavailable." />
+                                       Text="Choose a local PNG, JPEG, or WebP (with a Windows decoder), up to 8 MiB and 4096 × 4096 pixels. If the image is unavailable, the default graphic appears." />
                             <TextBlock x:Name="DiscordPlaceholderImageStatus" Style="{StaticResource Hint}" TextWrapping="Wrap"
                                        AutomationProperties.LiveSetting="Polite" />
                         </StackPanel>
                         <TextBlock Text="Placeholder preview" Style="{StaticResource FieldLabel}" />
-                        <Border Background="{DynamicResource ElevatedSurfaceBrush}" CornerRadius="7" Padding="10,8">
+                        <Border Background="Black" CornerRadius="7" Padding="8">
                             <Grid>
                                 <Image x:Name="DiscordPlaceholderPreviewImage" Visibility="Collapsed" MaxHeight="112"
                                        Stretch="Uniform" AutomationProperties.Name="Discord placeholder image preview" />
-                                <TextBlock x:Name="DiscordPlaceholderPreviewMessage" TextWrapping="Wrap"
-                                           TextTrimming="CharacterEllipsis" MaxHeight="112" MinHeight="30"
-                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <Viewbox x:Name="DiscordPlaceholderPreviewGraphic" MaxHeight="112" Stretch="Uniform">
+                                    <Grid Width="768" Height="256" Background="Black">
+                                        <Border Width="472" Height="126" Background="#1B1D2F" BorderBrush="#464970"
+                                                BorderThickness="1" CornerRadius="16" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                                        <Border Width="76" Height="6" Margin="0,96,0,0" Background="#9096FF" CornerRadius="3"
+                                                VerticalAlignment="Top" HorizontalAlignment="Center" />
+                                        <TextBlock x:Name="DiscordPlaceholderPreviewMessage" Foreground="#F2F3FF" FontSize="30"
+                                                   FontFamily="Segoe UI" FontWeight="SemiBold" Margin="0,106,0,0" Height="63"
+                                                   VerticalAlignment="Top" HorizontalAlignment="Center" Padding="0,13,0,0" />
+                                    </Grid>
+                                </Viewbox>
                             </Grid>
                         </Border>
                         <TextBlock x:Name="DiscordLayoutError" Foreground="{DynamicResource DangerBrush}"

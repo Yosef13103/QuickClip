@@ -65,6 +65,29 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     }
 
     [Fact]
+    public async Task Independent_snapshot_starts_at_the_first_keyframe_in_a_nonaligned_epoch()
+    {
+        string root = Directory.CreateDirectory(media.Out("independent-epoch")).FullName;
+        string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
+        var store = new SharedReplayStore(root, new(media.Out("independent-epoch.sqlite3")));
+        var (master, _) = await GenerateAsync("independent-epoch-master", audio: true);
+        const long switchUs = 2_013_000;
+        string staged = ClipNaming.ReserveStagingPath(directory, ".mkv");
+        var span = Snapshot(master, staged, switchUs, 5_023_000, switchUs: switchUs);
+        Assert.Equal(3_000_000, span.First);
+        var receipt = new ReplaySaveReceipt(staged, "Fixture", Guid.NewGuid(), 15, null, TimeSpan.Zero,
+            TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
+            DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
+        string visible = store.PublishSnapshot(receipt, directory, "After handoff", () => true, new object(), default);
+        var manifest = SharedReplayManifest.Read(visible);
+        Assert.Equal(17, manifest.Epoch);
+        Assert.Equal(span.First, manifest.FirstUs);
+        Assert.Equal(span.Last, manifest.LastUs);
+        string original = Assert.Single(manifest.VerifiedPaths(root));
+        Assert.Equal((await FrameHashesAsync(master))[90..151], await FrameHashesAsync(original));
+    }
+
+    [Fact]
     public async Task Gallery_combines_three_clips_with_exact_frames_and_PCM_and_Undo_restores_original_IDs()
     {
         var root = Directory.CreateDirectory(media.Out("union-gallery")).FullName;

@@ -440,9 +440,24 @@ public partial class SettingsView : UserControl
                     ? "This display is allowed for automatic game recording and manual recording."
                     : "Recording is blocked on this display. Other allowed displays keep their permission.";
             BackendCombo.IsEnabled = false;
-            GameCaptureSourcePanel.Visibility = _guideActive ? Visibility.Collapsed : Visibility.Visible;
+            bool gameWindowOptions = CaptureSourcePolicy.GameWindowOptionsAvailable;
+            bool hasConfirmedDisplay = settings.Windows10GameDisplayIdentity != null;
+            bool needsDisplayChoice = !hasConfirmedDisplay && settings.AutomaticGameCaptureSource != AutomaticGameCaptureSource.Automatic;
+            GameCaptureSourcePanel.Visibility = !_guideActive && gameWindowOptions ? Visibility.Visible : Visibility.Collapsed;
+            Windows10GameDisplayButton.Visibility = !_guideActive && !gameWindowOptions && (needsDisplayChoice || hasConfirmedDisplay)
+                ? Visibility.Visible : Visibility.Collapsed;
+            Windows10GameDisplayButton.Content = SelectedMonitor is { } monitor
+                ? new TextBlock { Text = $"Use {monitor.Label} for games", TextWrapping = TextWrapping.Wrap }
+                : "Use selected display for games";
+            Windows10GameDisplayButton.IsEnabled = identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity) &&
+                (needsDisplayChoice || !string.Equals(identity, settings.Windows10GameDisplayIdentity, StringComparison.OrdinalIgnoreCase));
             CaptureTargetHint.Text = _guideActive
                 ? "Games use allowed screens. Manual desktop recording starts only when you ask for it."
+                : !gameWindowOptions ? (needsDisplayChoice
+                    ? "Windows 10 game-window capture is deferred because Windows requires a visible capture border. Game recording is paused. Select an allowed display below, then confirm that QuickClip can record the entire display when a game is on it."
+                    : hasConfirmedDisplay
+                        ? "Windows 10 records the entire confirmed display when a game is on it. To use a different screen, select an allowed display below and confirm it here."
+                        : "Windows 10 records everything visible on the game's allowed display using Desktop Duplication. Windows requires a visible border for game-window capture.")
                 : settings.AutomaticGameCaptureSource switch
                 {
                     AutomaticGameCaptureSource.Automatic => "Records everything visible on the game's allowed display, including messages and notifications, using Desktop Duplication.",
@@ -497,6 +512,15 @@ public partial class SettingsView : UserControl
             if (IsVisible) ModalDialog.Show(Window.GetWindow(this), "Could not save the game capture source.", "Recording");
         }
         finally { GameCaptureSourceCombo.IsEnabled = true; }
+    }
+
+    private async void Windows10GameDisplay_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedMonitor?.CaptureIdentity is not { } identity) return;
+        Windows10GameDisplayButton.IsEnabled = false;
+        if (!await Recorder.Instance.SetGameCaptureSourceAsync(AutomaticGameCaptureSource.Automatic, identity) && IsVisible)
+            ModalDialog.Show(Window.GetWindow(this), "Select a connected display that allows recording and try again.", "Recording");
+        ShowGameWindowState();
     }
 
     // ---- microphones ---------------------------------------------------------------------------

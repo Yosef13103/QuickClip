@@ -6,6 +6,14 @@ internal readonly record struct GameCaptureStart(string? Error, string? Fallback
 
 internal static class CaptureSourcePolicy
 {
+    internal static bool GameWindowOptionsAvailable => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+
+    internal static bool AllowsGameDisplay(AppSettings settings, string identity, bool windowOptionsAvailable) =>
+        AllowsRecordingDisplay(settings, identity) && (windowOptionsAvailable ||
+            (settings.Windows10GameDisplayIdentity is { } confirmed
+                ? string.Equals(confirmed, identity, StringComparison.OrdinalIgnoreCase)
+                : settings.AutomaticGameCaptureSource == AutomaticGameCaptureSource.Automatic));
+
     internal static string? NextAuthorizedDisplay(IReadOnlyList<MonitorInfo> monitors, IReadOnlySet<string> authorized, string current)
     {
         var connected = monitors.Select(monitor => monitor.CaptureIdentity)

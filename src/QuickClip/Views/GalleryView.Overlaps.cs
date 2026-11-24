@@ -57,7 +57,7 @@ public partial class GalleryView
             if (_released) return;
             if (groups.Length == 0)
             {
-                ShowStatus("No overlapping clips with original packet proof were found.");
+                ShowStatus("No overlapping saves from the same recording source with verified packet proof. Save overlapping clips in one recording session and try again.");
                 return;
             }
             var dialog = new ReplayOverlapWindow(groups, _clips, AppSettings.Current.ReplayCombinationLimitSeconds)

@@ -944,10 +944,11 @@
         "hardware": "pending"
       },
       "evidence": [
-        ".quickclip-local/agent/evidence/waveb-aac-preroll/REPORT.md"
+        ".quickclip-local/agent/evidence/waveb-aac-preroll/REPORT.md",
+        ".quickclip-local/agent/owner-stabilization-20261124.md"
       ],
       "blocker": "Foundation review remains blocked on destructive Shell and Project path races. Manual combination does not call those operations.",
-      "next_action": "Review the manual Gallery flow and run owner-supervised capture, playback, and save-latency checks on the exact local candidate."
+      "next_action": "Review generated independent snapshots and Gallery union, then verify owner-supervised display grants, capture, playback, and save latency on the exact candidate."
     },
     {
       "id": "W2-B-AUTO",
@@ -962,12 +963,12 @@
       "acceptance": [
         "Generated A/V continuity; serialized saves and session boundary; viewer release and safe fallback; registry-free Windows Personal validation."
       ],
-      "status": "implemented",
+      "status": "blocked",
       "candidate": null,
-      "gates": { "local": "pass", "ci": "pending", "review": "pending", "hardware": "pending" },
-      "evidence": [".quickclip-local/agent/evidence/waveb-aac-preroll/REPORT.md"],
-      "blocker": "The separate destructive Shell and Project foundation review remains blocked.",
-      "next_action": "Review the audited fixes and exercise owner-supervised physical capture, preview, feedback, and save latency."
+      "gates": { "local": "blocked", "ci": "pending", "review": "pending", "hardware": "pending" },
+      "evidence": [".quickclip-local/agent/owner-stabilization-20261124.md"],
+      "blocker": "Owner deferred automatic consolidation after the 886c817 acceptance failure. Live saves now persist independent snapshots, and legacy modes remain readable.",
+      "next_action": "Keep automatic consolidation disabled pending separate owner authorization. Verify manual Gallery combination and independent save reliability."
     },
     {
       "id": "W2-E2",

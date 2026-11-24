@@ -17,7 +17,7 @@ internal static class DiscordPlaceholderImage
         Path.GetExtension(local).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp" ? local : null;
 
     // Resolve once per selection or session and reuse the frozen bitmap. A null
-    // result means the caller should display the configured status message.
+    // result means the caller should display the default minimized graphic.
     internal static BitmapSource? TryLoad(string? path)
     {
         if (LocalImagePath(path) is not { } local) return null;

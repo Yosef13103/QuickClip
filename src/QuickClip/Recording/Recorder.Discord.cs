@@ -68,7 +68,8 @@ internal sealed partial class Recorder
                 if (_observedGame != null || ManualDesktopRequested) return "Waiting for game or desktop recording";
                 if (_discordGate == 8) return "Discord capture blocked by recording display permissions";
                 if (_discordActive && CaptureEngine.GetDiscordLayout() is { } layout)
-                    return layout.DrawableCount == 0 ? "Recording Discord placeholder" :
+                    return layout.DrawableCount == 0 ? (layout.Placeholder != 0 ? "Recording Discord placeholder" :
+                        "Waiting for a Discord window frame") :
                         $"Recording {layout.DrawableCount} Discord window(s)" +
                         (AppSettings.Current.DiscordCloakedMirror && Environment.OSVersion.Version.Build < 20348
                             ? " (experimental cloaked mirror)" : "");
@@ -142,7 +143,7 @@ internal sealed partial class Recorder
         if (before != after) StateChanged?.Invoke(after);
     }
 
-    private void ReconcileDiscord(AppSettings settings, bool higherPriority)
+    private void ReconcileDiscord(AppSettings settings, bool higherPriority, bool submitProbe)
     {
         var mode = settings.DiscordCaptureMode;
         if (!settings.RecordingEnabled || !settings.DiscordCaptureEnabled ||
@@ -193,7 +194,7 @@ internal sealed partial class Recorder
             !_discordEvidence.Covers(_discordEvidence.VerifiedAt, completedAt))
             StopGraph();
 
-        if (_discordTask == null)
+        if (_discordTask == null && submitProbe)
         {
             _discordSubmittedAt = Stopwatch.GetTimestamp();
             bool callEvidence = mode == DiscordCaptureMode.DuringCalls;
@@ -202,6 +203,10 @@ internal sealed partial class Recorder
                 var sample = ActivityProbe.Read("Discord", callEvidence);
                 return (sample, Stopwatch.GetTimestamp());
             });
+            // Start with a recently completed observation and spend the grant on
+            // the real first frame, rather than waiting for the next recorder poll.
+            if (!_discordActive)
+                _ = _discordTask.ContinueWith(OnDiscordStartupProbeCompleted, TaskScheduler.Default);
         }
 
         // Source selection can revoke windows in an active session. Layout
@@ -306,6 +311,24 @@ internal sealed partial class Recorder
             identity => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity)) &&
         _discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay) &&
         _discordEvidence.MaySave(saveGrant, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
+
+    private void OnDiscordStartupProbeCompleted(Task<(ProbeResult Sample, long CompletedAt)> completed)
+    {
+        RecorderState before, after;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_discordTask, completed) || _poll == null) return;
+            before = State;
+            try { ReconcilePersonal(submitDiscordProbe: false); }
+            catch (Exception ex)
+            {
+                if (_discordActive) StopGraph();
+                Log.Essential(DiagnosticCategory.Capture, "Discord startup authorization check failed", ex);
+            }
+            after = State;
+        }
+        if (before != after) StateChanged?.Invoke(after);
+    }
 
     private static DiscordDisplayAuthorization.WindowDisplay? LocateDiscordDisplay(WindowOwner owner) =>
         Monitors.ForWindow(owner, out var monitor, includeHidden: true) is { } device ? new(device, monitor) : null;

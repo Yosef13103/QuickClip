@@ -7,14 +7,13 @@
 extern "C" {
 struct QcDiscordConfig {
     int mainWidth, allowWide;
-    const wchar_t* message;
     const wchar_t* imagePath;
     int64_t grantUntil; // Stopwatch/QPC ticks, valid until the first packet.
 };
 
 struct QcDiscordLayout {
     int64_t sequence, frameUs;
-    int sourceRevision, drawableMask, drawableCount, mainDrawable, wide, width, height;
+    int sourceRevision, drawableMask, drawableCount, mainDrawable, wide, width, height, placeholder;
 };
 }
 
@@ -47,7 +46,6 @@ struct DiscordFrameLayout {
 struct DiscordOptions {
     int mainWidth = DiscordMainWidthDefault;
     bool allowWide = true;
-    std::wstring message = L"Discord is minimized";
     std::wstring imagePath;
 };
 

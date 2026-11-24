@@ -65,7 +65,7 @@ public sealed class DiscordGroupPolicyTests
             .InitialCanvas(group, 0, _ => true, _ => (2280, 1080)));
         Assert.Equal(60, (options with { DiscordMainWindowWidthPercent = 3 }).MainWidth);
         Assert.Equal(85, (options with { DiscordMainWindowWidthPercent = 100 }).MainWidth);
-        Assert.Equal("Discord is minimized", options.Message);
+        Assert.Equal("Discord is Minimized", DiscordCompositionOptions.PlaceholderTitle);
         Assert.Null(options.ImagePath);
         var image = options with { DiscordPlaceholderMode = "CustomImage", DiscordPlaceholderImagePath = @"C:\fixture.png" };
         Assert.Equal(@"C:\fixture.png", image.ImagePath);

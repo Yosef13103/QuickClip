@@ -1,5 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -38,6 +41,7 @@ public partial class SettingsView
                 ?? DiscordModeCombo.Items[0];
             LoadDiscordLayoutControls(s);
             UpdateDiscordLayoutAvailability();
+            UpdateDiscordLayoutPreview();
             ShowDiscordPlaceholderPreview(null);
         }
         finally { _discordLoading = false; }
@@ -111,13 +115,13 @@ public partial class SettingsView
         DiscordMainWidthSlider.Value = settings.DiscordMainWindowWidthPercent;
         DiscordLayoutAspectCombo.SelectedValue = settings.DiscordMaxLayoutAspectRatio;
         DiscordPlaceholderModeCombo.SelectedValue = settings.DiscordPlaceholderMode;
-        DiscordPlaceholderMessageBox.Text = settings.DiscordPlaceholderText;
     }
 
     private void DiscordLayoutEdited(object sender, RoutedEventArgs e)
     {
         if (sender is Slider slider && DiscordMainWidthValue != null)
             DiscordMainWidthValue.Text = $"{slider.Value:0}%";
+        UpdateDiscordLayoutPreview();
         if (_discordLoading || _discordLayoutSaveTimer == null || !DiscordLayoutPanel.IsEnabled) return;
         _discordLayoutSaveTimer.Stop();
         _discordLayoutSaveTimer.Start();
@@ -125,8 +129,65 @@ public partial class SettingsView
 
     private void DiscordLayout_Changed(object sender, RoutedEventArgs e)
     {
+        UpdateDiscordLayoutPreview();
         if (_discordLoading || _discordLayoutSaveTimer == null || !DiscordLayoutPanel.IsEnabled) return;
         SaveDiscordLayoutOptions();
+    }
+
+    private void DiscordPreview_Changed(object sender, SelectionChangedEventArgs e) => UpdateDiscordLayoutPreview();
+
+    private void DiscordPreviewDivider_DragDelta(object sender, DragDeltaEventArgs e) =>
+        DiscordMainWidthSlider.Value = Math.Round(100 * Mouse.GetPosition(DiscordLayoutCanvas).X / DiscordLayoutCanvas.Width);
+
+    private void UpdateDiscordLayoutPreview()
+    {
+        if (DiscordPreviewTiles == null || DiscordMainWidthSlider == null || DiscordCanvasPreviewSize == null) return;
+        int scenario = DiscordLayoutScenario.SelectedIndex;
+        bool includeMain = DiscordMainWindowCheck.IsChecked == true;
+        bool main = includeMain && scenario != 3;
+        int popouts = DiscordPopoutsCheck.IsChecked == true ? scenario switch { 1 => 1, 2 => 3, 3 => 4, _ => 0 } : 0;
+        bool allowWide = DiscordLayoutAspectCombo.SelectedValue as string == AppSettings.DiscordDefaultLayoutAspectRatio;
+        const int height = 1080;
+        int width = allowWide && includeMain ? 2560 : 1920;
+        DiscordLayoutCanvas.Width = width;
+        DiscordLayoutCanvas.Height = height;
+        DiscordCanvasPreviewSize.Text = $"{width} × {height}";
+        DiscordPreviewTiles.Children.Clear();
+        DiscordPreviewDivider.Visibility = Visibility.Collapsed;
+
+        var tiles = new CaptureEngine.DiscordTile[DiscordGroupPolicy.MaxWindows];
+        int mask = (main ? 1 : 0) | (((1 << popouts) - 1) << 1);
+        int displayed = CaptureEngine.PlanDiscordPreview(width, height, allowWide, (int)DiscordMainWidthSlider.Value,
+            main ? 0 : -1, mask, tiles);
+        for (int i = 0; i < tiles.Length; i++)
+        {
+            if ((displayed & (1 << i)) == 0) continue;
+            var tile = tiles[i];
+            double tileWidth = tile.Right - tile.Left, tileHeight = tile.Bottom - tile.Top;
+            double aspect = i == 0 && scenario == 0 && allowWide ? 2560d / height : 16d / 9;
+            double fittedWidth = Math.Min(tileWidth, tileHeight * aspect);
+            double fittedHeight = fittedWidth / aspect;
+            var sample = new Border
+            {
+                Width = fittedWidth, Height = fittedHeight, BorderThickness = new Thickness(7),
+                BorderBrush = Brushes.Black, Background = i == 0 ? new SolidColorBrush(Color.FromRgb(43, 48, 89)) :
+                    new SolidColorBrush(Color.FromRgb(64, 69, 130)),
+                Child = new TextBlock { Text = i == 0 ? "Main window" : $"Pop-out {i}", Foreground = Brushes.White,
+                    FontSize = i == 0 ? 68 : 56, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            };
+            Canvas.SetLeft(sample, tile.Left + (tileWidth - fittedWidth) / 2);
+            Canvas.SetTop(sample, tile.Top + (tileHeight - fittedHeight) / 2);
+            DiscordPreviewTiles.Children.Add(sample);
+        }
+
+        if (main && popouts > 0 && (displayed & 1) != 0)
+        {
+            var tile = tiles[0];
+            Canvas.SetLeft(DiscordPreviewDivider, tile.Right - DiscordPreviewDivider.Width / 2);
+            Canvas.SetTop(DiscordPreviewDivider, tile.Top);
+            DiscordPreviewDivider.Height = tile.Bottom - tile.Top;
+            DiscordPreviewDivider.Visibility = Visibility.Visible;
+        }
     }
 
     private void SaveDiscordLayoutOptions()
@@ -138,27 +199,26 @@ public partial class SettingsView
         var settings = AppSettings.Current;
         var previous = CurrentOptions();
         (settings.DiscordIncludeMainWindow, settings.DiscordIncludePopouts, settings.DiscordMainWindowWidthPercent,
-            settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode, settings.DiscordPlaceholderText) =
+            settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode) =
             (DiscordMainWindowCheck.IsChecked == true, DiscordPopoutsCheck.IsChecked == true, (int)DiscordMainWidthSlider.Value,
-                aspect, mode, DiscordPlaceholderMessageBox.Text);
+                aspect, mode);
         if (previous == CurrentOptions()) return;
 
         if (TrySaveDiscordLayout(settings))
         {
             if (previous.Mode != mode) ReloadDiscordPlaceholderPreview();
-            else DiscordPlaceholderPreviewMessage.Text = settings.DiscordPlaceholderText;
             return;
         }
 
         (settings.DiscordIncludeMainWindow, settings.DiscordIncludePopouts, settings.DiscordMainWindowWidthPercent,
-            settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode, settings.DiscordPlaceholderText) = previous;
+            settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode) = previous;
         _discordLoading = true;
         try { LoadDiscordLayoutControls(settings); }
         finally { _discordLoading = false; }
 
-        (bool Main, bool Popouts, int Width, string Aspect, string Mode, string Text) CurrentOptions() =>
+        (bool Main, bool Popouts, int Width, string Aspect, string Mode) CurrentOptions() =>
             (settings.DiscordIncludeMainWindow, settings.DiscordIncludePopouts, settings.DiscordMainWindowWidthPercent,
-                settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode, settings.DiscordPlaceholderText);
+                settings.DiscordMaxLayoutAspectRatio, settings.DiscordPlaceholderMode);
     }
 
     private void DiscordChooseImage_Click(object sender, RoutedEventArgs e)
@@ -231,12 +291,12 @@ public partial class SettingsView
             path.Length != 0 && settings.DiscordCaptureEnabled && image == null ? "DangerBrush" : "SecondaryTextBrush");
         DiscordPlaceholderImageStatus.Text = path.Length == 0 ? "No image selected."
             : !settings.DiscordCaptureEnabled ? "Enable Discord capture to preview this image."
-            : image == null ? "Image unavailable. The status message will be used."
+            : image == null ? "Image unavailable. The default graphic will be used."
             : System.IO.Path.GetFileName(path);
         DiscordPlaceholderPreviewImage.Source = image;
         DiscordPlaceholderPreviewImage.Visibility = image == null ? Visibility.Collapsed : Visibility.Visible;
-        DiscordPlaceholderPreviewMessage.Text = settings.DiscordPlaceholderText;
-        DiscordPlaceholderPreviewMessage.Visibility = image == null ? Visibility.Visible : Visibility.Collapsed;
+        DiscordPlaceholderPreviewMessage.Text = DiscordCompositionOptions.PlaceholderTitle;
+        DiscordPlaceholderPreviewGraphic.Visibility = image == null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void DiscordOption_Click(object sender, RoutedEventArgs e) =>

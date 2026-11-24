@@ -76,6 +76,7 @@ struct Source {
     wc::Direct3D11CaptureFramePool pool{nullptr};
     wc::GraphicsCaptureSession session{nullptr};
     wg::SizeInt32 size{};
+    wg::SizeInt32 renderedSize{};
     ComPtr<ID3D11Texture2D> owned;
     ComPtr<ID3D11ShaderResourceView> view;
     Flags closed;
@@ -94,6 +95,7 @@ struct Source {
         item = nullptr;
         closed.reset();
         size = {};
+        renderedSize = {};
         view.Reset();
         owned.Reset();
         mirror.reset(); // WGC must close before the cloaked HWND is destroyed.
@@ -191,7 +193,7 @@ struct GroupCapture::Impl {
             catch (const winrt::hresult_error&) {}
         }
         if (!placeholder)
-            MakePlaceholderMessage(options.message);
+            MakePlaceholderGraphic();
         static const char shader[] = R"(
 Texture2D<float4> img : register(t0);
 SamplerState linearSampler : register(s0);
@@ -263,9 +265,9 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         placeholderHeight = h;
     }
 
-    void MakePlaceholderMessage(const std::wstring& message)
+    void MakePlaceholderGraphic()
     {
-        constexpr int w = 768, h = 160;
+        constexpr int w = 768, h = 256;
         struct TextSurface {
             HDC dc = CreateCompatibleDC(nullptr);
             HBITMAP bitmap = nullptr;
@@ -293,15 +295,18 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         SelectObject(text.dc, text.bitmap);
         SelectObject(text.dc, text.font);
         PatBlt(text.dc, 0, 0, w, h, BLACKNESS);
+        SetDCPenColor(text.dc, RGB(70, 73, 112));
+        SetDCBrushColor(text.dc, RGB(27, 29, 47));
+        SelectObject(text.dc, GetStockObject(DC_PEN));
+        SelectObject(text.dc, GetStockObject(DC_BRUSH));
+        RoundRect(text.dc, 148, 65, 620, 191, 32, 32);
+        SetDCPenColor(text.dc, RGB(144, 150, 255));
+        SetDCBrushColor(text.dc, RGB(144, 150, 255));
+        RoundRect(text.dc, 346, 96, 422, 102, 6, 6);
         SetBkMode(text.dc, TRANSPARENT);
-        SetTextColor(text.dc, RGB(240, 240, 240));
-        RECT bounds{24, 0, w - 24, h};
-        constexpr UINT flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS;
-        RECT measured = bounds;
-        const auto length = static_cast<int>(message.size());
-        DrawTextW(text.dc, message.c_str(), length, &measured, flags | DT_CALCRECT);
-        bounds.top = std::max(0L, (h - measured.bottom) / 2);
-        Verify(DrawTextW(text.dc, message.c_str(), length, &bounds, flags) > 0 &&
+        SetTextColor(text.dc, RGB(242, 243, 255));
+        RECT bounds{148, 106, 620, 169};
+        Verify(DrawTextW(text.dc, L"Discord is Minimized", -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE) > 0 &&
             GdiFlush(), "Discord placeholder text could not be rendered");
         UploadPlaceholder(pixels, w, h);
     }
@@ -386,9 +391,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             Verify(FitsBudget(size, budget), "Discord WGC source exceeds capture budget");
             if (size.Width != s.size.Width || size.Height != s.size.Height) {
                 incoming.Close();
-                s.frame.Invalidate(Qpc100ns());
-                s.view.Reset();
-                s.owned.Reset();
+                s.frame.BeginResize(Qpc100ns());
                 s.pool.Recreate(winrtDevice, wg::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, SourcePoolBuffers, size);
                 s.size = size;
                 return;
@@ -399,14 +402,19 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             D3D11_TEXTURE2D_DESC td{};
             texture->GetDesc(&td);
             if (td.Width < static_cast<UINT>(size.Width) || td.Height < static_cast<UINT>(size.Height)) continue;
-            if (!s.owned) {
+            if (!s.owned || s.renderedSize.Width != size.Width || s.renderedSize.Height != size.Height) {
                 D3D11_TEXTURE2D_DESC desc{};
                 desc.Width = size.Width; desc.Height = size.Height;
                 desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
                 desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                check_hresult(device->CreateTexture2D(&desc, nullptr, &s.owned));
-                check_hresult(device->CreateShaderResourceView(s.owned.Get(), nullptr, &s.view));
+                ComPtr<ID3D11Texture2D> replacement;
+                ComPtr<ID3D11ShaderResourceView> view;
+                check_hresult(device->CreateTexture2D(&desc, nullptr, &replacement));
+                check_hresult(device->CreateShaderResourceView(replacement.Get(), nullptr, &view));
+                s.owned = std::move(replacement);
+                s.view = std::move(view);
+                s.renderedSize = size;
             }
             D3D11_BOX box{0, 0, 0, static_cast<UINT>(size.Width), static_cast<UINT>(size.Height), 1};
             context->CopySubresourceRegion(s.owned.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
@@ -414,7 +422,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         }
     }
 
-    int ReadSources(int64_t now, int64_t startupGrant)
+    int ReadSources(int64_t now, int64_t startupGrant, bool& anyVisible)
     {
         int mask = 0;
         int64_t used = 0;
@@ -451,10 +459,10 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         // candidate just before planning the frame and discard newly hidden sources.
         const auto renderNow = Qpc100ns();
         for (size_t i = 0; i < sources.size(); ++i) {
-            if (!(mask & (1 << i))) continue;
             auto& source = *sources[i];
             if (!source.Valid() || !DiscordWindowDrawable(source.identity.handle)) source.Hide(renderNow);
-            if (!source.frame.Drawable(renderNow) || !source.view || source.closed->load())
+            else anyVisible = true;
+            if (!source.wasDrawable || !source.frame.Drawable(renderNow) || !source.view || source.closed->load())
                 mask &= ~(1 << i);
         }
         return mask;
@@ -484,7 +492,10 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
 
     void Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant)
     {
-        const int mask = ReadSources(Qpc100ns(), startupGrant);
+        bool anyVisible = false;
+        const int mask = ReadSources(Qpc100ns(), startupGrant, anyVisible);
+        const auto emptyFrame = PlanDiscordEmptyFrame(startupGrant != 0, anyVisible);
+        if (!mask && emptyFrame == DiscordEmptyFrame::Wait) return;
         const auto plan = PlanDiscordLayout(width, height, allowWide, mainWidth, mainSlot, mask);
         layout.status.drawableMask = plan.displayedMask;
         layout.status.drawableCount = plan.count;
@@ -492,7 +503,8 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         layout.status.wide = plan.wide;
         layout.status.width = width;
         layout.status.height = height;
-        layout.type = plan.type;
+        layout.status.placeholder = !mask && emptyFrame == DiscordEmptyFrame::Placeholder;
+        layout.type = !mask && emptyFrame == DiscordEmptyFrame::Transition ? DiscordLayoutType::Transition : plan.type;
         layout.crop = {static_cast<float>(plan.area.left), static_cast<float>(plan.area.top),
             static_cast<float>(plan.area.right - plan.area.left), static_cast<float>(plan.area.bottom - plan.area.top)};
         const float black[4] = {0, 0, 0, 1};
@@ -502,11 +514,11 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         context->VSSetShader(vertex.Get(), nullptr, 0);
         context->PSSetShader(pixel.Get(), nullptr, 0);
         context->PSSetSamplers(0, 1, sampler.GetAddressOf());
-        if (!plan.displayedMask) Draw(FitDiscordSource(plan.area, placeholderWidth, placeholderHeight), placeholder.Get());
+        if (layout.status.placeholder) Draw(FitDiscordSource(plan.area, placeholderWidth, placeholderHeight), placeholder.Get());
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = *sources[i];
             auto& slot = layout.slots[i];
-            slot = {source.slotId, source.size.Width, source.size.Height, static_cast<int>(i) == mainSlot,
+            slot = {source.slotId, source.renderedSize.Width, source.renderedSize.Height, static_cast<int>(i) == mainSlot,
                 (mask & (1 << i)) != 0, (plan.displayedMask & (1 << i)) != 0};
             if (slot.displayed) {
                 slot.tile = plan.tiles[i];

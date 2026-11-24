@@ -443,6 +443,16 @@ extern "C"
         return layout && g_engine && g_engine->GetDiscordLayout(*layout) ? 1 : 0;
     }
 
+    __declspec(dllexport) int qc_plan_discord_layout(int width, int height, int allowWide, int mainWidth,
+        int mainSlot, int mask, qc::DiscordRect* tiles)
+    {
+        if (!tiles || width < 64 || height < 64 || width > qc::DiscordMaxDimension || height > qc::DiscordMaxDimension ||
+            mainSlot < -1 || mainSlot >= qc::DiscordMaxSources) return 0;
+        const auto plan = qc::PlanDiscordLayout(width, height, allowWide != 0, mainWidth, mainSlot, mask);
+        std::copy(plan.tiles.begin(), plan.tiles.end(), tiles);
+        return plan.displayedMask;
+    }
+
     __declspec(dllexport) int qc_start_with_display(const QcConfig* config, const QcEndpointTrack* endpoints, int count,
         const QcVideoOptions* video, const wchar_t* displayIdentity, wchar_t* error, int errorLength)
     {

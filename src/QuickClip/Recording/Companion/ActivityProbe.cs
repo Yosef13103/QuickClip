@@ -39,9 +39,11 @@ internal static class ActivityProbe
     internal static (int Width, int Height)? DrawableDimensions(WindowOwner owner, bool mirror)
     {
         if (!IsDrawable(owner)) return null;
-        bool read = mirror ? GetWindowRect(owner.Handle, out var bounds) :
-            DwmGetWindowAttribute(owner.Handle, 9, out bounds, Marshal.SizeOf<WindowBounds>()) == 0;
-        return read && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top && IsDrawable(owner)
+        WindowBounds bounds = default;
+        if ((mirror || DwmGetWindowAttribute(owner.Handle, 9, out bounds, Marshal.SizeOf<WindowBounds>()) != 0 ||
+                bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) && !GetWindowRect(owner.Handle, out bounds))
+            return null;
+        return bounds.Right > bounds.Left && bounds.Bottom > bounds.Top && IsDrawable(owner)
             ? (bounds.Right - bounds.Left, bounds.Bottom - bounds.Top) : null;
     }
 

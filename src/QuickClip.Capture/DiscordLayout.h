@@ -38,7 +38,15 @@ struct DiscordViewport {
         return x == other.x && y == other.y && width == other.width && height == other.height;
     }
 };
-enum class DiscordLayoutType { Placeholder, Main, Popouts, Mixed };
+enum class DiscordLayoutType { Placeholder, Main, Popouts, Mixed, Transition };
+enum class DiscordEmptyFrame { Wait, Transition, Placeholder };
+
+inline constexpr DiscordEmptyFrame PlanDiscordEmptyFrame(bool starting, bool anyVisible)
+{
+    return starting ? DiscordEmptyFrame::Wait :
+        anyVisible ? DiscordEmptyFrame::Transition : DiscordEmptyFrame::Placeholder;
+}
+
 struct DiscordLayout {
     std::array<DiscordRect, DiscordMaxSources> tiles{};
     int count = 0;
@@ -120,6 +128,7 @@ inline DiscordViewport FitDiscordSource(DiscordRect tile, int sourceWidth, int s
 class DiscordFrameState {
 public:
     void Invalidate(int64_t now) { freshAfter_ = now; latest_ = 0; }
+    void BeginResize(int64_t now) { freshAfter_ = now; }
     bool CanAccept(int64_t timestamp, int64_t now) const
     {
         return timestamp > latest_ && timestamp >= freshAfter_ && timestamp <= now &&
