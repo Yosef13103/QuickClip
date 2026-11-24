@@ -44,6 +44,7 @@ public sealed class CaptureEngineTests(MediaFixture media, Xunit.Abstractions.IT
     public void Only_specific_item_acquisition_refusals_allow_fallback(int hr, bool refused)
     {
         Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
         Assert.Equal(refused, CaptureEngine.TestWindowItemRefusal(hr));
     }
 
