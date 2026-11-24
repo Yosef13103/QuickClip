@@ -94,6 +94,14 @@ public sealed class ReplayRuntimeTests
         Assert.Equal(1, qc_test_stopped_replay_ownership());
     }
 
+    [Fact]
+    public void Audio_pushed_without_video_stays_bounded_by_the_replay_window()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Assert.Equal(1, qc_test_audio_only_ring_bound());
+    }
+
     private static void AssertMemory(CaptureEngine.ReplayMemoryStats memory, int frames, int seconds)
     {
         Assert.Equal(100L * frames, memory.VideoPayloadBytes);
@@ -261,4 +269,7 @@ public sealed class ReplayRuntimeTests
 
     [DllImport("QuickClipCapture.dll")]
     private static extern int qc_test_stopped_replay_ownership();
+
+    [DllImport("QuickClipCapture.dll")]
+    private static extern int qc_test_audio_only_ring_bound();
 }

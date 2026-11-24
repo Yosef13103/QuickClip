@@ -688,6 +688,22 @@ extern "C"
         return ok;
     }
 
+    // Audio with no video reference must still be evicted: 1 s window, 100 s of 10 ms packets.
+    __declspec(dllexport) int qc_test_audio_only_ring_bound()
+    {
+        qc::PacketRing ring(1'000'000);
+        for (int64_t i = 0; i < 10'000; ++i)
+        {
+            auto* packet = av_packet_alloc();
+            if (!packet) return 0;
+            if (av_new_packet(packet, 1) < 0) { av_packet_free(&packet); return 0; }
+            ring.Push(packet, 1, i * 10'000, true);
+        }
+        QcReplayMemoryStats memory{};
+        // Window plus the 2 s keyframe slack is at most ~301 packets.
+        return ring.TryMemoryStats(memory) && memory.audioPackets > 0 && memory.audioPackets <= 305;
+    }
+
     __declspec(dllexport) int qc_test_stopped_replay_ownership()
     {
         return qc::Engine::TestStoppedReplayOwnership();

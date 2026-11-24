@@ -147,6 +147,7 @@ namespace qc
         int64_t bytes_ = 0;
         int64_t windowUs_;
         int64_t newestVideoUs_ = -1;
+        int64_t newestAudioUs_ = -1;
         int64_t sequence_ = 0; // keep increasing even when incompatible video clears the ring
     };
 

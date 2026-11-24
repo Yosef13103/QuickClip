@@ -40,8 +40,11 @@ namespace qc
         entries_.push_back({ packet, stream, timeUs, key, stream == 0 ? ++sequence_ : 0, source });
         bytes_ += packet->size;
         if (stream == 0) newestVideoUs_ = std::max(newestVideoUs_, timeUs);
+        else newestAudioUs_ = std::max(newestAudioUs_, timeUs);
         // Keep a little more than the window so a keyframe at or before its start is always there.
-        int64_t cutoff = newestVideoUs_ - windowUs_ - 2000000;
+        // Without video (not started yet or invalidated) audio alone must still stay bounded.
+        const int64_t reference = newestVideoUs_ >= 0 ? newestVideoUs_ : newestAudioUs_;
+        int64_t cutoff = reference - windowUs_ - 2000000;
         while (!entries_.empty() && entries_.front().timeUs < cutoff)
         {
             bytes_ -= entries_.front().packet->size;
@@ -95,7 +98,15 @@ namespace qc
         for (const auto& e : entries_)
             if (e.timeUs >= start && e.timeUs <= toUs)
             {
-                result.push_back({ av_packet_clone(e.packet), e.stream, e.timeUs, e.key, e.sequence, e.source });
+                AVPacket* clone = av_packet_clone(e.packet);
+                if (!clone)
+                {
+                    // A partial snapshot would silently drop media; release it and report nothing retained.
+                    for (auto& copied : result) av_packet_free(&copied.packet);
+                    result.clear();
+                    return result;
+                }
+                result.push_back({ clone, e.stream, e.timeUs, e.key, e.sequence, e.source });
                 if (!span || e.stream != 0) continue;
                 if (e.timeUs == start && e.key && !span->firstSource) span->firstSource = e.source;
                 if (e.timeUs >= span->lastUs)
@@ -157,6 +168,7 @@ namespace qc
         entries_.clear();
         bytes_ = 0;
         newestVideoUs_ = -1;
+        newestAudioUs_ = -1;
     }
 
     // ---------------------------------------------------------------------------------------------
