@@ -421,7 +421,13 @@
                         <ComboBoxItem x:Name="GameSourceItem" Content="Automatic - Game First" />
                         <ComboBoxItem x:Name="DisplaySourceItem" Content="Selected monitor" />
                     </ComboBox>
+                    <StackPanel x:Name="GameCaptureSourcePanel" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="Automatic game capture source" Margin="0,0,0,4" />
+                        <ComboBox x:Name="GameCaptureSourceCombo" SelectionChanged="GameCaptureSource_Changed"
+                                  AutomationProperties.Name="Automatic game capture source" />
+                    </StackPanel>
                     <TextBlock x:Name="CaptureTargetHint" Style="{StaticResource Hint}" Margin="0,6,0,4" TextWrapping="Wrap" />
+                    <TextBlock x:Name="RecorderStatus" Margin="0,4,0,0" Style="{StaticResource Hint}" TextWrapping="Wrap" />
                     <Border x:Name="CapturePermissionCard" Background="{DynamicResource CardBrush}" CornerRadius="9" Padding="14" Margin="0,12,0,0">
                         <StackPanel>
                             <!-- One monitor layout serves guided setup and ordinary Personal settings. -->
@@ -699,7 +705,6 @@
 
                     </StackPanel>
                     <CheckBox Style="{StaticResource SwitchCheckBox}" x:Name="CursorCheck" Content="Show the mouse pointer" Margin="160,12,0,0" Checked="Changed" Unchecked="Changed" />
-                    <TextBlock x:Name="RecorderStatus" Margin="0,12,0,0" Style="{StaticResource Hint}" />
                     <TextBlock x:Name="BasicQualityHint" Style="{StaticResource Hint}" TextWrapping="Wrap" Visibility="Collapsed" />
                     <StackPanel x:Name="EncoderTuningAdvanced">
                     <DockPanel VerticalAlignment="Center" Margin="0,0,4,4"><Button DockPanel.Dock="Left" x:Name="ResetNvencOverride" Content="&#xE72C;" Tag="Nvenc" Click="ResetGameField_Click" Style="{StaticResource IconButton}" Margin="0,0,4,0" Visibility="Collapsed" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=(AutomationProperties.Name)}" AutomationProperties.Name="Reset NVENC performance preset override" /><TextBlock x:Name="NvencLabel" Text="NVENC performance preset" TextWrapping="Wrap" VerticalAlignment="Center" /></DockPanel>

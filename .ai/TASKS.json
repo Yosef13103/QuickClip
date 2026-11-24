@@ -907,6 +907,33 @@
       ],
       "blocker": "Development owner live-save/profile acceptance, B schema reconciliation, CI/review and physical publication/recovery remain pending.",
       "next_action": "Owner tests consolidated development with copied production preferences. Validate live recording metadata and profile transitions; reconcile B in isolated migration/recovery candidate before physical routing/moves. UI polish and capture research remain separate gates."
+    },
+    {
+      "id": "W2-WGC",
+      "title": "Explicit game window capture scope",
+      "kind": "implementation",
+      "depends_on": [],
+      "read": ["PRODUCT capture and platform", "QUALITY Q1–Q5", "docs/development.md", "docs/local-workspace.md"],
+      "scope": [
+        "Keep granted-display Desktop Duplication as the default. Add fixed HWND WGC and an explicit fallback to the same authorized display after a verified WGC startup refusal."
+      ],
+      "acceptance": [
+        "A failed or invalid window cannot widen capture scope. Source loss invalidates the replay buffer. HUD, settings, and replay receipts describe the actual video source."
+      ],
+      "status": "implemented",
+      "candidate": "Exact local commit in branch-local verification evidence",
+      "gates": {
+        "local": "pass",
+        "ci": "not_applicable",
+        "review": "pending",
+        "hardware": "pending"
+      },
+      "evidence": [
+        "Strict Personal Release build passed. Focused serial tests passed 150 with 14 opt-in skips. The applicable full serial suite passed 1093 with 25 opt-in skips and one registry-writing fixture excluded.",
+        ".quickclip-local/agent/evidence/W2-WGC/VERIFICATION.md"
+      ],
+      "blocker": null,
+      "next_action": "Supervise WGC capture, window-loss transitions, authorized display fallback, and the live HUD on Windows 10 and Windows 11 before hardware acceptance."
     }
   ]
 }

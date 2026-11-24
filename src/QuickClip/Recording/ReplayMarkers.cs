@@ -19,13 +19,15 @@ public sealed record ReplaySaveReceipt(string Path, string Game, Guid SessionId,
     long FirstSourceId, long LastSourceId, DateTimeOffset? CapturedAt, IReadOnlyList<SavedReplayMarker> Markers)
 {
     public ReplayDesktopSource? DesktopSource { get; init; }
+    public bool GameWindowSource { get; init; }
     public string? GameContext { get; init; }
     public string? GameContextId { get; init; }
-    public string SourceDescription => DescribeSource(DesktopSource, SpansCaptureEpochs);
+    public string SourceDescription => DescribeSource(DesktopSource, SpansCaptureEpochs, GameWindowSource);
 
-    internal static string DescribeSource(ReplayDesktopSource? desktop, bool spansEpochs) =>
+    internal static string DescribeSource(ReplayDesktopSource? desktop, bool spansEpochs, bool gameWindow = false) =>
         desktop != null ? desktop.Backend == ReplayCaptureBackend.DesktopDuplication
             ? "Entire display (Desktop Duplication)" : "Entire display (Windows Graphics Capture)"
+        : gameWindow ? "Game window (Windows Graphics Capture)"
         : spansEpochs ? "Mixed or unverified sources" : "Unverified source";
     public ReplayVideoOutput? VideoOutput { get; init; }
     public bool SpansCaptureEpochs => FirstSourceId != LastSourceId;

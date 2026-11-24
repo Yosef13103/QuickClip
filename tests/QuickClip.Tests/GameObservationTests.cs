@@ -292,17 +292,16 @@ public sealed class GameObservationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Unverified_game_backend_never_switches_to_the_display(bool borderApi)
+    [InlineData((int)AutomaticGameCaptureSource.Automatic)]
+    [InlineData((int)AutomaticGameCaptureSource.GameWindowOnly)]
+    [InlineData((int)AutomaticGameCaptureSource.AllowDisplayFallback)]
+    public void Ineligible_game_never_starts_automatic_capture(int source)
     {
         var denied = GameDetector.Observe(Original, Renderer, new(CatalogMatchKind.Ignored, Entry), false, Known);
-        var automatic = CaptureSourcePolicy.ResolvePersonal(true, CaptureEngine.MonitorBackend.DesktopDuplication, null, denied, borderApi);
-        Assert.False(automatic.Allowed);
-        Assert.Contains("ineligible", automatic.Error);
-        var explicitDisplay = CaptureSourcePolicy.ResolvePersonal(false, CaptureEngine.MonitorBackend.DesktopDuplication, null, denied, borderApi);
-        Assert.True(explicitDisplay.Allowed);
-        Assert.Equal(CaptureEngine.MonitorBackend.MonitorOnlyDuplication, explicitDisplay.Backend);
+        var result = CaptureSourcePolicy.StartGame((AutomaticGameCaptureSource)source,
+            () => denied.VerifiedTarget == null ? "Game is ineligible" : null,
+            _ => throw new InvalidOperationException("An ineligible game reached native startup."));
+        Assert.Equal("Game is ineligible", result.Error);
     }
 
     [Fact]

@@ -29,8 +29,12 @@ public sealed class RecordingLifecycleTests
     public void Status_describes_verified_game_and_entire_display_scope_without_claiming_window_isolation()
     {
         string display = @"\\.\DISPLAY2";
-        Assert.Equal("Game: Terraria · Entire display Display 2",
+        Assert.Equal("Game: Terraria · Entire display Display 2 · Desktop Duplication",
             Recorder.CaptureStatusLabel(RecordingMode.GameTriggered, "Terraria", display, "Desktop"));
+        Assert.Equal("Game: Terraria · Game window only · Windows Graphics Capture (Windows border)",
+            Recorder.CaptureStatusLabel(RecordingMode.GameTriggered, "Terraria", display, "Desktop", gameWindow: true));
+        Assert.Equal("Game: Terraria · Entire display Display 2 · Desktop Duplication fallback. WGC unavailable",
+            Recorder.CaptureStatusLabel(RecordingMode.GameTriggered, "Terraria", display, "Desktop", gameFallback: "WGC unavailable"));
         Assert.Equal("Desktop recording · Display 2",
             Recorder.CaptureStatusLabel(RecordingMode.ManualDesktop, null, display, "Desktop"));
         Assert.Equal("Desktop recording · M34WQ",

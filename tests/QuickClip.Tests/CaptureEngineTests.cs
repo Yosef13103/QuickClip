@@ -21,6 +21,18 @@ public sealed class CaptureEngineTests(MediaFixture media, Xunit.Abstractions.IT
         Assert.True(CaptureEngine.TestAuthorizedVideoInvalidation(stall: false));
     }
 
+    [Theory]
+    [InlineData((int)CaptureEngine.MonitorBackend.GameWindowGraphics, true)]
+    [InlineData((int)CaptureEngine.MonitorBackend.GameWindowGraphics, false)]
+    [InlineData((int)CaptureEngine.MonitorBackend.GameDisplayFallback, true)]
+    [InlineData((int)CaptureEngine.MonitorBackend.GameDisplayFallback, false)]
+    public void Authorized_game_backends_clear_synthetic_video_and_audio_on_loss(int backend, bool stall)
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        Assert.True(CaptureEngine.TestGameVideoInvalidation((CaptureEngine.MonitorBackend)backend, stall));
+    }
+
     [Fact]
     public void Display_dimensions_use_physical_source_modes_and_report_all_apis()
     {
@@ -34,20 +46,29 @@ public sealed class CaptureEngineTests(MediaFixture media, Xunit.Abstractions.IT
     }
 
     [Fact]
-    public void Game_source_requires_a_verified_window_and_authorized_DDA()
+    public void Game_source_requires_a_verified_window_and_fixed_authorized_backend()
     {
         if (Environment.GetEnvironmentVariable("QUICKCLIP_CI") == "1") Assert.True(CaptureEngine.IsAvailable);
         if (!CaptureEngine.IsAvailable) return;
         CaptureEngine.Initialize();
         var owner = new WindowOwner(IntPtr.Zero, 10, 20, 30);
-        string? Start(WindowOwner game, CaptureEngine.MonitorBackend backend) =>
-            CaptureEngine.Start("fixture-display", "", 30, 0, 0, "libx264", 2000,
+        CaptureEngine.StartResult Start(WindowOwner? game, CaptureEngine.MonitorBackend backend, string? identity = "fixture-identity") =>
+            CaptureEngine.StartWithStatus("fixture-display", "", 30, 320, 240, "libx264", 2000,
                 RecordingPresets.AudioKbps, 10, false, false, false, [], false, [],
-                new() { Backend = backend }, "fixture-identity", game);
-        Assert.Equal("Authorized display capture requires a named display and Desktop Duplication.",
-            Start(owner, CaptureEngine.MonitorBackend.MonitorOnlyGraphics));
-        Assert.Equal("The game window and its authorized display could not be verified.",
-            Start(owner, CaptureEngine.MonitorBackend.MonitorOnlyDuplication));
+                new() { Backend = backend }, identity, game, null);
+        Assert.Equal("Authorized capture requires a named physical display and a fixed source.",
+            Start(owner, CaptureEngine.MonitorBackend.MonitorOnlyGraphics).Error);
+        foreach (var backend in new[] { CaptureEngine.MonitorBackend.MonitorOnlyDuplication,
+            CaptureEngine.MonitorBackend.GameWindowGraphics, CaptureEngine.MonitorBackend.GameDisplayFallback })
+        {
+            Assert.Equal(new CaptureEngine.StartResult("The game window and its authorized display could not be verified."), Start(owner, backend));
+        }
+        foreach (var backend in new[] { CaptureEngine.MonitorBackend.GameWindowGraphics, CaptureEngine.MonitorBackend.GameDisplayFallback })
+        {
+            Assert.False(Start(null, backend).WindowUnavailable);
+            Assert.NotNull(Start(null, backend).Error);
+            Assert.NotNull(Start(owner with { Handle = new IntPtr(1) }, backend, identity: null).Error);
+        }
     }
 
     [OptInFact("QUICKCLIP_TEST_CAPTURE")]

@@ -55,6 +55,7 @@ internal sealed class AppSettings
     public RecordingQuality RecordQuality { get; set; } = RecordingQuality.High;
     public string RecordEncoder { get; set; } = "";             // empty = newest GPU codec available
     public CaptureEngine.MonitorBackend CaptureBackend { get; set; }
+    public AutomaticGameCaptureSource AutomaticGameCaptureSource { get; set; }
     public CaptureEngine.NvencSpeed NvencPreset { get; set; } = AppProfile.IsPersonal
         ? CaptureEngine.NvencSpeed.FastestP2 : CaptureEngine.NvencSpeed.BalancedP4;
     public bool RecordingDiagnostics { get; set; }

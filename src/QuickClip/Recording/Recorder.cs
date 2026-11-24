@@ -17,7 +17,8 @@ public sealed record RecorderState(bool Running, string? Error, string Summary, 
     internal long? ReadyEpoch { get; init; }
 }
 
-internal sealed record ReadyCapture(long Epoch, RecordingMode Mode, string Device, string Summary, long StartedAt, string[] Microphones);
+internal sealed record ReadyCapture(long Epoch, RecordingMode Mode, string Device, string Summary, long StartedAt, string[] Microphones,
+    string? SourceLabel = null);
 
 /// <summary>Instant-replay service: keeps the capture engine running per the settings and saves clips on demand.</summary>
 internal sealed partial class Recorder
@@ -65,6 +66,9 @@ internal sealed partial class Recorder
     private GameWindowTarget? _captureTarget;
     private string _monitorTarget = "";
     private ReplayDesktopSource? _desktopSource;
+    private bool _gameWindowSource;
+    private string? _gameFallbackReason;
+    private string? _gameWindowLoss;
     private (int Width, int Height) _captureWindowSize;
 
     public bool IsRunning { get; private set; }
@@ -92,12 +96,17 @@ internal sealed partial class Recorder
         }
     }
 
-    /// <summary>The active source and its actual capture scope, not merely the native DDA label.</summary>
-    internal static string CaptureStatusLabel(RecordingMode mode, string? game, string? display, string fallback) =>
+    /// <summary>The active source and its actual capture scope.</summary>
+    internal static string CaptureStatusLabel(RecordingMode mode, string? game, string? display, string fallback,
+        bool gameWindow = false, string? gameFallback = null) =>
         mode switch
         {
+            RecordingMode.GameTriggered when gameWindow =>
+                $"Game: {game} · Game window only · Windows Graphics Capture (Windows border)",
+            RecordingMode.GameTriggered when gameFallback != null =>
+                $"Game: {game} · Entire display {DisplayLabel(display)} · Desktop Duplication fallback. {gameFallback}",
             RecordingMode.GameTriggered when !string.IsNullOrWhiteSpace(game) =>
-                $"Game: {game} · Entire display {DisplayLabel(display)}",
+                $"Game: {game} · Entire display {DisplayLabel(display)} · Desktop Duplication",
             RecordingMode.Companion => "Discord: authorized windows only",
             RecordingMode.ManualDesktop => $"Desktop recording · {DisplayLabel(display)}",
             _ => fallback,
@@ -128,7 +137,7 @@ internal sealed partial class Recorder
             ? AppProfile.IsPersonal
                 ? CaptureStatusLabel(_discordActive ? RecordingMode.Companion : _lifecycle.Mode,
                     _sessionGame, _sessionDisplay,
-                    $"{_summary} · {_captureTarget?.Game ?? _monitorTarget}")
+                    $"{_summary} · {_captureTarget?.Game ?? _monitorTarget}", _gameWindowSource, _gameFallbackReason)
                 : $"{_summary} · {_captureTarget?.Game ?? _monitorTarget}"
             : _summary, _chatApps, _musicApps)
     {
@@ -198,6 +207,32 @@ internal sealed partial class Recorder
             }
         }
         StateChanged?.Invoke(State);
+    });
+
+    internal Task<bool> SetGameCaptureSourceAsync(AutomaticGameCaptureSource source) => Task.Run(() =>
+    {
+        lock (_gate)
+        {
+            var settings = AppSettings.Current;
+            var previous = settings.AutomaticGameCaptureSource;
+            if (previous == source) return true;
+            settings.AutomaticGameCaptureSource = source;
+            if (!settings.TrySave())
+            {
+                settings.AutomaticGameCaptureSource = previous;
+                return false;
+            }
+            _gameWindowLoss = null;
+            if (_lifecycle.Mode is RecordingMode.GameTriggered or RecordingMode.Recovering or RecordingMode.Unavailable &&
+                _manualDisplay == null)
+            {
+                _lifecycle.Reset(forgetGame: false);
+                ReconcilePersonal();
+            }
+            else if (_lifecycle.Mode == RecordingMode.Armed) Error = null;
+        }
+        StateChanged?.Invoke(State);
+        return true;
     });
 
     // A saved profile edit may restart only the current authorized game graph.
@@ -355,6 +390,7 @@ internal sealed partial class Recorder
         {
             _observedGame = null;
             _gameHandoff.Reset();
+            _gameWindowLoss = null;
         }
 
         // An exclusion revokes the current manual grant and any remembered cycle target.
@@ -368,23 +404,39 @@ internal sealed partial class Recorder
         bool higherPriority = _manualDisplay != null || _observedGame != null;
         if (_discordActive && (higherPriority || !s.DiscordCaptureEnabled))
             StopGraph();
-        if (IsRunning && CaptureEngine.VideoSourceLost())
+        var loss = IsRunning ? CaptureEngine.VideoSourceLoss() : CaptureEngine.VideoLoss.None;
+        if (loss != CaptureEngine.VideoLoss.None)
         {
             Log.Essential(DiagnosticCategory.Capture, "Active capture source was lost");
             if (_discordActive) { ScheduleDiscordRetry(); StopGraph(); }
-            else _lifecycle.FailActive("The display capture was interrupted. QuickClip will retry.");
+            else
+            {
+                if (_gameWindowSource || _gameFallbackReason != null)
+                    _gameWindowLoss = loss switch
+                    {
+                        CaptureEngine.VideoLoss.WindowChanged => "The game window closed, moved, or changed.",
+                        CaptureEngine.VideoLoss.WindowMinimized => "The game window is minimized.",
+                        CaptureEngine.VideoLoss.WindowOccluded => "The game window is covered by another window.",
+                        CaptureEngine.VideoLoss.WindowHidden => "The game window is hidden or has no visible content.",
+                        _ => _gameWindowSource ? "Windows Graphics Capture stopped delivering game-window video."
+                            : "Display fallback stopped delivering video.",
+                    };
+                _lifecycle.FailActive(_gameWindowLoss ?? "The display capture was interrupted. QuickClip will retry.");
+            }
         }
         else if (IsRunning && Environment.TickCount64 - _captureStartedAt >= 15_000 && CaptureEngine.HasVideoOutput())
             _lifecycle.MarkHealthy();
         _lifecycle.Reconcile(s.RecordingEnabled, _manualDisplay, _observedGame,
             s.RecordingEnabled && (_observedGame != null || _manualDisplay != null) ? Displays() : [],
             Monitors.ForWindow, AllowsDisplay);
-        Error = _lifecycle.Error;
+        Error = _lifecycle.Error ?? (_lifecycle.Mode == RecordingMode.Armed ? _gameWindowLoss : null);
         ReconcileDiscord(s, higherPriority || _lifecycle.Mode is RecordingMode.Unavailable or RecordingMode.Recovering);
         if (IsRunning && _readyCapture == null && _captureDevice is { } device && CaptureEngine.HasVideoOutput())
             Volatile.Write(ref _readyCapture, new(_replayGeneration,
                 _discordActive ? RecordingMode.Companion : _lifecycle.Mode, device, State.Summary,
-                _captureStartedAt, _captureMicrophones));
+                _captureStartedAt, _captureMicrophones, _gameWindowSource ? "Game window · WGC" :
+                    _gameFallbackReason != null ? "Display (DDA) · WGC unavailable" :
+                    _lifecycle.Mode == RecordingMode.GameTriggered ? "Display · DDA" : null));
 
     }
 
@@ -395,24 +447,28 @@ internal sealed partial class Recorder
     private string? StartPersonalGraph(CaptureActivation activation)
     {
         var game = activation.GameOwner is { } owner && _observedGame?.Owner == owner ? _observedGame : null;
-        if (activation.GameOwner != null && (game == null || !Eligible(game)))
-            return "The eligible game closed before capture could start.";
-        if (activation.GameOwner == null && (!ManualDesktopRequested ||
-            !CaptureSourcePolicy.AllowsRecordingDisplay(AppSettings.Current, activation.Display.Identity)))
-            return "Manual desktop permission has expired.";
         var s = AppSettings.Current;
-        if (game != null && !CaptureSourcePolicy.AllowsRecordingDisplay(s, activation.Display.Identity))
-            return "The game's entire display needs permission.";
-        StartCore(activation.Display.Device, CaptureEngine.MonitorBackend.MonitorOnlyDuplication,
-            activation.Display.Identity, activation.GameOwner, activation.GameId);
-        if (!IsRunning) return Error ?? "The selected display could not be recorded.";
-        if (!s.RecordingEnabled || !CaptureSourcePolicy.AllowsRecordingDisplay(s, activation.Display.Identity) ||
-            (game == null ? !ManualDesktopRequested : !Eligible(game)))
+        string? Validate()
+        {
+            bool permitted = s.RecordingEnabled && CaptureSourcePolicy.AllowsRecordingDisplay(s, activation.Display.Identity);
+            if (activation.GameOwner == null)
+                return permitted && ManualDesktopRequested ? null : "Manual desktop permission has expired.";
+            if (!permitted) return "The game's display needs permission.";
+            return game != null && Eligible(game) ? null : "The eligible game window is no longer available.";
+        }
+        CaptureEngine.StartResult Start(CaptureEngine.MonitorBackend backend) => StartCore(activation.Display.Device,
+            backend, activation.Display.Identity, activation.GameOwner, activation.GameId);
+        var result = CaptureSourcePolicy.StartGame(activation.GameOwner != null ? s.AutomaticGameCaptureSource : AutomaticGameCaptureSource.Automatic,
+            Validate, Start);
+        if (result.Error != null) return result.Error;
+        if (!IsRunning) return "The selected source could not be recorded.";
+        if (Validate() is { } invalid)
         {
             StopGraph();
-            return game == null ? "Manual desktop permission has expired."
-                : "The eligible game or recording permission changed while capture was starting.";
+            return invalid;
         }
+        _gameFallbackReason = result.FallbackReason;
+        _gameWindowLoss = null;
         _sessionGame = game?.VerifiedTarget?.Game;
         _sessionGameId = activation.GameId;
         _sessionGameExecutable = game?.Executable;
@@ -421,7 +477,7 @@ internal sealed partial class Recorder
         return null;
     }
 
-    private void StartCore(string? display = null, CaptureEngine.MonitorBackend? fixedBackend = null,
+    private CaptureEngine.StartResult StartCore(string? display = null, CaptureEngine.MonitorBackend? fixedBackend = null,
         string? displayIdentity = null, WindowOwner? gameOwner = null, string? gameId = null,
         IReadOnlyList<WindowOwner>? companion = null)
     {
@@ -431,7 +487,7 @@ internal sealed partial class Recorder
         if (!CaptureEngine.IsAvailable)
         {
             Error = "The recording engine (QuickClipCapture.dll) is missing.";
-            return;
+            return new(Error);
         }
         try
         {
@@ -446,7 +502,7 @@ internal sealed partial class Recorder
                 !string.Equals(monitor.CaptureIdentity, displayIdentity, StringComparison.OrdinalIgnoreCase))))
             {
                 Error = "The selected monitor is unavailable. Choose a connected display to start recording.";
-                return;
+                return new(Error);
             }
 
             var available = VideoEncoders.GetAvailableAsync().GetAwaiter().GetResult();
@@ -456,20 +512,31 @@ internal sealed partial class Recorder
                 Error = policy?.EncoderId is { Length: > 0 } || policy?.Codec is GameRecordingCodec.H264 or GameRecordingCodec.Hevc or GameRecordingCodec.Av1
                     ? "The game profile encoder is unavailable. Choose another encoder or reset its override."
                     : "No graphics card video encoder works on this PC (NVIDIA, AMD or Intel). Updating the graphics driver may help.";
-                return;
+                return new(Error);
             }
 
             // The aspect ratio is for the monitor: a game recorded by its window is taken as it is.
             string aspect = videoOptions.Aspect;
+            bool gameWindow = backend == CaptureEngine.MonitorBackend.GameWindowGraphics;
             bool cloakedMirror = companion is { Count: >= 1 and <= 4 } && s.DiscordCloakedMirror &&
                 Environment.OSVersion.Version.Build < 20348;
             int sourceWidth = companion == null ? monitor!.Width : 1920;
             int sourceHeight = companion == null ? monitor!.Height : 1080;
-            if (companion != null) aspect = "";
+            if (gameWindow && gameOwner is { } owner)
+            {
+                (sourceWidth, sourceHeight) = GameDetector.WindowSize(owner.Handle);
+                sourceWidth &= ~7;
+                sourceHeight &= ~1;
+            }
+            if (companion != null || gameWindow) aspect = "";
             var area = RecordingPresets.Area(sourceWidth, sourceHeight, aspect);
             bool cropped = aspect != "" && (area.Width != sourceWidth || area.Height != sourceHeight);
             var (w, h) = RecordingPresets.OutputSize(area.Width, area.Height, videoOptions.Resolution);
-            if (w < 16 || h < 16) { Error = "The configured capture area is too small for this display."; return; }
+            if (w < 16 || h < 16)
+            {
+                Error = gameWindow ? "The game window is minimized or too small to record." : "The configured capture area is too small for this display.";
+                return new(Error);
+            }
             bool scaled = w != area.Width || h != area.Height;
             int captureFps = companion == null ? videoOptions.Fps : Math.Min(60, videoOptions.Fps);
             string family = VideoEncoders.Find(encoder)?.Family ?? "h264";
@@ -480,16 +547,17 @@ internal sealed partial class Recorder
             bool splitChat = RecordingPresets.SplitChat(s), splitMusic = RecordingPresets.SplitMusic(s);
             AudioTracks = endpoints?.Count ?? (1 + (splitChat ? 1 : 0) + (splitMusic ? 1 : 0) + (separateMics ? mics.Count : Math.Min(mics.Count, 1)));
 
-            Error = CaptureEngine.Start(monitor?.DeviceName ?? "", aspect, captureFps,
-                companion != null || scaled ? w : 0, companion != null || scaled ? h : 0, encoder, VideoKbps,
+            var result = CaptureEngine.StartWithStatus(monitor?.DeviceName ?? "", aspect, captureFps,
+                companion != null || gameWindow || scaled ? w : 0, companion != null || gameWindow || scaled ? h : 0, encoder, VideoKbps,
                 RecordingPresets.AudioKbps, videoOptions.ReplaySeconds, s.CaptureCursor, splitChat, splitMusic, mics, separateMics, endpoints,
                 new() { Backend = cloakedMirror ? CaptureEngine.MonitorBackend.DiscordDwmMirror : backend,
                     Preset = videoOptions.NvencPreset, Diagnostics = s.RecordingDiagnostics ? 1 : 0 },
                 displayIdentity, gameOwner, companion);
+            Error = result.Error;
             if (Error != null)
             {
                 Log.Essential(DiagnosticCategory.Capture, "Capture engine failed to start");
-                return;
+                return result;
             }
             if (mics.Count > 0 || endpoints?.Count > 0)
                 Log.Event(DiagnosticCategory.Audio, "Capture audio tracks configured");
@@ -502,9 +570,11 @@ internal sealed partial class Recorder
             _activeVideoOptions = videoOptions;
             _family = family;
             _captureTarget = null;
+            _gameWindowSource = gameWindow;
             _desktopSource = companion == null ? backend switch
             {
-                CaptureEngine.MonitorBackend.MonitorOnlyDuplication => new(monitor!.DeviceName, ReplayCaptureBackend.DesktopDuplication),
+                CaptureEngine.MonitorBackend.MonitorOnlyDuplication or CaptureEngine.MonitorBackend.GameDisplayFallback =>
+                    new(monitor!.DeviceName, ReplayCaptureBackend.DesktopDuplication),
                 CaptureEngine.MonitorBackend.MonitorOnlyGraphics => new(monitor!.DeviceName, ReplayCaptureBackend.WindowsGraphicsCapture),
                 _ => null,
             } : null;
@@ -517,7 +587,8 @@ internal sealed partial class Recorder
             _captureMicrophones = QuickClip.Shell.MicrophoneIndicatorSignal.SelectedMicrophones(s);
             _actualMonitorName = companion != null ? "Discord" :
                 string.IsNullOrWhiteSpace(monitor!.FriendlyName) ? monitor.DeviceName : monitor.FriendlyName;
-            _monitorTarget = cloakedMirror ? "Discord - authorized windows (experimental DWM mirror)" :
+            _monitorTarget = gameWindow ? "Game window · Windows Graphics Capture" :
+                cloakedMirror ? "Discord - authorized windows (experimental DWM mirror)" :
                 companion != null ? "Discord - authorized windows" : _desktopSource?.Backend switch
             {
                 ReplayCaptureBackend.DesktopDuplication => $"Desktop · {monitor!.Label} · Desktop Duplication",
@@ -530,11 +601,14 @@ internal sealed partial class Recorder
             _summary = $"{h}p{captureFps}{(cropped ? $" {aspect}" : "")} · {family.ToUpperInvariant()} · {RecordingPresets.Label(videoOptions.Quality)}" +
                        (endpoints == null ? "" : endpoints.Count == 0 ? " · video only" : $" · {endpoints.Count} endpoint audio tracks");
             Log.Event(DiagnosticCategory.Capture, "Recorder started");
+            return default;
         }
         catch (Exception ex)
         {
             Error = ex.Message;
             Log.Essential(DiagnosticCategory.Capture, "Starting the recorder failed", ex);
+            if (IsRunning) StopGraph();
+            return new(Error);
         }
     }
 
@@ -547,7 +621,11 @@ internal sealed partial class Recorder
         _gameHandoff.Reset();
         ResetDiscordObservation(stop: true);
         _discordManualRequested = false;
-        if (AppProfile.IsPersonal) _lifecycle.Reset(forgetGame);
+        if (AppProfile.IsPersonal)
+        {
+            _lifecycle.Reset(forgetGame);
+            if (forgetGame) _gameWindowLoss = null;
+        }
         else StopGraph();
     }
 
@@ -564,6 +642,7 @@ internal sealed partial class Recorder
         _activeVideoOptions = null;
         _replayMarkers.Clear();
         (_sessionGame, _sessionGameId, _sessionDisplay, _desktopSource) = (null, null, null, null);
+        (_gameWindowSource, _gameFallbackReason) = (false, null);
         _sessionGameExecutable = null;
         _actualMonitorName = null;
         _captureDevice = null;
@@ -728,6 +807,7 @@ internal sealed partial class Recorder
             Guid sessionId;
             int gameLookback;
             ReplayDesktopSource? desktopSource;
+            bool gameWindowSource;
             string? gameContext;
             string? gameId;
             Guid? collectionId;
@@ -746,6 +826,7 @@ internal sealed partial class Recorder
                 position = active;
                 sessionId = _replaySession;
                 desktopSource = _desktopSource;
+                gameWindowSource = _gameWindowSource;
                 candidates = _replayMarkers.Snapshot(position, sessionId);
                 gameLookback = requestedSeconds.HasValue ? Math.Min(seconds, _replayBufferSeconds) : seconds;
                 gameContext = AppProfile.IsPersonal ? _sessionGame : _captureTarget?.Game ?? _games.GameForClip(gameLookback);
@@ -761,8 +842,8 @@ internal sealed partial class Recorder
             long positionAtTick = requestedAtTick.HasValue ? Stopwatch.GetTimestamp() : 0;
             var anchors = candidates.Select(item => new CaptureEngine.ReplayAnchor { Sequence = item.Sequence, OffsetUs = -1 }).ToArray();
             string folder = gameContext ?? "Desktop";
-            string mediaTitle = desktopSource != null
-                ? $"{folder} · {ReplaySaveReceipt.DescribeSource(desktopSource, false)}"
+            string mediaTitle = desktopSource != null || gameWindowSource
+                ? $"{folder} · {ReplaySaveReceipt.DescribeSource(desktopSource, false, gameWindowSource)}"
                 : folder;
             string folderName = ClipNaming.SafeComponent(folder, 64);
             if (ClipLibrary.IsExcluded(folderName, null)) folderName += " (game)";
@@ -822,6 +903,7 @@ internal sealed partial class Recorder
                 capturedAt, ReplayMarkers.Match(candidates, anchors, actual))
             {
                 DesktopSource = desktopSource,
+                GameWindowSource = gameWindowSource,
                 GameContext = gameContext,
                 GameContextId = gameId,
                 VideoOutput = video.Width > 0 && video.Height > 0
