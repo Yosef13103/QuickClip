@@ -1,5 +1,6 @@
 #pragma once
 #include "DiscordSource.h"
+#include "CameraCapture.h"
 #include <string>
 extern "C" {
 #include <libavutil/frame.h>
@@ -25,7 +26,8 @@ public:
     bool Open(AVBufferRef* device, int outputWidth, int outputHeight,
         const DiscordOptions& options, std::string& error, bool cloakedSources);
     bool Update(const std::vector<QcGameWindow>& targets, HWND main, std::string& error);
-    bool Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant);
+    bool Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant,
+        const CameraCapture::Frame& camera);
     AVBufferRef* Frames() const;
 private:
     struct Impl;

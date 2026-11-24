@@ -1,5 +1,7 @@
 // C API used by the QuickClip app (see QuickClip/Recording/CaptureEngine.cs).
 #include "Engine.h"
+#include "CameraCapture.h"
+#include "CameraOverlay.h"
 #include "DiscordPlaceholder.h"
 #include <objbase.h>
 #include <algorithm>
@@ -156,6 +158,35 @@ extern "C"
     __declspec(dllexport) int qc_enum_microphones(QcAudioDevice* devices, int max)
     {
         return qc::EnumMicrophones(devices, max);
+    }
+
+    __declspec(dllexport) HRESULT qc_enum_cameras(QcCameraDeviceCallback callback)
+    {
+        return qc::CameraCapture::Enumerate(callback);
+    }
+
+    __declspec(dllexport) int qc_configure_camera(const wchar_t* device, int enabled, int visible, const QcCameraLayout* layout)
+    {
+        if (enabled && (!device || !layout)) return 0;
+        try
+        {
+            std::shared_lock guard(g_engineLock);
+            return g_engine && g_engine->ConfigureCamera(device ? device : L"", enabled != 0, visible != 0,
+                layout ? *layout : QcCameraLayout{}) ? 1 : 0;
+        }
+        catch (...) { return 0; }
+    }
+
+    __declspec(dllexport) int qc_test_camera(int test)
+    {
+        try
+        {
+            if (test == 0) return qc::CameraCapture::TestLifecycle();
+            if (test == 1) return qc::CameraOverlay::TestGeometry();
+            if (test == 2) return qc::CameraOverlay::TestGpu();
+        }
+        catch (...) {}
+        return 0;
     }
 
     __declspec(dllexport) void qc_enum_audio_endpoints(QcEndpointCallback callback)

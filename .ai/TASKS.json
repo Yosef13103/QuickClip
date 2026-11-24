@@ -914,6 +914,40 @@
       ],
       "blocker": "Development owner live-save/profile acceptance, B schema reconciliation, CI/review and physical publication/recovery remain pending.",
       "next_action": "Owner tests consolidated development with copied production preferences. Validate live recording metadata and profile transitions; reconcile B in isolated migration/recovery candidate before physical routing/moves. UI polish and capture research remain separate gates."
+    },
+    {
+      "id": "W2-CAMERA-PIP",
+      "title": "Opt-in native webcam overlay",
+      "kind": "implementation",
+      "depends_on": [],
+      "read": [
+        "PRODUCT Capture and platform",
+        "PRODUCT Audio and media format",
+        "QUALITY Q1–Q5",
+        "docs/owner-roadmap-2026-11-20.md#camera--capture-card-research-optional"
+      ],
+      "scope": [
+        "Compose one explicitly selected webcam into the existing game, monitor and Discord GPU paths. Settings controls and persistence are a later phase."
+      ],
+      "acceptance": [
+        "Exact device selection, bounded acquisition, immediate removal from newly submitted frames, and thread-safe layout changes without replacing the recording session.",
+        "Strict Personal native build and headless fixtures for lifecycle, timing, geometry and GPU composition. Physical acceptance requires owner supervision."
+      ],
+      "effort": "high",
+      "status": "implemented",
+      "candidate": null,
+      "gates": {
+        "local": "pass",
+        "ci": "pending",
+        "review": "pending",
+        "hardware": "pending"
+      },
+      "evidence": [
+        "Strict Personal Release build passed with zero warnings. Camera fixtures 3 passed. Personal headless suite 1227 passed, 26 opt-in skips, and one scratch registry fixture excluded.",
+        ".quickclip-local/agent/evidence/camera-pip/"
+      ],
+      "blocker": "PiP is unavailable on the existing system-memory Media Foundation game and monitor encoder route. Cameras must expose a compatible Media Foundation video mode.",
+      "next_action": "Verify physical webcam privacy, hotplug, visibility updates and saved video and audio with the owner before hardware acceptance."
     }
   ]
 }

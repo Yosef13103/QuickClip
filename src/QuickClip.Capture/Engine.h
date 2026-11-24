@@ -9,6 +9,8 @@
 #include <memory>
 #include <shared_mutex>
 
+struct QcCameraLayout;
+
 extern "C"
 {
     // Layouts are mirrored in QuickClip/Recording/CaptureEngine.cs.
@@ -200,6 +202,7 @@ namespace qc
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
         bool UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main);
         bool GetDiscordLayout(QcDiscordLayout& layout) const;
+        bool ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout);
         /// Tests: makes the capture thread hang for this long, as a stuck capture call would.
         void TestFreezeVideo(int ms);
         /// Tests: counts keyframes smaller than this as a flat picture (0 = the normal limit).

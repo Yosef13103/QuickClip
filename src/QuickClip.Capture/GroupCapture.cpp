@@ -1,6 +1,7 @@
 #include "GroupCapture.h"
 #include "DiscordDwmHost.h"
 #include "DiscordPlaceholder.h"
+#include "CameraOverlay.h"
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -149,6 +150,7 @@ struct GroupCapture::Impl {
     ComPtr<ID3D11VideoProcessorInputView> canvasInput;
     ComPtr<ID3D11Texture2D> canvas;
     ComPtr<ID3D11RenderTargetView> canvasView;
+    CameraOverlay cameraOverlay;
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
     ComPtr<ID3D11SamplerState> sampler;
@@ -482,7 +484,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         throw std::runtime_error("Discord output surface budget exhausted");
     }
 
-    void Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant)
+    void Render(AVFrame* frame, DiscordFrameLayout& layout, int64_t startupGrant, const CameraCapture::Frame& camera)
     {
         const int mask = ReadSources(Qpc100ns(), startupGrant);
         const auto plan = PlanDiscordLayout(width, height, allowWide, mainWidth, mainSlot, mask);
@@ -518,6 +520,9 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
         ID3D11ShaderResourceView* empty = nullptr;
         context->PSSetShaderResources(0, 1, &empty);
         context->OMSetRenderTargets(0, nullptr, nullptr);
+        // Anchor to the saved replay area so Discord's existing crop preserves the overlay.
+        cameraOverlay.Draw(device.Get(), context.Get(), canvasView.Get(),
+            {layout.crop.x, layout.crop.y, layout.crop.width, layout.crop.height}, camera);
         Verify(av_hwframe_get_buffer(frames, frame, 0) >= 0, "Discord frame allocation failed");
         auto* output = OutputView(reinterpret_cast<ID3D11Texture2D*>(frame->data[0]));
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -547,9 +552,10 @@ bool GroupCapture::Update(const std::vector<QcGameWindow>& targets,HWND main,std
     catch(const std::exception& ex) { error=ex.what(); }
     return false;
 }
-bool GroupCapture::Render(AVFrame* frame,DiscordFrameLayout& layout,std::string& error,int64_t startupGrant)
+bool GroupCapture::Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant,
+    const CameraCapture::Frame& camera)
 {
-    try { impl_->Render(frame,layout,startupGrant);return true; }
+    try { impl_->Render(frame,layout,startupGrant,camera);return true; }
     catch(const winrt::hresult_error&) { error="Companion GPU frame processing failed"; }
     catch(const std::exception& ex) { error=ex.what(); }
     return false;

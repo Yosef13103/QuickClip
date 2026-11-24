@@ -1,0 +1,59 @@
+#pragma once
+
+#include "Common.h"
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// Opt-in and visibility are independent. A hidden camera is also released.
+// The device ID is the exact Media Foundation video symbolic link.
+struct QcCameraLayout
+{
+    float x, y, width, height;
+    int crop, mirror;
+};
+using QcCameraDeviceCallback = void(__stdcall*)(const wchar_t* id, const wchar_t* name);
+
+namespace qc
+{
+    struct CameraPixels
+    {
+        int width = 0, height = 0;
+        int64_t timeUs = 0;
+        std::vector<uint8_t> bgra;
+    };
+
+    class CameraCapture
+    {
+    public:
+        static HRESULT Enumerate(QcCameraDeviceCallback callback);
+        static bool ValidLayout(const QcCameraLayout& layout);
+        CameraCapture();
+        ~CameraCapture();
+        bool Configure(std::wstring device, bool enabled, bool visible, QcCameraLayout layout);
+        void Revoke();
+        void Stop();
+
+        // Hold through encoder submission. A completed hide or revocation cannot
+        // race with a later submission of a frame carrying the old selection.
+        struct Frame
+        {
+            std::unique_lock<std::mutex> lock;
+            const CameraPixels* pixels;
+            QcCameraLayout layout;
+        };
+        Frame LockFrame(int64_t captureUs);
+        static bool TestLifecycle();
+
+    private:
+        struct State;
+        using Reader = std::function<void(const std::shared_ptr<State>&, uint64_t, const std::wstring&)>;
+        explicit CameraCapture(Reader read);
+        std::shared_ptr<State> state_;
+        std::thread thread_;
+        static void Run(const std::shared_ptr<State>& state);
+    };
+}

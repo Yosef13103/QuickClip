@@ -1,6 +1,7 @@
 #include "GroupCapture.h"
 #include "Engine.h"
 #include "GpuScale.h"
+#include "CameraOverlay.h"
 
 #include <dxgi1_2.h>
 #include <timeapi.h>
@@ -440,6 +441,7 @@ namespace qc
         std::wstring displayIdentity;
         QcGameWindow game{};
         bool companionMode = false;
+        CameraCapture camera;
         std::mutex companionLock;
         std::vector<QcGameWindow> companionWindows;
         HWND companionMain = nullptr;
@@ -457,7 +459,11 @@ namespace qc
         }
         void InvalidateVideoLocked()
         {
-            if (!videoSourceLost.exchange(true)) ring.Clear();
+            if (!videoSourceLost.exchange(true))
+            {
+                camera.Revoke();
+                ring.Clear();
+            }
         }
         void CheckAuthorizedVideoStall(int64_t now)
         {
@@ -547,6 +553,7 @@ namespace qc
             AVFilterContext* sink = nullptr;
             AVCodecContext* encoder = nullptr;
             GpuScale scaler;
+            CameraOverlay cameraOverlay;
             bool duplication = false;
             bool fallback = false; // Graphics Capture only because Desktop Duplication wasn't available
 
@@ -555,6 +562,7 @@ namespace qc
             void Close()
             {
                 avcodec_free_context(&encoder);
+                cameraOverlay.Close();
                 scaler.Close();
                 avfilter_graph_free(&graph);
                 sink = nullptr;
@@ -848,19 +856,22 @@ namespace qc
                     error.clear();
                     DiscordFrameLayout layout{};
                     layout.status.sourceRevision = revision;
-                    if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant))
-                        throw std::runtime_error(error);
-                    if (revision != s->companionRevision) continue;
-                    submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
-                    frame->pts=index;
-                    if (revised || lastKey < 0 || index - lastKey >= s->fps)
                     {
-                        frame->pict_type=AV_PICTURE_TYPE_I;
-                        lastKey=index;
+                        const auto camera = s->camera.LockFrame(NowUs());
+                        if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant, camera))
+                            throw std::runtime_error(error);
+                        if (revision != s->companionRevision) continue;
+                        submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
+                        frame->pts=index;
+                        if (revised || lastKey < 0 || index - lastKey >= s->fps)
+                        {
+                            frame->pict_type=AV_PICTURE_TYPE_I;
+                            lastKey=index;
+                        }
+                        else frame->pict_type=AV_PICTURE_TYPE_NONE;
+                        if(avcodec_send_frame(pipe.encoder,frame)<0)
+                            throw std::runtime_error("Companion GPU encoding failed");
                     }
-                    else frame->pict_type=AV_PICTURE_TYPE_NONE;
-                    if(avcodec_send_frame(pipe.encoder,frame)<0)
-                        throw std::runtime_error("Companion GPU encoding failed");
                     av_frame_unref(frame);
                     int rc;
                     while((rc=avcodec_receive_packet(pipe.encoder,packet))==0)
@@ -1229,7 +1240,11 @@ namespace qc
                 }
                 else frame->pict_type = AV_PICTURE_TYPE_NONE;
                 const int64_t submitStartUs = diagnostics ? NowUs() : 0;
-                ret = avcodec_send_frame(pipe.encoder, frame);
+                {
+                    const auto camera = s->camera.LockFrame(std::min(now, s->t0 + captureUs));
+                    pipe.cameraOverlay.Apply(frame, camera);
+                    ret = avcodec_send_frame(pipe.encoder, frame);
+                }
                 const int64_t submitEndUs = diagnostics ? NowUs() : 0;
                 av_frame_unref(frame);
                 if (ret < 0)
@@ -1627,9 +1642,18 @@ namespace qc
         }
     }
 
+    bool Engine::ConfigureCamera(std::wstring device, bool enabled, bool visible, const QcCameraLayout& layout)
+    {
+        if (enabled && !shared_->companionMode && shared_->encoder.ends_with("_mf")) return false;
+        std::lock_guard guard(shared_->videoLock);
+        if (enabled && (shared_->stop || shared_->videoSourceLost)) return false;
+        return shared_->camera.Configure(std::move(device), enabled, visible, layout);
+    }
+
     Engine::~Engine()
     {
         shared_->stop = true;
+        shared_->camera.Stop();
         if (watchThread_.joinable()) watchThread_.join();
         if (audioThread_.joinable()) audioThread_.join();
         {
