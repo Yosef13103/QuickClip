@@ -493,10 +493,8 @@
 
                     <StackPanel x:Name="ReplayOverlapPanel" Visibility="Collapsed" IsEnabled="False" Margin="0,14,0,0">
                         <TextBlock Text="Overlapping clips" FontWeight="SemiBold" Margin="0,0,0,4" />
-                        <ComboBox x:Name="OverlapModeCombo" SelectionChanged="OverlapMode_Changed"
-                                  AutomationProperties.Name="Overlapping clips" />
-                        <TextBlock x:Name="OverlapModeHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
-                                   AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock Text="Replays save separately. Use Combine Overlapping Clips in Gallery to join compatible saves."
+                                   Style="{StaticResource Hint}" Margin="0,4,0,0" />
                         <TextBlock Text="Maximum combined clip length" TextWrapping="Wrap" Margin="0,8,0,4" />
                         <StackPanel Orientation="Horizontal">
                             <ComboBox x:Name="OverlapLimitBox" MinWidth="160"

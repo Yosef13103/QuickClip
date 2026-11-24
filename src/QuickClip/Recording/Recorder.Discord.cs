@@ -7,6 +7,10 @@ namespace QuickClip.Recording;
 internal sealed partial class Recorder
 {
     private readonly DiscordEvidence _discordEvidence = new(TimeProvider.System);
+    private readonly DiscordDisplayAuthorization _discordDisplays = new();
+    private IReadOnlyList<MonitorInfo> _discordTopology = [];
+    private int _displayTopologyRevision;
+    private int _discordTopologyRevision = -1;
     private Task<(ProbeResult Sample, long CompletedAt)>? _discordTask;
     private long _discordSubmittedAt;
     private DiscordCaptureMode _discordMode;
@@ -20,7 +24,7 @@ internal sealed partial class Recorder
     // Transition-only diagnostic codes (never window titles, PIDs or call data):
     // 1 = game/desktop priority, 2 = awaiting fresh probe,
     // 3 = awaiting call evidence, 4 = window/policy ineligible,
-    // 5 = retry backoff, 6 = eligible starting, 7 = capturing.
+    // 5 = retry backoff, 6 = eligible starting, 7 = capturing, 8 = display denied.
     private void TraceDiscordGate(int gate)
     {
         if (_discordGate == gate) return;
@@ -62,6 +66,7 @@ internal sealed partial class Recorder
                 if (!AppSettings.Current.DiscordCaptureEnabled) return "Off";
                 if (!AppSettings.Current.RecordingEnabled) return "Recording master switch is off";
                 if (_observedGame != null || ManualDesktopRequested) return "Waiting for game or desktop recording";
+                if (_discordGate == 8) return "Discord capture blocked by recording display permissions";
                 if (_discordActive && CaptureEngine.GetDiscordLayout() is { } layout)
                     return layout.DrawableCount == 0 ? "Recording Discord placeholder" :
                         $"Recording {layout.DrawableCount} Discord window(s)" +
@@ -154,6 +159,16 @@ internal sealed partial class Recorder
             _discordMode = mode;
         }
 
+        bool Permits(string identity) => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity);
+        int topologyRevision = Volatile.Read(ref _displayTopologyRevision);
+        if (_discordActive && (_discordTopologyRevision != topologyRevision || !_discordDisplays.RetainsDisplays(Permits) ||
+            !_discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay)))
+        {
+            TraceDiscordGate(8);
+            ResetDiscordObservation(stop: true);
+            return;
+        }
+
         // Only one probe runs at a time. A transition can discard its result,
         // and only the consumer under _gate can turn a result into eligibility.
         (ProbeResult Sample, long SubmittedAt)? completion = null;
@@ -206,6 +221,21 @@ internal sealed partial class Recorder
             if (_discordActive) StopGraph();
             return;
         }
+
+        if (_discordTopologyRevision != topologyRevision)
+        {
+            _discordTopology = Monitors.List();
+            _discordTopologyRevision = topologyRevision;
+        }
+        if (!_discordActive) _discordDisplays.Clear();
+        if (!_discordDisplays.TryBind(decision, _discordTopology, LocateDiscordDisplay, Permits) ||
+            topologyRevision != Volatile.Read(ref _displayTopologyRevision))
+        {
+            TraceDiscordGate(8);
+            if (_discordActive) ResetDiscordObservation(stop: true);
+            else _discordDisplays.Clear();
+            return;
+        }
         if (_discordActive)
         {
             TraceDiscordGate(7);
@@ -214,7 +244,7 @@ internal sealed partial class Recorder
                 StopGraph();
                 return;
             }
-            if (!CaptureEngine.UpdateCompanionWindows(decision))
+            if (!CaptureEngine.UpdateCompanionWindows(decision, _discordDisplays.Monitor))
             {
                 ScheduleDiscordRetry();
                 StopGraph();
@@ -247,6 +277,7 @@ internal sealed partial class Recorder
         _discordActive = IsRunning;
         if (!_discordActive)
         {
+            _discordDisplays.Clear();
             ScheduleDiscordRetry();
             TraceDiscordGate(5);
             return;
@@ -264,12 +295,18 @@ internal sealed partial class Recorder
         _sessionDisplay = "Discord windows";
     }
 
-    private bool MaySaveDiscord(AppSettings settings, long? saveEvidence) =>
+    private bool MaySaveDiscord(AppSettings settings, long? saveGrant) =>
         settings.RecordingEnabled && settings.DiscordCaptureEnabled && _discordActive &&
         settings.DiscordCaptureMode == _discordMode &&
         (_discordMode != DiscordCaptureMode.Manual || _discordManualRequested) &&
         DiscordGroupPolicy.ApplySelection(_discordEvidence.Decision, DiscordCompositionOptions.FromSettings(settings)) ==
             _discordEvidence.Decision &&
-        _discordEvidence.MaySave(saveEvidence, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
+        _discordTopologyRevision == Volatile.Read(ref _displayTopologyRevision) &&
+        _discordDisplays.MaySave(_discordEvidence.Decision, LocateDiscordDisplay,
+            identity => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity)) &&
+        _discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay) &&
+        _discordEvidence.MaySave(saveGrant, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
 
+    private static DiscordDisplayAuthorization.WindowDisplay? LocateDiscordDisplay(WindowOwner owner) =>
+        Monitors.ForWindow(owner, out var monitor, includeHidden: true) is { } device ? new(device, monitor) : null;
 }

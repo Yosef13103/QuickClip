@@ -16,51 +16,10 @@ public partial class SettingsView
         Select(OverlapLimitBox, current);
     }
 
-    private void SetUpReplayOverlapChoices()
-    {
-        OverlapModeCombo.ItemsSource = new Choice[]
-        {
-            new("Separate clips", ReplayOverlapMode.Separate),
-            new("Extend previous", ReplayOverlapMode.ExtendPrevious),
-            new("Combine on session end", ReplayOverlapMode.CombineAfterRecording),
-        };
-    }
-
     private void RefreshReplayOverlapSettings(AppSettings settings)
     {
-        Select(OverlapModeCombo, settings.OverlapMode);
-        ShowOverlapModeHint(settings.OverlapMode);
         RefreshCombinedLengthChoices(settings.MaximumCombinedReplaySeconds);
         OverlapLimitHint.Text = OverlapLimitInstructions;
-    }
-
-    private void ShowOverlapModeHint(ReplayOverlapMode mode) => OverlapModeHint.Text = mode switch
-    {
-        ReplayOverlapMode.ExtendPrevious => "A new save can extend the previous clip when both contain some of the same footage.",
-        ReplayOverlapMode.CombineAfterRecording => "Clips that share footage can be joined when the recording session ends.",
-        _ => "Each press of Save Clip creates a separate clip, even when clips contain some of the same footage.",
-    };
-
-    private void OverlapMode_Changed(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading || !IsLoaded || !AppProfile.IsPersonal || _guideActive ||
-            OverlapModeCombo.SelectedItem is not Choice { Value: ReplayOverlapMode mode }) return;
-
-        var settings = AppSettings.Current;
-        var previous = settings.OverlapMode;
-        if (mode == previous) return;
-
-        settings.OverlapMode = mode;
-        if (settings.TrySave())
-        {
-            Recording.ReplayAutoConsolidation.Current.Reset();
-            ShowOverlapModeHint(mode);
-            return;
-        }
-
-        settings.OverlapMode = previous;
-        Select(OverlapModeCombo, previous);
-        ModalDialog.Show(Window.GetWindow(this), "Could not save your overlapping clips preference.", "Recording");
     }
 
     private void OverlapLimit_Apply(object sender, RoutedEventArgs e)
@@ -78,7 +37,6 @@ public partial class SettingsView
         settings.MaximumCombinedReplaySeconds = seconds;
         if (seconds == previous || settings.TrySave())
         {
-            if (seconds != previous) Recording.ReplayAutoConsolidation.Current.Reset();
             RefreshCombinedLengthChoices(seconds);
             OverlapLimitHint.Text = $"Clip length limit saved. {OverlapLimitInstructions}";
             return;

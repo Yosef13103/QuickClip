@@ -18,7 +18,7 @@ internal static partial class CaptureEngine
         public int Diagnostics;
     }
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct GameWindow(IntPtr Handle, uint Thread, uint Process, long Started);
+    private readonly record struct GameWindow(IntPtr Handle, uint Thread, uint Process, long Started, IntPtr Monitor = default);
 
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct DiscordConfig(int MainWidth, int AllowWide, IntPtr Message, IntPtr ImagePath, long GrantUntil);
@@ -179,7 +179,8 @@ internal static partial class CaptureEngine
         string encoder, int videoKbps, int audioKbps, int bufferSeconds, bool cursor, bool splitChat, bool splitMusic,
         IReadOnlyList<Microphones.Input> mics, bool separateMics, IReadOnlyList<EndpointTrack>? endpointTracks,
         VideoOptions video, string? displayIdentity, WindowOwner? game, DiscordGroupDecision? companion,
-        DiscordCompositionOptions? composition = null, long discordGrantUntil = 0)
+        DiscordCompositionOptions? composition = null, long discordGrantUntil = 0,
+        Func<WindowOwner, IntPtr>? discordMonitor = null)
     {
         var strings = new List<IntPtr>();
         IntPtr Uni(string? s) { var p = s == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(s); strings.Add(p); return p; }
@@ -224,11 +225,11 @@ internal static partial class CaptureEngine
             int count = endpointTracks == null ? -1 : tracks.Length;
             if (video.Backend == MonitorBackend.DiscordDwmMirror && companion == null)
                 return new("Experimental Discord mirroring requires authorized companion windows.");
-            if (companion != null && (game != null || displayIdentity != null || !ValidDiscordGroup(companion)))
+            if (companion != null && (game != null || displayIdentity != null || discordMonitor == null || !ValidDiscordGroup(companion)))
                 return new("The authorized companion window group is unavailable.");
             composition ??= DiscordCompositionOptions.Default;
             int started = companion != null
-                ? qc_start_discord_group(ref config, tracks, count, ref video, DiscordWindows(companion),
+                ? qc_start_discord_group(ref config, tracks, count, ref video, DiscordWindows(companion, discordMonitor!),
                     companion.Targets.Count, companion.Main?.Handle ?? IntPtr.Zero,
                     new(composition.MainWidth, composition.AllowWide ? 1 : 0, Uni(composition.Message),
                         Uni(composition.ImagePath), discordGrantUntil), error, error.Length)
@@ -253,11 +254,12 @@ internal static partial class CaptureEngine
         group.Targets.Select(owner => owner.Handle).Distinct().Count() == group.Targets.Count &&
         group.Targets.All(GameDetector.IsCurrent);
 
-    private static GameWindow[] DiscordWindows(DiscordGroupDecision group) =>
-        group.Targets.Select(owner => new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started)).ToArray();
+    private static GameWindow[] DiscordWindows(DiscordGroupDecision group, Func<WindowOwner, IntPtr> monitor) =>
+        group.Targets.Select(owner => new GameWindow(owner.Handle, owner.ThreadId, owner.ProcessId, owner.Started, monitor(owner))).ToArray();
 
-    internal static bool UpdateCompanionWindows(DiscordGroupDecision group) => ValidDiscordGroup(group, allowPlaceholder: true) &&
-        qc_update_discord_group(DiscordWindows(group), group.Targets.Count, group.Main?.Handle ?? IntPtr.Zero) != 0;
+    internal static bool UpdateCompanionWindows(DiscordGroupDecision group, Func<WindowOwner, IntPtr> monitor) =>
+        ValidDiscordGroup(group, allowPlaceholder: true) &&
+        qc_update_discord_group(DiscordWindows(group, monitor), group.Targets.Count, group.Main?.Handle ?? IntPtr.Zero) != 0;
 
     internal static DiscordLayout? GetDiscordLayout() =>
         qc_get_discord_layout(out var layout) != 0 ? layout : null;
@@ -348,7 +350,8 @@ internal static partial class CaptureEngine
     /// logical manifest interval, never assume frame-aligned file boundaries.</summary>
     internal static string? SaveReplayRange(string path, long fromUs, long toUs,
         string title, ReplayPosition position, out ReplaySpan span, out ReplayVideo video,
-        out bool shortenedAtSessionStart, ReplayAnchor[]? standaloneAnchors = null, string? packetProof = null)
+        out bool shortenedAtSessionStart, ReplayAnchor[]? standaloneAnchors = null, string? packetProof = null,
+        bool roundStartForward = true)
     {
         if (position.Session == 0 || position.Source <= 0 || fromUs < 0 || toUs <= fromUs ||
             toUs > position.EventUs || Path.GetExtension(path) != ".mkv")
@@ -356,7 +359,7 @@ internal static partial class CaptureEngine
         var error = new char[1024];
         int status = qc_save_replay_epoch_range_with_video(path, fromUs, toUs, title, position.Session, position.Source,
             out span, out video, standaloneAnchors, standaloneAnchors?.Length ?? 0,
-            standaloneAnchors == null ? 0 : 1, error, error.Length, packetProof);
+            standaloneAnchors != null && roundStartForward ? 1 : 0, error, error.Length, packetProof);
         shortenedAtSessionStart = status == 2;
         return status != 0 ? null : new string(error).TrimEnd('\0');
     }

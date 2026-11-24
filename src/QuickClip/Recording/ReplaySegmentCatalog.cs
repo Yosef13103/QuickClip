@@ -37,17 +37,17 @@ internal sealed partial class ReplaySegmentCatalog
     internal sealed record Selection(Guid Id, Guid Session, IReadOnlyList<Part> Parts);
 
     /// <summary>Call only after final published file exists; does not mutate or copy media.</summary>
-    internal void Register(ReplaySaveReceipt saved, MediaSource? proof = null, FileStamp? capturedStage = null)
+    internal Source? Register(ReplaySaveReceipt saved, MediaSource? proof = null, FileStamp? capturedStage = null)
     {
         if (saved.SessionId == Guid.Empty || saved.VideoOutput == null ||
             saved.VideoOutput.Width <= 0 || saved.VideoOutput.Height <= 0 ||
             saved.FirstFrameTime.Ticks < 0 || saved.LastFrameTime < saved.FirstFrameTime ||
             (saved.LastFrameTime == saved.FirstFrameTime &&
              saved.ActualVideoDuration is not { Ticks: > 0 }))
-            return;
+            return null;
 
         var media = MediaSource.Capture(saved.Path);
-        if (media.Stamp.Identity == null) return; // Do not invent file identity.
+        if (media.Stamp.Identity == null) return null; // Do not invent file identity.
         long first = saved.FirstFrameTime.Ticks / 10;
         double fps = saved.VideoOutput.AverageFps is double measured && double.IsFinite(measured)
             ? Math.Clamp(measured, 1, 240) : 30;
@@ -60,14 +60,14 @@ internal sealed partial class ReplaySegmentCatalog
         long last = saved.ActualVideoDuration is { Ticks: > 0 } duration
             ? Math.Min(checked(first + duration.Ticks / 10), videoEnd)
             : videoEnd;
-        if (last <= first) return;
+        if (last <= first) return null;
 
         lock (_gate)
         {
             using var db = Open();
             using var tx = db.BeginTransaction();
             using (var existing = Command(db, tx, """
-                SELECT file_identity,created_ticks,modified_ticks,bytes,first_us,last_us
+                SELECT file_identity,created_ticks,modified_ticks,bytes,first_us,last_us,id
                 FROM sources WHERE path=$path;
                 """, ("$path", media.Path)))
             using (var reader = existing.ExecuteReader())
@@ -80,7 +80,7 @@ internal sealed partial class ReplaySegmentCatalog
                         reader.GetInt64(3) != media.Stamp.Bytes ||
                         reader.GetInt64(4) != first || reader.GetInt64(5) != last)
                         throw new InvalidDataException("Replay source was replaced; stale timeline reference rejected.");
-                    return; // Idempotent publisher callback.
+                    return Result(Guid.ParseExact(reader.GetString(6), "N")); // Idempotent publisher callback.
                 }
             }
 
@@ -124,7 +124,11 @@ internal sealed partial class ReplaySegmentCatalog
                 ("$first", first), ("$last", last));
             part.ExecuteNonQuery();
             tx.Commit();
+            return Result(Guid.ParseExact(sourceId, "N"));
         }
+
+        Source Result(Guid id) => new(id, saved.SessionId, first, last, saved.FirstSourceId,
+            saved.LastSourceId, saved.VideoOutput.Width, saved.VideoOutput.Height, media);
     }
 
     /// <summary>

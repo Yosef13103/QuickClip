@@ -9,5 +9,6 @@ struct QcGameWindow {
     HWND handle;
     DWORD thread, process;
     int64_t started;
+    HMONITOR monitor{}; // Required for Discord. Other capture modes verify their own target.
 };
 }

@@ -928,6 +928,12 @@ namespace qc
                     previous=index;
                     const int previousRevision = revision;
                     if (!applyRevision()) continue;
+                    const auto displaysCurrent = [&] {
+                        return std::all_of(windows.begin(), windows.end(), [](const auto& owner) {
+                            return !IsWindow(owner.handle) || DiscordDisplayCurrent(owner);
+                        });
+                    };
+                    if (!displaysCurrent()) throw std::runtime_error("Discord recording display changed");
                     const bool revised = previousRevision != revision;
                     av_frame_unref(frame);
                     error.clear();
@@ -935,6 +941,7 @@ namespace qc
                     layout.status.sourceRevision = revision;
                     if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant))
                         throw std::runtime_error(error);
+                    if (!displaysCurrent()) throw std::runtime_error("Discord recording display changed");
                     if (revision != s->companionRevision) continue;
                     submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
                     frame->pts=index;

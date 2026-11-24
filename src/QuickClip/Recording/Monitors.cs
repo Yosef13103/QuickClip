@@ -51,12 +51,16 @@ internal static class Monitors
     internal static MonitorInfo? FindPhysicalDisplay(IReadOnlyList<MonitorInfo> displays, string identity) =>
         displays.FirstOrDefault(m => string.Equals(m.CaptureIdentity, identity, StringComparison.OrdinalIgnoreCase));
 
-    internal static string? ForWindow(WindowOwner owner)
+    internal static string? ForWindow(WindowOwner owner) => ForWindow(owner, out _, includeHidden: false);
+
+    internal static string? ForWindow(WindowOwner owner, out IntPtr monitor, bool includeHidden)
     {
-        if (!GameDetector.IsObservableOwner(owner)) return null;
+        monitor = IntPtr.Zero;
+        if (!(includeHidden ? GameDetector.IsCurrent(owner) : GameDetector.IsObservableOwner(owner))) return null;
         var info = new MonitorDevice { Size = (uint)Marshal.SizeOf<MonitorDevice>() };
         // Windows chooses the largest intersection. An off-screen window has no capture display.
-        return GetMonitorInfoW(MonitorFromWindow(owner.Handle, 0), ref info) ? info.Device : null;
+        monitor = MonitorFromWindow(owner.Handle, 0);
+        return monitor != IntPtr.Zero && GetMonitorInfoW(monitor, ref info) ? info.Device : null;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

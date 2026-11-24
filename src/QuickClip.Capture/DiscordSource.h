@@ -52,6 +52,7 @@ struct DiscordOptions {
 };
 
 bool SameDiscordOwner(const QcGameWindow& a, const QcGameWindow& b);
+bool DiscordDisplayCurrent(const QcGameWindow& owner);
 bool DiscordGrantCurrent(int64_t grantUntil);
 bool DiscordOwnerCurrent(const QcGameWindow& owner, HANDLE process);
 bool DiscordWindowEligible(HWND window);

@@ -51,7 +51,6 @@ public partial class SettingsView : UserControl
             GamesPage.DiscordSettingsRequested += OpenDiscordSettings;
             UpdateGameIssueBadge(GamesPage.AttentionCount);
             UpdateAvailableBadge();
-            SetUpReplayOverlapChoices();
             ApplySettingsSection(RecordingSection);
             UpdateSettingsExperience();
             VisualDisplayPanel.SizeChanged += (_, _) => ResizeDisplayCards();

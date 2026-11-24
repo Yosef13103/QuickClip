@@ -26,7 +26,8 @@ QcGameWindow Owner(HWND window)
     Require(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) != FALSE,
         "Fixture process creation time unavailable");
     return {window, thread, pid, static_cast<int64_t>(
-        (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime)};
+        (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime),
+        MonitorFromWindow(window, MONITOR_DEFAULTTONULL)};
 }
 }
 
@@ -60,6 +61,9 @@ int main()
     changed = owners;
     ++changed[0].started;
     Require(!qc::ValidateDiscordGroup(changed.data(), 5, changed[0].handle), "Stale process identity accepted");
+    changed = owners;
+    changed[0].monitor = nullptr;
+    Require(!qc::ValidateDiscordGroup(changed.data(), 5, changed[0].handle), "Missing display grant accepted");
     DestroyWindow(windows[0].handle);
     windows[0].handle = nullptr;
     Require(!qc::ValidateDiscordGroup(owners.data(), 5, owners[0].handle), "Closed HWND accepted");
@@ -67,5 +71,5 @@ int main()
     Require(QueryPerformanceCounter(&now) && QueryPerformanceFrequency(&frequency), "QPC unavailable");
     Require(!qc::DiscordGrantCurrent(now.QuadPart), "Expired startup grant accepted");
     Require(qc::DiscordGrantCurrent(now.QuadPart + frequency.QuadPart), "Fresh startup grant rejected");
-    std::cout << "11 Discord HWND and startup authorization checks passed\n";
+    std::cout << "12 Discord HWND and startup authorization checks passed\n";
 }

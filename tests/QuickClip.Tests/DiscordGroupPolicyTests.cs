@@ -257,9 +257,9 @@ public sealed class DiscordGroupPolicyTests
         Assert.Equal(TimeSpan.FromSeconds(1), evidence.Remaining);
 
         evidence.Reconcile(first, DiscordCaptureMode.WhileOpen, false, true, _ => true);
-        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
         clock.Advance(1);
-        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
         evidence.Reconcile(first, DiscordCaptureMode.WhileOpen, false, true, _ => true);
         Assert.Equal(DiscordGroupStatus.Unknown, evidence.Decision.Status);
 
@@ -271,7 +271,7 @@ public sealed class DiscordGroupPolicyTests
         var fresh = (Probe(Window(2)), clock.GetTimestamp());
         evidence.Reconcile(fresh, DiscordCaptureMode.WhileOpen, false, false, _ => true);
         Assert.Equal(new[] { Window(2) }, evidence.Decision.Targets);
-        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
     }
 
     [Fact]
@@ -319,7 +319,7 @@ public sealed class DiscordGroupPolicyTests
         Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
         Assert.True(evidence.Decision.PlaceholderOnly);
         Assert.Empty(evidence.Decision.Targets);
-        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
 
         clock.Advance(1);
         evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
@@ -328,7 +328,7 @@ public sealed class DiscordGroupPolicyTests
         Assert.True(evidence.Decision.PlaceholderOnly);
 
         clock.Advance(4);
-        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
         evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => false);
         Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
     }
@@ -351,7 +351,7 @@ public sealed class DiscordGroupPolicyTests
         evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
             false, true, _ => false);
         Assert.True(evidence.Decision.PlaceholderOnly);
-        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
 
         clock.Advance(1);
         evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
@@ -361,7 +361,7 @@ public sealed class DiscordGroupPolicyTests
         evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
             DiscordCaptureMode.DuringCalls, false, true, _ => false);
         Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
-        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
     }
 
     [Fact]
@@ -372,7 +372,7 @@ public sealed class DiscordGroupPolicyTests
         evidence.Reconcile((Probe(), clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
             false, false, _ => false);
         Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
-        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
     }
 
     [Fact]
@@ -440,7 +440,7 @@ public sealed class DiscordGroupPolicyTests
         clock.Advance(1);
         Observe(quiet, true);
         Assert.Equal(ActivityState.Idle, evidence.Activity);
-        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
     }
 
     [Theory]
@@ -453,7 +453,7 @@ public sealed class DiscordGroupPolicyTests
         var mode = manual ? DiscordCaptureMode.Manual : DiscordCaptureMode.WhileOpen;
         var sample = Probe(Window(1)) with { MatchingOwners = 0 };
         evidence.Reconcile((sample, clock.GetTimestamp()), mode, manual, false, _ => true);
-        var previous = evidence.VerifiedAt;
+        var previous = evidence.SaveGrant;
         Assert.True(evidence.MaySave(previous, _ => true, () => false));
         clock.Advance(1);
         var pending = (sample, clock.GetTimestamp());
@@ -466,7 +466,31 @@ public sealed class DiscordGroupPolicyTests
         clock.Advance(1);
         evidence.Reconcile((sample, clock.GetTimestamp()), mode, manual, false, _ => true);
         Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
-        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => true, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
+    }
+
+    [Fact]
+    public void Continuous_probe_renewals_keep_a_save_grant_until_revocation()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var sample = Probe(Window(1));
+        void Observe() => evidence.Reconcile((sample, clock.GetTimestamp()),
+            DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Observe();
+        long? grant = evidence.SaveGrant;
+        clock.Advance(2);
+        Observe();
+        clock.Advance(2);
+        Observe();
+        Assert.True(evidence.MaySave(grant, _ => true, () => false));
+        Assert.False(evidence.MaySave(grant, _ => true, () => true));
+
+        evidence.Revoke();
+        clock.Advance(1);
+        Observe();
+        Assert.False(evidence.MaySave(grant, _ => true, () => false));
+        Assert.True(evidence.MaySave(evidence.SaveGrant, _ => true, () => false));
     }
 
     [Fact]
@@ -478,7 +502,7 @@ public sealed class DiscordGroupPolicyTests
         void Observe() => evidence.Reconcile((sample, clock.GetTimestamp()),
             DiscordCaptureMode.WhileOpen, false, true, _ => true);
         Observe();
-        long? saveEvidence = evidence.VerifiedAt;
+        long? saveEvidence = evidence.SaveGrant;
         bool MayPublish() => evidence.MaySave(saveEvidence, _ => true, () => false);
         Assert.True(MayPublish());
 
@@ -504,7 +528,7 @@ public sealed class DiscordGroupPolicyTests
         Assert.Equal("existing", File.ReadAllText(existing));
         Assert.False(File.Exists(Path.Combine(directory, "Clip (2).mkv")));
 
-        saveEvidence = evidence.VerifiedAt;
+        saveEvidence = evidence.SaveGrant;
         string path = QuickClip.Gallery.ClipNaming.Publish(staged, directory, "Clip", ".mkv", MayPublish);
         Assert.Equal("Clip (2).mkv", Path.GetFileName(path));
         Assert.Equal("new", File.ReadAllText(path));

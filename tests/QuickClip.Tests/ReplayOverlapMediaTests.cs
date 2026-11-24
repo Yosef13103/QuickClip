@@ -13,6 +13,58 @@ namespace QuickClip.Tests;
 public sealed class ReplayOverlapMediaTests(MediaFixture media)
 {
     [Fact]
+    public async Task Independent_short_saves_keep_their_own_proof_and_can_combine_afterwards()
+    {
+        string root = Directory.CreateDirectory(media.Out("independent-gallery")).FullName;
+        string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
+        var catalog = new ReplaySegmentCatalog(media.Out("independent-sources.sqlite3"));
+        var store = new SharedReplayStore(root, catalog);
+        var (master, _) = await GenerateAsync("independent-master", audio: true);
+        var session = Guid.NewGuid();
+        var gate = new object();
+
+        string Save(SharedReplayStore target, string name, long first, long last)
+        {
+            string path = ClipNaming.ReserveStagingPath(directory, ".mkv");
+            var span = Snapshot(master, path, first, last);
+            var receipt = new ReplaySaveReceipt(path, "Fixture", session, 15, null, TimeSpan.Zero,
+                TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
+                DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
+            return target.PublishSnapshot(receipt, directory, name, () => true, gate, default);
+        }
+
+        string a = Save(store, "startup", 1, 4_043_000);
+        string b = Save(store, "overlap", 2_043_000, 6_043_000);
+        string c = Save(store, "again", 3_043_000, 7_043_000);
+        string[] originals = [a, b, c];
+        var manifests = originals.Select(SharedReplayManifest.Read).ToArray();
+        var sources = manifests.Select(m => Assert.Single(m.VerifiedPaths(root))).ToArray();
+        Assert.Equal(3, sources.Distinct().Count());
+        Assert.All(sources, path => Assert.True(File.Exists(SharedReplayStore.ProofPath(path))));
+        var occupants = originals.Concat(sources).Select(MediaSource.Capture).ToArray();
+
+        string badCatalog = media.Out("independent-unavailable.sqlite3");
+        Directory.CreateDirectory(badCatalog);
+        string fallback = Save(new(root, new(badCatalog)), "fallback", 1, 4_043_000);
+        Assert.EndsWith(".mkv", fallback);
+        Assert.Equal((await FrameHashesAsync(master))[..122], await FrameHashesAsync(fallback));
+        var fallbackInfo = await MediaInfo.ProbeAsync(fallback);
+        Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, fallbackInfo.Audio.Select(a => a.Title));
+
+        var index = new LibraryIndex(media.Out("independent-library.sqlite3"));
+        var settings = new AppSettings { ClipsFolder = root };
+        var rootId = await index.RegisterRootAsync(root);
+        await index.ReconcileAsync(rootId);
+        var service = new ReplayOverlapService(index, catalog);
+        var group = Assert.Single(await service.FindAsync(originals, default));
+        await service.CombineAsync(group, settings, 60, default);
+        var combined = (await index.ReadGalleryAsync(rootId, null)).Single(row => SharedReplayManifest.IsCombinedPath(row.Path));
+        string packed = Assert.Single(SharedReplayManifest.Read(combined.Path).VerifiedPaths(root));
+        await MatchDecodedAsync(master, packed, group.LastUs);
+        foreach (var occupant in occupants) occupant.Verify();
+    }
+
+    [Fact]
     public async Task Gallery_combines_three_clips_with_exact_frames_and_PCM_and_Undo_restores_original_IDs()
     {
         var root = Directory.CreateDirectory(media.Out("union-gallery")).FullName;

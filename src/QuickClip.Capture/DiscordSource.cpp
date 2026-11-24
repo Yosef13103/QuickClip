@@ -56,6 +56,11 @@ bool SameDiscordOwner(const QcGameWindow& a, const QcGameWindow& b)
     return a.handle == b.handle && a.thread == b.thread && a.process == b.process && a.started == b.started;
 }
 
+bool DiscordDisplayCurrent(const QcGameWindow& owner)
+{
+    return owner.monitor && MonitorFromWindow(owner.handle, MONITOR_DEFAULTTONULL) == owner.monitor;
+}
+
 bool DiscordGrantCurrent(int64_t grantUntil)
 {
     LARGE_INTEGER now{};
@@ -97,7 +102,7 @@ bool ValidateDiscordGroup(const QcGameWindow* windows, int count, HWND main)
     bool hasMain = !main;
     for (int i = 0; i < count; ++i) {
         const auto& owner = windows[i];
-        if (!DiscordWindowEligible(owner.handle)) return false;
+        if (!DiscordWindowEligible(owner.handle) || !DiscordDisplayCurrent(owner)) return false;
         if (owner.handle == main) hasMain = true;
         for (int j = 0; j < i; ++j)
             if (windows[j].handle == owner.handle) return false;

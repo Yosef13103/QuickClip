@@ -117,11 +117,13 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     private readonly ActivityClassifier _activity = new();
     private long? _lastSampleAt;
     private long? _verifiedAt;
+    private long _grantVersion;
 
     internal ActivityState Activity => _activity.State;
     internal ProbeResult? Observation { get; private set; }
     internal DiscordGroupDecision Decision { get; private set; } = new(DiscordGroupStatus.Unknown, []);
     internal long? VerifiedAt => _verifiedAt;
+    internal long? SaveGrant => _verifiedAt.HasValue ? _grantVersion : null;
     internal long GrantUntil => _verifiedAt is long at
         ? at + (long)(Lifetime.TotalSeconds * clock.TimestampFrequency) : 0;
     internal TimeSpan Remaining => _verifiedAt is long at ? Lifetime - clock.GetElapsedTime(at) : TimeSpan.Zero;
@@ -135,12 +137,12 @@ internal sealed class DiscordEvidence(TimeProvider clock)
         return elapsed >= TimeSpan.Zero && elapsed < Lifetime;
     }
 
-    internal bool MaySave(long? saveEvidence, Func<WindowOwner, bool> stillCurrent, Func<bool> sourceLost) =>
-        IsCurrent(saveEvidence) && IsCurrent(_verifiedAt) &&
+    internal bool MaySave(long? saveGrant, Func<WindowOwner, bool> stillCurrent, Func<bool> sourceLost) =>
+        saveGrant == _grantVersion && IsCurrent(_verifiedAt) &&
         Decision is { Status: DiscordGroupStatus.Eligible } decision &&
         (decision.Targets.Count > 0 || decision.PlaceholderOnly) &&
         decision.Targets.All(stillCurrent) &&
-        !sourceLost() && IsCurrent(_verifiedAt) && IsCurrent(saveEvidence);
+        !sourceLost() && IsCurrent(_verifiedAt);
 
     internal void Reset(long? discardThrough = null)
     {
@@ -154,6 +156,7 @@ internal sealed class DiscordEvidence(TimeProvider clock)
 
     internal void Revoke()
     {
+        _grantVersion++;
         _verifiedAt = null;
         _group.Reset();
         if (Decision.Status == DiscordGroupStatus.Eligible)
@@ -198,6 +201,7 @@ internal sealed class DiscordEvidence(TimeProvider clock)
                 next = new(DiscordGroupStatus.Eligible, [], PlaceholderOnly: true);
             if (next.Status == DiscordGroupStatus.Eligible && IsCurrent(probe.SubmittedAt))
             {
+                if (!Covers(_verifiedAt, probe.SubmittedAt)) _grantVersion++;
                 _verifiedAt = probe.SubmittedAt;
                 Decision = next;
                 return;

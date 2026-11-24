@@ -41,6 +41,86 @@ internal sealed class SharedReplayStore
 
     internal static string ProofPath(string media) => media + ".proof";
 
+    internal string PublishSnapshot(ReplaySaveReceipt snapshot, string directory, string stem,
+        Func<bool> stillAuthorized, object authorizationGate, CancellationToken token)
+    {
+        string mediaPath = snapshot.Path;
+        string? movedProof = null;
+        bool published = false;
+        bool MayPublish()
+        {
+            token.ThrowIfCancellationRequested();
+            return stillAuthorized();
+        }
+
+        // Reclamation shares this lock. Keep the snapshot owned until either
+        // its manifest or the standalone file has been published.
+        lock (PoolGate)
+        {
+            try
+            {
+                if (!MayPublish()) throw new IOException("The recording source changed before the replay could be saved.");
+                try
+                {
+                    string pool = Path.Combine(SharedReplayManifest.Pool(_root), snapshot.SessionId.ToString("N"));
+                    if (!LibraryFiles.Within(directory, _root) || ClipLibrary.IsSourcePoolPath(directory) ||
+                        ClipLibrary.IsMomentsPath(directory))
+                        throw new InvalidDataException("Shared replay must publish inside the selected clips root.");
+                    MediaProcessing.RequireSafeDirectory(directory);
+                    MediaProcessing.RequireSafeDirectory(pool);
+                    var stagedMedia = MediaSource.Capture(mediaPath);
+                    var stagedProof = MediaSource.Capture(ProofPath(mediaPath));
+                    if (stagedMedia.Stamp.Identity == null || stagedProof.Stamp is not { Identity: not null, Bytes: > 40 and <= 64_001_000 })
+                        throw new InvalidDataException("Replay packet proof is unavailable.");
+                    Directory.CreateDirectory(pool);
+                    string final = Path.Combine(pool, $"source-{Guid.NewGuid():N}.mkv");
+                    _moveSource(mediaPath, final);
+                    mediaPath = final;
+                    File.Move(stagedProof.Path, ProofPath(final));
+                    movedProof = ProofPath(final);
+                    var proof = MediaSource.Capture(movedProof);
+                    if (proof.Stamp != stagedProof.Stamp || MediaSource.Capture(final).Stamp != stagedMedia.Stamp)
+                        throw new InvalidDataException("Replay snapshot identity changed during publication.");
+                    var source = _catalog.Register(snapshot with { Path = final }, proof, stagedMedia.Stamp)
+                        ?? throw new InvalidDataException("Replay snapshot could not be indexed.");
+                    long lastFrameUs = Math.Min(source.LastUs, snapshot.LastFrameTime.Ticks / 10);
+                    var parts = new[] { new ReplaySegmentCatalog.Part(source.Id, source.FirstUs, lastFrameUs) };
+                    var manifest = SharedReplayManifest.FromSources(_root, snapshot.SessionId, snapshot.FirstSourceId,
+                        snapshot.CapturedAt ?? throw new InvalidDataException("Replay capture time is unavailable."),
+                        snapshot.Game, parts, [source]);
+                    _catalog.CreateSelection(manifest.Session, parts, manifest.Id);
+                    string path = manifest.Publish(directory, stem, staged =>
+                        ClipNaming.Publish(staged, directory, stem, SharedReplayManifest.Extension, MayPublish, authorizationGate));
+                    published = true;
+                    return path;
+                }
+                catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is Microsoft.Data.Sqlite.SqliteException or
+                    InvalidDataException or ArgumentException or ExportException or System.Text.Json.JsonException)
+                {
+                    if (!MayPublish()) throw new IOException("The recording source changed before the replay could be saved.", ex);
+                    Log.Essential(DiagnosticCategory.Library, "Replay manifest unavailable; publishing standalone MKV", ex);
+                }
+
+                return ClipNaming.Publish(mediaPath, directory, stem, ".mkv", MayPublish, authorizationGate);
+            }
+            finally
+            {
+                if (!published)
+                {
+                    if (mediaPath != snapshot.Path) DeleteStage(mediaPath);
+                    if (movedProof != null) DeleteStage(movedProof);
+                }
+                DeleteStage(ProofPath(snapshot.Path));
+            }
+        }
+
+        static void DeleteStage(string path)
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) when (LibraryFiles.IsAccessError(ex)) { }
+        }
+    }
+
     internal Result Save(Guid session, long epoch, long fromUs, long toUs,
         string directory, string stem, DateTimeOffset capturedAt, string game,
         WriteRange write, Func<bool> stillAuthorized, object authorizationGate, CancellationToken token = default,
