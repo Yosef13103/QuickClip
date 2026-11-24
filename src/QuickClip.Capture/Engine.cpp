@@ -11,7 +11,10 @@
 #include <cmath>
 #include <ctime>
 #include <cstring>
+#include <limits>
+#include <locale>
 #include <set>
+#include <sstream>
 
 extern "C" {
 #include <libavutil/time.h>
@@ -36,10 +39,11 @@ namespace qc
     // PacketRing
     // ---------------------------------------------------------------------------------------------
 
-    void PacketRing::Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source)
+    void PacketRing::Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source,
+        std::shared_ptr<const DiscordFrameLayout> discordLayout)
     {
         std::lock_guard guard(lock_);
-        entries_.push_back({ packet, stream, timeUs, key, stream == 0 ? ++sequence_ : 0, source });
+        entries_.push_back({ packet, stream, timeUs, key, stream == 0 ? ++sequence_ : 0, source, std::move(discordLayout) });
         bytes_ += packet->size;
         if (stream == 0)
         {
@@ -129,7 +133,7 @@ namespace qc
         {
             if (e.timeUs >= start && e.timeUs <= toUs)
             {
-                result.push_back({ av_packet_clone(e.packet), e.stream, e.timeUs, e.key, e.sequence, e.source });
+                result.push_back({ av_packet_clone(e.packet), e.stream, e.timeUs, e.key, e.sequence, e.source, e.discordLayout });
                 if (!span || e.stream != 0) continue;
                 if (e.timeUs == start && e.key && !span->firstSource) span->firstSource = e.source;
                 if (e.timeUs >= span->lastUs)
@@ -516,6 +520,10 @@ namespace qc
         bool companionMode = false;
         std::mutex companionLock;
         std::vector<QcGameWindow> companionWindows;
+        HWND companionMain = nullptr;
+        DiscordOptions discordOptions;
+        int64_t discordStartupGrant = 0;
+        QcDiscordLayout discordLayout{}; // videoLock; latest published layout transition
         std::atomic<int> companionRevision{0};
         HANDLE gameProcess = nullptr;
         HMONITOR gameMonitor = nullptr;
@@ -541,9 +549,10 @@ namespace qc
             const int64_t last = lastFrameUs;
             if (last != 0 && now - last >= 10'000'000) InvalidateVideoLocked();
         }
-        void PushVideoLocked(AVPacket* packet, int64_t timeUs, bool key, int64_t source, int64_t now)
+        void PushVideoLocked(AVPacket* packet, int64_t timeUs, bool key, int64_t source, int64_t now,
+            std::shared_ptr<const DiscordFrameLayout> frameLayout = {})
         {
-            ring.Push(packet, 0, timeUs, key, source);
+            ring.Push(packet, 0, timeUs, key, source, std::move(frameLayout));
             if (AuthorizedVideo())
             {
                 lastFrameUs = now;
@@ -818,15 +827,38 @@ namespace qc
             VideoPipe pipe;
             GroupCapture group;
             const bool mirrorMode = s->videoOptions.backend == 5;
-            int revision = -1;
+            int revision = -1, publishedRevision = -1;
+            bool started = false;
+            struct SubmittedLayout { int64_t pts = -1; DiscordFrameLayout layout{}; };
+            std::array<SubmittedLayout, 64> submitted{};
+            std::shared_ptr<const DiscordFrameLayout> publishedLayout;
+            std::vector<QcGameWindow> windows;
+            HWND main = nullptr;
+            const auto applyRevision = [&] {
+                if (revision == s->companionRevision) return true;
+                {
+                    // A revision is small, and the capture thread never waits
+                    // for a writer or holds this lock during GPU/WGC work.
+                    std::unique_lock lock(s->companionLock, std::try_to_lock);
+                    if (!lock) return false;
+                    windows = s->companionWindows;
+                    main = s->companionMain;
+                    revision = s->companionRevision;
+                }
+                std::string error;
+                if (!group.Update(windows, main, error)) throw std::runtime_error(error);
+                return true;
+            };
             int64_t lastKey = -1;
             const auto current = [&] {
                 return !s->stop && !s->VideoLost() && s->generation == generation;
             };
             auto fail = [&](const std::string& message) {
-                if (s->startError.empty()) s->startError=message;
                 if (current()) s->InvalidateVideo();
-                SetEvent(s->videoStarted);
+                if (!started) {
+                    s->startError = message;
+                    SetEvent(s->videoStarted);
+                }
                 Log(LogCategory::Capture, "Companion capture stopped safely", LogSeverity::Warning);
             };
             try
@@ -837,14 +869,9 @@ namespace qc
                     std::to_string(monitor.adapter).c_str(),nullptr,0);
                 if(result<0) throw std::runtime_error("Companion GPU allocation failed: "+AvError(result));
                 std::string error;
-                if(!group.Open(device,s->outWidth,s->outHeight,error,mirrorMode))
+                if (!frame || !packet) throw std::runtime_error("Discord video buffers unavailable");
+                if (!group.Open(device, s->outWidth, s->outHeight, s->discordOptions, error, mirrorMode))
                     throw std::runtime_error(error);
-                {
-                    std::lock_guard lock(s->companionLock);
-                    if(!group.Update(s->companionWindows,error))
-                        throw std::runtime_error(error);
-                    revision=s->companionRevision;
-                }
                 if(!pipe.OpenEncoder(*s,s->videoKbps,error,group.Frames()))
                     throw std::runtime_error(error);
                 auto info=std::make_shared<StreamInfo>();
@@ -871,10 +898,11 @@ namespace qc
                     s->frameTimes.clear();
                 }
                 s->lastFrameUs=NowUs();
-                SetEvent(s->videoStarted);
                 int64_t previous=-1;
                 while(current())
                 {
+                    if (!started && !DiscordGrantCurrent(s->discordStartupGrant))
+                        throw std::runtime_error("Discord startup authorization expired");
                     // DWM mirror hosts are HWNDs owned by this capture thread.
                     // Even application-cloaked windows need a message pump; without
                     // it Windows may mark the otherwise healthy app "Not Responding".
@@ -898,21 +926,19 @@ namespace qc
                         continue;
                     }
                     previous=index;
-                    {
-                        std::lock_guard lock(s->companionLock);
-                        if(revision!=s->companionRevision)
-                        {
-                            error.clear();
-                            if(!group.Update(s->companionWindows,error))
-                                throw std::runtime_error(error);
-                            revision=s->companionRevision;
-                        }
-                    }
+                    const int previousRevision = revision;
+                    if (!applyRevision()) continue;
+                    const bool revised = previousRevision != revision;
                     av_frame_unref(frame);
                     error.clear();
-                    if(!group.Render(frame,error)) throw std::runtime_error(error);
+                    DiscordFrameLayout layout{};
+                    layout.status.sourceRevision = revision;
+                    if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant))
+                        throw std::runtime_error(error);
+                    if (revision != s->companionRevision) continue;
+                    submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
                     frame->pts=index;
-                    if(lastKey<0 || index-lastKey>=s->fps)
+                    if (revised || lastKey < 0 || index - lastKey >= s->fps)
                     {
                         frame->pict_type=AV_PICTURE_TYPE_I;
                         lastKey=index;
@@ -924,16 +950,43 @@ namespace qc
                     int rc;
                     while((rc=avcodec_receive_packet(pipe.encoder,packet))==0)
                     {
-                        bool key=(packet->flags&AV_PKT_FLAG_KEY)!=0;
-                        int64_t timeUs=packet->pts*1000000/s->fps;
+                        if (packet->pts < 0) {
+                            av_packet_unref(packet);
+                            continue;
+                        }
+                        const bool key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+                        const int64_t timeUs = packet->pts * 1000000 / s->fps;
+                        const auto& stamp = submitted[static_cast<size_t>(packet->pts) % submitted.size()];
                         {
-                            // Serialize publication with revocation and source generation.
+                            // Serialize publication with revocation and discard
+                            // delayed packets from an older target authorization.
                             std::lock_guard lock(s->videoLock);
-                            if(current() && revision==s->companionRevision)
+                            if (current() && (started || DiscordGrantCurrent(s->discordStartupGrant)) &&
+                                stamp.pts == packet->pts &&
+                                stamp.layout.status.sourceRevision == s->companionRevision &&
+                                (publishedRevision == stamp.layout.status.sourceRevision || key))
+                            {
+                                const bool changed = !publishedLayout || !publishedLayout->SameComposition(stamp.layout);
+                                auto nextLayout = changed ? std::make_shared<const DiscordFrameLayout>(stamp.layout) : publishedLayout;
                                 if (auto* owned = MoveEncodedPacket(packet)) {
-                                    s->PushVideoLocked(owned,timeUs,key,source,NowUs());
+                                    publishedLayout = std::move(nextLayout);
+                                    s->PushVideoLocked(owned, timeUs, key, source, NowUs(), publishedLayout);
+                                    publishedRevision = stamp.layout.status.sourceRevision;
+                                    auto& last = s->discordLayout;
+                                    if (changed)
+                                    {
+                                        const auto sequence = last.sequence + 1;
+                                        last = stamp.layout.status;
+                                        last.sequence = sequence;
+                                        last.frameUs = timeUs;
+                                    }
                                     s->hasVideoOutput = true;
+                                    if (!started) {
+                                        started = true;
+                                        SetEvent(s->videoStarted);
+                                    }
                                 }
+                            }
                         }
                         av_packet_unref(packet);
                     }
@@ -1380,7 +1433,7 @@ namespace qc
 
     Engine::Engine(const QcConfig& c, bool endpointMode, const QcEndpointTrack* endpoints, int endpointCount,
         QcVideoOptions video, const wchar_t* displayIdentity, const QcGameWindow* game,
-        const QcGameWindow* companion, int companionCount)
+        const QcGameWindow* companion, int companionCount, HWND companionMain, const QcDiscordConfig* discord)
         : shared_(std::make_shared<Shared>(static_cast<int64_t>(c.bufferSeconds) * 1000000)),
           monitor_(c.monitorDevice ? c.monitorDevice : L""),
           splitChat_(c.splitChat != 0), splitMusic_(c.splitMusic != 0), micSeparate_(c.micSeparate != 0),
@@ -1388,7 +1441,19 @@ namespace qc
     {
         shared_->videoOptions = video;
         shared_->companionMode = companionCount > 0;
-        if (shared_->companionMode) shared_->companionWindows.assign(companion, companion + companionCount);
+        if (shared_->companionMode)
+        {
+            shared_->companionWindows.assign(companion, companion + companionCount);
+            shared_->companionMain = companionMain;
+            shared_->discordStartupGrant = discord->grantUntil;
+            shared_->discordOptions.mainWidth = std::clamp(discord->mainWidth, DiscordMainWidthMinimum,
+                DiscordMainWidthMaximum);
+            shared_->discordOptions.allowWide = discord->allowWide != 0;
+            if (discord->message && *discord->message)
+                shared_->discordOptions.message.assign(discord->message, wcsnlen_s(discord->message, 160));
+            if (discord->imagePath && wcsnlen_s(discord->imagePath, 32768) < 32768)
+                shared_->discordOptions.imagePath = discord->imagePath;
+        }
         if (displayIdentity) shared_->displayIdentity = displayIdentity;
         if (game) shared_->game = *game;
         for (int i = 0; !endpointMode_ && i < c.micCount; i++)
@@ -1420,7 +1485,7 @@ namespace qc
         // DWM mirrors only authenticated companion sources, never games or desktops.
         if (shared_->videoOptions.backend == 5 &&
             (!shared_->companionMode || shared_->companionWindows.empty() ||
-             shared_->companionWindows.size() > 4))
+             shared_->companionWindows.size() > DiscordMaxSources))
         {
             error = "Discord DWM mirroring requires authorized companion windows.";
             return false;
@@ -1595,41 +1660,38 @@ namespace qc
         else shared_->rebuildRequested = true;
     }
 
-    bool Engine::UpdateCompanionWindows(const QcGameWindow* windows, int count)
+    bool Engine::UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main)
     {
-        if (!shared_->companionMode || !windows || count < 1 || count > 4 ||
-            shared_->stop || shared_->VideoLost()) return false;
-        std::vector<QcGameWindow> next(windows,windows+count);
-        for (const auto& owner : next)
+        const bool placeholderOnly = count == 0 && !main;
+        if (!shared_->companionMode || shared_->stop || shared_->VideoLost() ||
+            (!placeholderOnly && !ValidateDiscordGroup(windows, count, main))) return false;
+        std::vector<QcGameWindow> next, previous;
+        if (!placeholderOnly) next.assign(windows, windows + count);
         {
-            if (!owner.handle || !owner.thread || !owner.process || owner.started <= 0 ||
-                std::count_if(next.begin(),next.end(),[&](const QcGameWindow& other) {
-                    return owner.handle==other.handle; })!=1)
-                return false;
-            DWORD pid=0;
-            if (GetWindowThreadProcessId(owner.handle,&pid)!=owner.thread || pid!=owner.process)
-                return false;
-            HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,owner.process);
-            if (!process) return false;
-            FILETIME created{},exited{},kernel{},user{};
-            bool ok=WaitForSingleObject(process,0)==WAIT_TIMEOUT &&
-                GetProcessTimes(process,&created,&exited,&kernel,&user) &&
-                ((static_cast<uint64_t>(created.dwHighDateTime)<<32)|created.dwLowDateTime)==
-                    static_cast<uint64_t>(owner.started);
-            CloseHandle(process);
-            if (!ok) return false;
+            std::lock_guard lock(shared_->companionLock);
+            const auto& current = shared_->companionWindows;
+            if (main == shared_->companionMain && next.size() == current.size() &&
+                std::equal(next.begin(), next.end(), current.begin(), SameDiscordOwner)) return true;
+            previous = current;
         }
-        std::scoped_lock lock(shared_->videoLock,shared_->companionLock);
+        if (!placeholderOnly && !VerifyDiscordPublishers(windows, count, previous)) return false;
+        std::scoped_lock lock(shared_->videoLock, shared_->companionLock);
         if (shared_->stop || shared_->VideoLost()) return false;
-        if (next.size()==shared_->companionWindows.size() &&
-            std::equal(next.begin(),next.end(),shared_->companionWindows.begin(),[](auto& a,auto& b) {
-                return a.handle==b.handle && a.thread==b.thread &&
-                    a.process==b.process && a.started==b.started; }))
-            return true;
-        shared_->companionWindows=std::move(next);
+        shared_->companionWindows = std::move(next);
+        shared_->companionMain = main;
         ++shared_->companionRevision;
         return true;
     }
+
+    bool Engine::GetDiscordLayout(QcDiscordLayout& layout) const
+    {
+        if (!shared_->companionMode) return false;
+        std::lock_guard lock(shared_->videoLock);
+        if (!shared_->discordLayout.sequence || shared_->VideoLost() || shared_->stop) return false;
+        layout = shared_->discordLayout;
+        return true;
+    }
+
     void Engine::SetCaptureWindow(HWND window, int width, int height, int videoKbps)
     {
         if (shared_->videoOptions.backend >= 3) return; // Only legacy graphs accept HWND changes.
@@ -1859,6 +1921,85 @@ namespace qc
         return released;
     }
 
+    bool Engine::TestDiscordReplayLayout(const std::wstring& inputPath, const std::wstring& outputPath)
+    {
+        AVFormatContext* input = nullptr;
+        if (avformat_open_input(&input, Narrow(inputPath).c_str(), nullptr, nullptr) < 0) return false;
+        const auto demuxer = std::unique_ptr<AVFormatContext, void(*)(AVFormatContext*)>(
+            input, [](AVFormatContext* p) { avformat_close_input(&p); });
+        const int videoIndex = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (videoIndex < 0) return false;
+        const auto* stream = input->streams[videoIndex];
+        if (stream->codecpar->width != 320 || stream->codecpar->height != 180) return false;
+        QcConfig config{};
+        config.fps = 10;
+        config.bufferSeconds = 2;
+        Engine engine(config, false, nullptr, 0, QcVideoOptions{}, nullptr, nullptr);
+        auto& state = *engine.shared_;
+        state.companionMode = true;
+        state.t0 = NowUs() - 2'000'000;
+        state.video = std::make_shared<StreamInfo>();
+        state.video->params = avcodec_parameters_alloc();
+        if (!state.video->params || avcodec_parameters_copy(state.video->params, stream->codecpar) < 0) return false;
+        state.video->timeBase = stream->time_base;
+
+        const auto makeLayout = [](const DiscordLayoutType type, int nativeWidth, int nativeHeight) {
+            auto layout = std::make_shared<DiscordFrameLayout>();
+            layout->status.width = 320;
+            layout->status.height = 180;
+            layout->type = type;
+            layout->crop = {0, 0, 320, 180};
+            const bool available = type != DiscordLayoutType::Placeholder;
+            layout->slots[0] = {1, nativeWidth, nativeHeight, true, available, available};
+            if (available) {
+                auto& slot = layout->slots[0];
+                slot.tile = {0, 0, 320, 180};
+                slot.fitted = FitDiscordSource(slot.tile, nativeWidth, nativeHeight);
+                layout->crop = slot.fitted;
+            }
+            return layout;
+        };
+        const auto initial = makeLayout(DiscordLayoutType::Main, 1920, 1080);
+        const auto hidden = makeLayout(DiscordLayoutType::Placeholder, 0, 0);
+        const auto restored = makeLayout(DiscordLayoutType::Main, 2560, 1080);
+        const auto packet = std::unique_ptr<AVPacket, void(*)(AVPacket*)>(
+            av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
+        if (!packet) return false;
+        while (av_read_frame(input, packet.get()) >= 0) {
+            if (packet->stream_index == videoIndex) {
+                const auto timeUs = av_rescale_q(packet->pts, stream->time_base, AVRational{1, 1'000'000});
+                const auto key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+                auto* owned = MoveEncodedPacket(packet.get());
+                if (!owned) return false;
+                state.ring.Push(owned, 0, timeUs, key, 1, timeUs < 600'000 ? initial : timeUs < 800'000 ? hidden : restored);
+            }
+            av_packet_unref(packet.get());
+        }
+        std::string error;
+        // Exercise the same mux with synthetic PCM throughout the video
+        // transitions, without opening audio endpoints or capture devices.
+        std::vector<float> samples;
+        int audioStream = 1;
+        const auto pushAudio = [&](AVPacket* p) {
+            state.PushAudio(p, audioStream, p->pts * 1'000'000 / SampleRate);
+        };
+        engine.hybridAudio_ = true;
+        if (!engine.playbackMixEncoder_.Open(128, error)) return false;
+        for (const char* name : { "Game", "Chat", "Mic" }) {
+            auto track = std::make_unique<Track>();
+            track->title = name;
+            track->mixer = std::make_unique<TrackMixer>(state.t0);
+            track->mixer->Take(2 * SampleRate, samples);
+            if (!track->encoder.Open(128, error)) return false;
+            if (audioStream == 1) engine.playbackMixEncoder_.Encode(samples, pushAudio);
+            ++audioStream;
+            track->encoder.Encode(samples, pushAudio);
+            engine.tracks_.push_back(std::move(track));
+        }
+        return engine.Save(outputPath, 1, L"Discord Layout Fixture", error, nullptr, nullptr, 0, 1'000'000,
+            nullptr, 450'000);
+    }
+
     bool Engine::TestAuthorizedVideoInvalidation(int backend, bool stall)
     {
         Shared state(30'000'000);
@@ -1905,6 +2046,79 @@ namespace qc
         position.eventUs = 25'000'000;
         state.ring.Position(position);
         return state.VideoLost() && bytes == 0 && position.sequence == 0;
+    }
+
+    static std::string DiscordTimeline(const std::vector<PacketRing::Entry>& entries, int64_t originPts,
+        AVRational timeBase)
+    {
+        std::ostringstream json;
+        json.imbue(std::locale::classic());
+        json.precision(std::numeric_limits<double>::max_digits10);
+        const DiscordFrameLayout* previous = nullptr;
+        for (const auto& entry : entries)
+        {
+            const auto* layout = entry.discordLayout.get();
+            if (!layout || !entry.packet || layout == previous) continue;
+            const auto& status = layout->status;
+            if (!previous)
+                json << "{\"version\":1,\"canvas\":[" << status.width << ',' << status.height <<
+                    "],\"timeBase\":[" << timeBase.num << ',' << timeBase.den << "],\"events\":[";
+            else
+                json << ',';
+            previous = layout;
+
+            // PTS uses the same offset as the muxer. Repeated composition is
+            // implicit through the next transition, even at a retained-ring boundary.
+            constexpr const char* names[] = { "placeholder", "main", "popouts", "mixed" };
+            json << "{\"pts\":" << entry.packet->pts - originPts <<
+                ",\"revision\":" << status.sourceRevision <<
+                ",\"type\":\"" << names[static_cast<int>(layout->type)] << "\",\"crop\":";
+            const auto rect = [&](double x, double y, double w, double h) {
+                json << '[' << x / status.width << ',' << y / status.height << ',' <<
+                    w / status.width << ',' << h / status.height << ']';
+            };
+            rect(layout->crop.x, layout->crop.y, layout->crop.width, layout->crop.height);
+            json << ",\"slots\":[";
+            bool first = true;
+            for (const auto& slot : layout->slots)
+            {
+                if (!slot.id) continue;
+                if (!first) json << ',';
+                first = false;
+                json << "{\"id\":" << slot.id << ",\"role\":\"" << (slot.main ? "main" : "popout") <<
+                    "\",\"native\":[" << slot.width << ',' << slot.height << "],\"available\":" <<
+                    (slot.available ? "true" : "false") << ",\"displayed\":" << (slot.displayed ? "true" : "false");
+                if (slot.displayed)
+                {
+                    const auto& tile = slot.tile;
+                    const auto& fit = slot.fitted;
+                    json << ",\"tile\":";
+                    rect(tile.left, tile.top, tile.right - tile.left, tile.bottom - tile.top);
+                    json << ",\"fitted\":";
+                    rect(fit.x, fit.y, fit.width, fit.height);
+                    // Top, bottom, left, right. Zero-area bars are omitted.
+                    json << ",\"blackBars\":[";
+                    bool firstBar = true;
+                    const auto bar = [&](double x, double y, double w, double h) {
+                        if (w <= 0 || h <= 0) return;
+                        if (!firstBar) json << ',';
+                        firstBar = false;
+                        rect(x, y, w, h);
+                    };
+                    const double right = static_cast<double>(fit.x) + fit.width;
+                    const double bottom = static_cast<double>(fit.y) + fit.height;
+                    bar(tile.left, tile.top, tile.right - tile.left, fit.y - tile.top);
+                    bar(tile.left, bottom, tile.right - tile.left, tile.bottom - bottom);
+                    bar(tile.left, fit.y, fit.x - tile.left, fit.height);
+                    bar(right, fit.y, tile.right - right, fit.height);
+                    json << ']';
+                }
+                json << '}';
+            }
+            json << "]}";
+        }
+        if (previous) json << "]}";
+        return json.str();
     }
 
     bool Engine::Save(const std::wstring& path, int seconds, const std::wstring& title, std::string& error,
@@ -1974,6 +2188,9 @@ namespace qc
         // retroactively make a RAM-only replay crash-resilient.
         const bool matroska = path.size() >= 4 &&
             _wcsicmp(path.c_str() + path.size() - 4, L".mkv") == 0;
+        const auto videoOffset = av_rescale_q(startUs, AVRational{ 1, 1'000'000 }, video->timeBase);
+        const auto discordTimeline = matroska && shared_->companionMode
+            ? DiscordTimeline(entries, videoOffset, video->timeBase) : std::string{};
         AVFormatContext* out = nullptr;
         int ret = avformat_alloc_output_context2(&out, nullptr,
             matroska ? "matroska" : "mp4", utf8.c_str());
@@ -2009,6 +2226,8 @@ namespace qc
         }
         if (!title.empty()) av_dict_set(&out->metadata, "title", Narrow(title).c_str(), 0);
         av_dict_set(&out->metadata, "comment", "Recorded with QuickClip", 0);
+        if (!discordTimeline.empty())
+            av_dict_set(&out->metadata, "QUICKCLIP_DISCORD_LAYOUT", discordTimeline.c_str(), 0);
         // QPC identifies the first retained keyframe. Map it to UTC using the recording session's clock anchor.
         std::time_t capturedAt = static_cast<std::time_t>((shared_->startedUtcUs + startUs) / 1000000);
         std::tm utc{};

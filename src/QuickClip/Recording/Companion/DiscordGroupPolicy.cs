@@ -2,13 +2,15 @@ namespace QuickClip.Recording.Companion;
 
 internal enum DiscordCaptureMode { Disabled, DuringCalls, WhileOpen, Manual }
 internal enum DiscordGroupStatus { Disabled, GamePriority, Waiting, Unknown, TooManyWindows, Eligible }
-internal sealed record DiscordGroupDecision(DiscordGroupStatus Status, IReadOnlyList<WindowOwner> Targets);
+internal sealed record DiscordGroupDecision(DiscordGroupStatus Status, IReadOnlyList<WindowOwner> Targets,
+    WindowOwner? Main = null, bool PlaceholderOnly = false);
 
 // Pure policy; authorization and observation are separate, and this never starts capture.
 // Preserve a stable primary window and existing pop-out order across observations.
 internal sealed class DiscordGroupPolicy
 {
-    internal const int MaxWindows = 4;
+    internal const int MaxPopouts = 4;
+    internal const int MaxWindows = MaxPopouts + 1;
 
     // For a short, incomplete window-probe transition, keep only previously
     // authorized, currently valid HWNDs. Never grant new sources here.
@@ -22,20 +24,35 @@ internal sealed class DiscordGroupPolicy
             return null;
         var verified = previous.Targets.Where(stillCurrent).Distinct().ToArray();
         return verified.Length is >= 1 and <= MaxWindows
-            ? new(DiscordGroupStatus.Eligible, verified) : null;
+            ? new(DiscordGroupStatus.Eligible, verified,
+                previous.Main is { } main && verified.Contains(main) ? main : null) : null;
+    }
+
+    internal static DiscordGroupDecision ApplySelection(DiscordGroupDecision group, DiscordCompositionOptions options)
+    {
+        if (group.Status != DiscordGroupStatus.Eligible ||
+            options is { DiscordIncludeMainWindow: true, DiscordIncludePopouts: true }) return group;
+        var selected = group.Targets.Where(owner => owner == group.Main
+            ? options.DiscordIncludeMainWindow : options.DiscordIncludePopouts).ToArray();
+        if (selected.Length == group.Targets.Count) return group;
+        return selected.Length == 0 ? new(DiscordGroupStatus.Waiting, []) :
+            new(DiscordGroupStatus.Eligible, selected, options.DiscordIncludeMainWindow ? group.Main : null);
     }
     private readonly List<WindowOwner> _order = [];
+    private WindowOwner? _main;
     private bool _activeCall;
 
     internal void Reset()
     {
         _order.Clear();
+        _main = null;
         _activeCall = false;
     }
 
     public DiscordGroupDecision Decide(bool master, DiscordCaptureMode mode, bool appAuthorized,
         bool gameOrManualDesktop, bool manualRequested, ActivityState activity,
-        ProbeResult observation, bool fresh, Func<WindowOwner, bool> stillCurrent)
+        ProbeResult observation, bool fresh, Func<WindowOwner, bool> stillCurrent,
+        DiscordCompositionOptions? options = null)
     {
         DiscordGroupDecision Clear(DiscordGroupStatus status)
         {
@@ -60,20 +77,35 @@ internal sealed class DiscordGroupPolicy
             return Clear(DiscordGroupStatus.Disabled);
 
         var targets = observation.Targets.Distinct().ToArray();
-        if (targets.Length != observation.Targets.Length ||
+        if (targets.Length != observation.Targets.Length || targets.Select(t => t.Handle).Distinct().Count() != targets.Length ||
             targets.Any(t => t.Handle == IntPtr.Zero || t.Started == 0 || t.ProcessId == 0 ||
                 t.ThreadId == 0 || !stillCurrent(t)))
             return Clear(DiscordGroupStatus.Unknown);
-        if (targets.Length == 0) return Clear(DiscordGroupStatus.Waiting);
-        if (targets.Length > MaxWindows) return Clear(DiscordGroupStatus.TooManyWindows);
         // Do not silently reuse a slot if the same HWND has a changed owner.
         if (_order.Any(old => targets.Any(t => t.Handle == old.Handle && t != old)))
             return Clear(DiscordGroupStatus.Unknown);
+        options ??= DiscordCompositionOptions.Default;
+        // Keep already observed hidden windows authorized. An unseen hidden widget
+        // cannot start capture or enter an existing session.
+        if (observation.Visible is { } visible)
+            targets = targets.Where(t => visible.Contains(t) || _order.Contains(t)).ToArray();
+        if (_main is not { } oldMain || !targets.Contains(oldMain))
+        {
+            var candidates = observation.MainCandidates.Where(targets.Contains).Take(2).ToArray();
+            if (candidates.Length > 1) return Clear(DiscordGroupStatus.Unknown);
+            _main = candidates.Length == 1 ? candidates[0] : null;
+        }
         _order.RemoveAll(t => !targets.Contains(t));
-        foreach (var target in targets)
+        foreach (var target in targets.OrderBy(t => t.Started).ThenBy(t => t.Handle.ToInt64()))
             if (!_order.Contains(target)) _order.Add(target);
+        var selected = _order.Where(t => t == _main ? options.DiscordIncludeMainWindow : options.DiscordIncludePopouts).ToArray();
+        if (selected.Length == 0) return Clear(DiscordGroupStatus.Waiting);
+        if (selected.Count(t => t != _main) > MaxPopouts) return Clear(DiscordGroupStatus.TooManyWindows);
+        var main = options.DiscordIncludeMainWindow ? _main : null;
+        if (main is { } currentMain)
+            selected = [currentMain, .. selected.Where(t => t != currentMain)];
         _activeCall = mode == DiscordCaptureMode.DuringCalls;
-        return new(DiscordGroupStatus.Eligible, _order.ToArray());
+        return new(DiscordGroupStatus.Eligible, selected, main);
     }
 }
 
@@ -90,6 +122,8 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     internal ProbeResult? Observation { get; private set; }
     internal DiscordGroupDecision Decision { get; private set; } = new(DiscordGroupStatus.Unknown, []);
     internal long? VerifiedAt => _verifiedAt;
+    internal long GrantUntil => _verifiedAt is long at
+        ? at + (long)(Lifetime.TotalSeconds * clock.TimestampFrequency) : 0;
     internal TimeSpan Remaining => _verifiedAt is long at ? Lifetime - clock.GetElapsedTime(at) : TimeSpan.Zero;
 
     internal bool IsCurrent(long? submittedAt) => Covers(submittedAt, clock.GetTimestamp());
@@ -104,7 +138,8 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     internal bool MaySave(long? saveEvidence, Func<WindowOwner, bool> stillCurrent, Func<bool> sourceLost) =>
         IsCurrent(saveEvidence) && IsCurrent(_verifiedAt) &&
         Decision is { Status: DiscordGroupStatus.Eligible } decision &&
-        decision.Targets.Count > 0 && decision.Targets.All(stillCurrent) &&
+        (decision.Targets.Count > 0 || decision.PlaceholderOnly) &&
+        decision.Targets.All(stillCurrent) &&
         !sourceLost() && IsCurrent(_verifiedAt) && IsCurrent(saveEvidence);
 
     internal void Reset(long? discardThrough = null)
@@ -126,9 +161,11 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     }
 
     internal void Reconcile((ProbeResult Sample, long SubmittedAt)? completion, DiscordCaptureMode mode,
-        bool manualRequested, bool capturing, Func<WindowOwner, bool> stillCurrent)
+        bool manualRequested, bool capturing, Func<WindowOwner, bool> stillCurrent,
+        DiscordCompositionOptions? options = null)
     {
         var previous = Decision;
+        options ??= DiscordCompositionOptions.Default;
         var next = previous;
         if (completion is { } probe && (_lastSampleAt is not long last || probe.SubmittedAt > last))
         {
@@ -146,7 +183,19 @@ internal sealed class DiscordEvidence(TimeProvider clock)
             }
 
             next = _group.Decide(true, mode, true, false, manualRequested,
-                Activity, sample, complete, stillCurrent);
+                Activity, sample, complete, stillCurrent, options);
+            // A previously authorized Discord session can outlive its last HWND.
+            // Only a fresh complete probe confirming Discord still running may
+            // renew a placeholder-only state. Never start capture from no windows.
+            if (capturing && previous.Status == DiscordGroupStatus.Eligible &&
+                (previous.Targets.Count > 0 || previous.PlaceholderOnly) &&
+                IsCurrent(_verifiedAt) && complete && sample.Processes > 0 &&
+                sample.Targets.Length == 0 && next.Status == DiscordGroupStatus.Waiting &&
+                (options.DiscordIncludeMainWindow || options.DiscordIncludePopouts) &&
+                (mode is DiscordCaptureMode.WhileOpen ||
+                 mode == DiscordCaptureMode.Manual && manualRequested ||
+                 mode == DiscordCaptureMode.DuringCalls && Activity is ActivityState.LikelyConnected or ActivityState.Leaving))
+                next = new(DiscordGroupStatus.Eligible, [], PlaceholderOnly: true);
             if (next.Status == DiscordGroupStatus.Eligible && IsCurrent(probe.SubmittedAt))
             {
                 _verifiedAt = probe.SubmittedAt;
@@ -158,14 +207,18 @@ internal sealed class DiscordEvidence(TimeProvider clock)
         }
         else if (previous.Status == DiscordGroupStatus.Eligible)
         {
-            if (IsCurrent(_verifiedAt) && previous.Targets.All(stillCurrent) && IsCurrent(_verifiedAt)) return;
+            if (IsCurrent(_verifiedAt) && previous.Targets.All(stillCurrent) && IsCurrent(_verifiedAt))
+            {
+                Decision = DiscordGroupPolicy.ApplySelection(previous, options);
+                return;
+            }
             next = new(DiscordGroupStatus.Unknown, []);
         }
 
         // A failed probe can only shrink the current group. Its deadline stays
         // tied to the last eligible sample, even when the same result is read again.
         if (capturing && _verifiedAt is long verifiedAt && IsCurrent(verifiedAt) &&
-            DiscordGroupPolicy.HoldVerifiedSurvivors(previous, next.Status,
+            DiscordGroupPolicy.HoldVerifiedSurvivors(DiscordGroupPolicy.ApplySelection(previous, options), next.Status,
                 clock.GetElapsedTime(verifiedAt), stillCurrent) is { } held && IsCurrent(verifiedAt))
         {
             Decision = held;

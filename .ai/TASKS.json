@@ -576,7 +576,8 @@
         "docs/wave2-owner-followup-2.md#final-stabilization-candidate-in-draft-88",
         "Isolated replay integration from aa1d676 combines shared saves, Discord publication expiry, pinned sources and the Matroska duration fallback. Candidate-specific local results and remaining hardware and rollback gates are in .quickclip-local/agent/evidence/replay-integration/.",
         "Replay safety follow-up from 383f23e serializes source publication, bounds dense plans with a standalone fallback, verifies original pools across retained Gallery roots, and restricts each save to its current source epoch. Local evidence and pending owner checks are in .quickclip-local/agent/evidence/replay-safety-followup/REPORT.md on the follow-up checkout.",
-        "The isolated Wave B foundation combines the performance and replay-safety changes, with an Editor startup retry and shared playback bound to the verified playlist entry. Candidate validation and remaining gates are recorded in .quickclip-local/agent/evidence/foundation-compose/."
+        "The isolated Wave B foundation combines the performance and replay-safety changes, with an Editor startup retry and shared playback bound to the verified playlist entry. Candidate validation and remaining gates are recorded in .quickclip-local/agent/evidence/foundation-compose/.",
+        "The isolated Discord compositor branch combines verified settings with fixed-canvas composition and frame-aligned replay metadata. Candidate-specific evidence and pending owner checks are in .quickclip-local/agent/evidence/discord-compositor/integration-verification.md."
       ],
       "blocker": null,
       "next_action": "Review #88 and run supervised acceptance at the pinned draft head."

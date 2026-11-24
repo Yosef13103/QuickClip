@@ -1,5 +1,5 @@
 #pragma once
-#include "QcGameWindow.h"
+#include "DiscordSource.h"
 #include <string>
 extern "C" {
 #include <libavutil/frame.h>
@@ -31,9 +31,9 @@ public:
     GroupCapture(const GroupCapture&) = delete;
     GroupCapture& operator=(const GroupCapture&) = delete;
     bool Open(AVBufferRef* device, int outputWidth, int outputHeight,
-        std::string& error, bool cloakedSources = false);
-    bool Update(const std::vector<QcGameWindow>& targets, std::string& error);
-    bool Render(AVFrame* frame, std::string& error);
+        const DiscordOptions& options, std::string& error, bool cloakedSources);
+    bool Update(const std::vector<QcGameWindow>& targets, HWND main, std::string& error);
+    bool Render(AVFrame* frame, DiscordFrameLayout& layout, std::string& error, int64_t startupGrant);
     AVBufferRef* Frames() const;
 private:
     struct Impl;

@@ -77,6 +77,31 @@ No global display, VRR, NVIDIA, audio or Windows settings are changed. No object
 
 For each experiment use the same harmless text document, typing sequence, local non-private 60 fps video, monitor/refresh and app layout. Compare recorder off, DDA native P4, DDA native P3, DDA scaled P3, WGC, then Moments manually. Run only one recorder. Observe both displays and video cadence. When event logging is enabled, correlate the time with capture restart events. Repeat twice with the order reversed. Record 3D/Copy/Video Encode/Video Decode graphs separately. Do not toggle global VRR/HDR/driver settings to make a result disappear. Report observable darkening/stutter separately from counter differences.
 
+## Discord replay layout metadata
+
+Personal replay MKVs carry the `QUICKCLIP_DISCORD_LAYOUT` format tag when Discord
+composition supplies frame layout data. Version 1 stores the encoded canvas as
+`[width,height]`, the encoder clock as `timeBase: [numerator,denominator]`, and
+composition transitions in presentation order. Each transition's `pts` uses the
+same zero-based offset as the saved video packets, before Matroska timestamp
+rounding. The first retained picture supplies the initial layout even when the
+transition that created it predates the save range.
+
+Each event records its layout type, authorization revision, normalized crop
+region, and authorized slots. A slot ID stays with the same verified window
+while authorized within a recording session. An available fourth pop-out can
+have `displayed: false` in the mixed layout. Displayed slots include native
+dimensions, normalized allocation, fitted content, and black bars inside the
+allocation. All normalized rectangles use `[x,y,width,height]` relative to the
+encoded canvas. Space outside drawn content is cleared to black. The tag stores
+geometry and session-local slot numbers only.
+
+Shared replay manifests retain the tag in each original MKV. A consumer must
+apply the layout active at each slice's in-point, then map its subsequent
+transitions by subtracting `FirstUs - SourceFirstUs` and adding the preceding
+slices' duration. Trimmed and stitched exports omit the source tag. Editor
+automatic crop suggestions and transformed-export layout metadata are pending.
+
 ## Acceptance still requiring supervised use
 
 - Confirm no yellow monitor indicator with scaled 60 fps Duplication and explicitly chosen high-rate Duplication. WGC/game-window indicator remains a Windows 10 limitation.

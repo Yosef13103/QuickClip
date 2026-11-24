@@ -86,6 +86,51 @@ internal sealed class AppSettings
     public Recording.Companion.DiscordCaptureMode DiscordCaptureMode { get; set; } =
         Recording.Companion.DiscordCaptureMode.DuringCalls;
 
+    internal const int DiscordMainWidthMinimum = 60;
+    internal const int DiscordMainWidthMaximum = 85;
+    internal const int DiscordMainWidthDefault = 75;
+    internal const string DiscordDefaultLayoutAspectRatio = "21:9";
+    internal const string DiscordStandardLayoutAspectRatio = "16:9";
+    internal const string DiscordMessagePlaceholder = "Message";
+    internal const string DiscordImagePlaceholder = "CustomImage";
+    internal const string DiscordDefaultPlaceholderText = "Discord is minimized";
+
+    private int _discordMainWindowWidthPercent = DiscordMainWidthDefault;
+    private string _discordMaxLayoutAspectRatio = DiscordDefaultLayoutAspectRatio;
+    private string _discordPlaceholderMode = DiscordMessagePlaceholder;
+    private string _discordPlaceholderText = DiscordDefaultPlaceholderText;
+    private string _discordPlaceholderImagePath = "";
+
+    public bool DiscordIncludeMainWindow { get; set; } = true;
+    public bool DiscordIncludePopouts { get; set; } = true;
+    public int DiscordMainWindowWidthPercent
+    {
+        get => _discordMainWindowWidthPercent;
+        set => _discordMainWindowWidthPercent = Math.Clamp(value, DiscordMainWidthMinimum, DiscordMainWidthMaximum);
+    }
+    public string DiscordMaxLayoutAspectRatio
+    {
+        get => _discordMaxLayoutAspectRatio;
+        set => _discordMaxLayoutAspectRatio = value == DiscordStandardLayoutAspectRatio
+            ? DiscordStandardLayoutAspectRatio : DiscordDefaultLayoutAspectRatio;
+    }
+    public string DiscordPlaceholderMode
+    {
+        get => _discordPlaceholderMode;
+        set => _discordPlaceholderMode = value == DiscordImagePlaceholder
+            ? DiscordImagePlaceholder : DiscordMessagePlaceholder;
+    }
+    public string DiscordPlaceholderText
+    {
+        get => _discordPlaceholderText;
+        set => _discordPlaceholderText = string.IsNullOrWhiteSpace(value) ? DiscordDefaultPlaceholderText : value.Trim();
+    }
+    public string DiscordPlaceholderImagePath
+    {
+        get => _discordPlaceholderImagePath;
+        set => _discordPlaceholderImagePath = DiscordPlaceholderImage.LocalImagePath(value) ?? "";
+    }
+
     // Preserve the original physical-display grant without broadening it on upgrade.
     // New Personal profiles require explicit per-display consent. Existing serialized
     // defaults and legacy whitelists retain their previous permission decisions.

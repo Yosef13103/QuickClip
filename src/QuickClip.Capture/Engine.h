@@ -5,6 +5,7 @@
 
 #include "Audio.h"
 #include "QcGameWindow.h"
+#include "DiscordSource.h"
 #include <deque>
 #include <map>
 #include <memory>
@@ -131,6 +132,7 @@ namespace qc
             bool key;
             int64_t sequence;
             int64_t source;
+            std::shared_ptr<const DiscordFrameLayout> discordLayout;
         };
 
         static constexpr int MaxAudioStreams = 17;
@@ -140,7 +142,8 @@ namespace qc
         explicit PacketRing(int64_t windowUs) : windowUs_(windowUs) {}
         ~PacketRing() { Clear(); }
 
-        void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0);
+        void Push(AVPacket* packet, int stream, int64_t timeUs, bool key, int64_t source = 0,
+            std::shared_ptr<const DiscordFrameLayout> discordLayout = {});
         /// New packet references, aligned to a keyframe. Bounded requests round the start forward.
         std::vector<Entry> Snapshot(int64_t fromUs, int64_t toUs, int64_t& startUs,
             QcReplaySpan* span = nullptr, QcReplayAnchor* anchors = nullptr, int count = 0,
@@ -177,7 +180,8 @@ namespace qc
     public:
         Engine(const QcConfig& config, bool endpointMode, const QcEndpointTrack* endpoints, int endpointCount,
             QcVideoOptions video, const wchar_t* displayIdentity, const QcGameWindow* game,
-            const QcGameWindow* companion = nullptr, int companionCount = 0);
+            const QcGameWindow* companion = nullptr, int companionCount = 0, HWND companionMain = nullptr,
+            const QcDiscordConfig* discord = nullptr);
         ~Engine();
         bool Start(std::string& error, bool& windowUnavailable);
         /// Desktop records everything but `desktopExclude`'s process tree (nothing when that is 0) plus the trees of
@@ -203,9 +207,11 @@ namespace qc
         bool HasVideoOutput() const;
         static bool TestAuthorizedVideoInvalidation(int backend, bool stall);
         static bool TestStoppedReplayOwnership();
+        static bool TestDiscordReplayLayout(const std::wstring& inputPath, const std::wstring& outputPath);
         /// Records `window` (a game's) instead of the monitor, at this size and bitrate; null goes back to the monitor.
         void SetCaptureWindow(HWND window, int width, int height, int videoKbps);
-        bool UpdateCompanionWindows(const QcGameWindow* windows, int count);
+        bool UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main);
+        bool GetDiscordLayout(QcDiscordLayout& layout) const;
         /// Tests: makes the capture thread hang for this long, as a stuck capture call would.
         void TestFreezeVideo(int ms);
         /// Tests: counts keyframes smaller than this as a flat picture (0 = the normal limit).

@@ -494,7 +494,7 @@ internal sealed partial class Recorder
 
     private CaptureEngine.StartResult StartCore(string? display = null, CaptureEngine.MonitorBackend? fixedBackend = null,
         string? displayIdentity = null, WindowOwner? gameOwner = null, string? gameId = null,
-        IReadOnlyList<WindowOwner>? companion = null)
+        Companion.DiscordGroupDecision? companion = null, Companion.DiscordCompositionOptions? discordComposition = null)
     {
         var s = AppSettings.Current;
         Error = null;
@@ -533,10 +533,12 @@ internal sealed partial class Recorder
             // The aspect ratio is for the monitor: a game recorded by its window is taken as it is.
             string aspect = videoOptions.Aspect;
             bool gameWindow = backend == CaptureEngine.MonitorBackend.GameWindowGraphics;
-            bool cloakedMirror = companion is { Count: >= 1 and <= 4 } && s.DiscordCloakedMirror &&
+            bool cloakedMirror = companion != null && s.DiscordCloakedMirror &&
                 Environment.OSVersion.Version.Build < 20348;
-            int sourceWidth = companion == null ? monitor!.Width : 1920;
-            int sourceHeight = companion == null ? monitor!.Height : 1080;
+            var (sourceWidth, sourceHeight) = companion == null ? (monitor!.Width, monitor.Height)
+                : (discordComposition ?? Companion.DiscordCompositionOptions.Default).InitialCanvas(companion,
+                    videoOptions.Resolution, Companion.ActivityProbe.IsDrawable,
+                    owner => Companion.ActivityProbe.DrawableDimensions(owner, cloakedMirror));
             if (gameWindow && gameOwner is { } owner)
             {
                 (sourceWidth, sourceHeight) = GameDetector.WindowSize(owner.Handle);
@@ -568,7 +570,8 @@ internal sealed partial class Recorder
                 RecordingPresets.AudioKbps, videoOptions.ReplaySeconds, s.CaptureCursor, splitChat, splitMusic, mics, separateMics, endpoints,
                 new() { Backend = cloakedMirror ? CaptureEngine.MonitorBackend.DiscordDwmMirror : backend,
                     Preset = videoOptions.NvencPreset, Diagnostics = s.RecordingDiagnostics ? 1 : 0 },
-                displayIdentity, gameOwner, companion);
+                displayIdentity, gameOwner, companion, discordComposition,
+                companion == null ? 0 : _discordEvidence.GrantUntil);
             Error = result.Error;
             if (Error != null)
             {
@@ -598,7 +601,7 @@ internal sealed partial class Recorder
             // recording HUD is placed on a physical display. Never pass "Discord"
             // as its device name: ClipNotificationOverlay requires a real GDI
             // display such as \\.\DISPLAY2.
-            _captureDevice = ResolveFeedbackDisplay(companion, monitor?.DeviceName, Monitors.ForWindow);
+            _captureDevice = ResolveFeedbackDisplay(companion?.Targets, monitor?.DeviceName, Monitors.ForWindow);
             _captureDisplayIdentity = displayIdentity;
             _captureMicrophones = QuickClip.Shell.MicrophoneIndicatorSignal.SelectedMicrophones(s);
             _actualMonitorName = companion != null ? "Discord" :

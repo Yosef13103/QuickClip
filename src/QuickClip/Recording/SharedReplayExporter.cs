@@ -130,6 +130,8 @@ internal static class SharedReplayExporter
                     (Path.GetExtension(output).Equals(".mp4", StringComparison.OrdinalIgnoreCase)
                         ? "handler_name=" : "title=") + name]);
         }
+        // Logical trims and stitched sources need a new frame timeline.
+        args.AddRange(["-metadata", "QUICKCLIP_DISCORD_LAYOUT="]);
         args.AddRange(["-metadata", "creation_time=" +
             manifest.CapturedAt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)]);
         if (Path.GetExtension(output).Equals(".mp4", StringComparison.OrdinalIgnoreCase))

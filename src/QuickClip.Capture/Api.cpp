@@ -1,6 +1,8 @@
 // C API used by the QuickClip app (see QuickClip/Recording/CaptureEngine.cs).
 #include "Engine.h"
 #include "GroupCapture.h"
+#include "DiscordPlaceholder.h"
+#include <objbase.h>
 #include <algorithm>
 #include <cmath>
 #include <future>
@@ -78,14 +80,15 @@ namespace
 
     int StartEngine(const QcConfig& config, bool endpointMode, const QcEndpointTrack* endpoints, int count, wchar_t* error, int length,
         QcVideoOptions video = {}, const wchar_t* displayIdentity = nullptr, const QcGameWindow* game = nullptr,
-        const QcGameWindow* companion = nullptr, int companionCount = 0)
+        const QcGameWindow* companion = nullptr, int companionCount = 0, HWND companionMain = nullptr,
+        const QcDiscordConfig* discord = nullptr)
     {
         std::unique_lock guard(g_engineLock);
         DrainMicrophoneTest();
         g_engine.reset();
         try
         {
-            auto engine = std::make_unique<qc::Engine>(config, endpointMode, endpoints, count, video, displayIdentity, game, companion, companionCount);
+            auto engine = std::make_unique<qc::Engine>(config, endpointMode, endpoints, count, video, displayIdentity, game, companion, companionCount, companionMain, discord);
             std::string message;
             bool windowUnavailable = false;
             if (engine->Start(message, windowUnavailable))
@@ -376,16 +379,20 @@ extern "C"
 
 
     // Companion acquisition is isolated from all monitor capture backends.
-    __declspec(dllexport) int qc_start_companion(const QcConfig* config, const QcEndpointTrack* endpoints,
-        int count, const QcVideoOptions* video, const QcGameWindow* windows, int windowCount,
-        wchar_t* error, int errorLength)
+    __declspec(dllexport) int qc_start_discord_group(const QcConfig* config, const QcEndpointTrack* endpoints,
+        int count, const QcVideoOptions* video, const QcGameWindow* windows, int windowCount, HWND main,
+        const QcDiscordConfig* discord, wchar_t* error, int errorLength)
     {
-        if (!config || !video || !windows || windowCount < 1 || windowCount > 4 ||
-            video->backend >= GameWindowGraphicsBackend ||
+        if (!config || !video || !discord ||
+            (discord->allowWide != 0 && discord->allowWide != 1) ||
+            video->backend < 0 || video->backend > 5 ||
             count < -1 || count > 16 || (count > 0 && !endpoints) ||
             video->nvencPreset < 0 || video->nvencPreset > 2 ||
-            config->outWidth < 64 || config->outWidth > 4096 ||
-            config->outHeight < 64 || config->outHeight > 4096 ||
+            config->outWidth < 64 || config->outWidth > qc::DiscordMaxDimension ||
+            config->outHeight < 64 || config->outHeight > qc::DiscordMaxDimension ||
+            config->outWidth * config->outHeight > qc::DiscordCanvasPixelBudget ||
+            config->outWidth > (discord->allowWide ? qc::DiscordMaximumWidth(config->outHeight) :
+                qc::DiscordStandardWidth(config->outHeight)) ||
             (config->outWidth & 7) || (config->outHeight & 1))
         {
             CopyError("Invalid companion capture configuration.", error, errorLength);
@@ -407,30 +414,33 @@ extern "C"
                     return 0;
                 }
         }
-        for (int i = 0; i < windowCount; ++i)
+        try
         {
-            const auto& w = windows[i];
-            if (!w.handle || !w.thread || !w.process || w.started <= 0)
-            {
-                CopyError("Companion window identity is missing.", error, errorLength);
-                return 0;
-            }
-            for (int j = 0; j < i; ++j)
-                if (windows[j].handle == w.handle)
-                {
-                    CopyError("Duplicate companion window.", error, errorLength);
-                    return 0;
-                }
+            if (qc::DiscordGrantCurrent(discord->grantUntil) &&
+                qc::ValidateDiscordGroup(windows, windowCount, main) &&
+                qc::VerifyDiscordPublishers(windows, windowCount) &&
+                qc::DiscordGrantCurrent(discord->grantUntil))
+                return StartEngine(*config, count >= 0, endpoints, std::max(0, count),
+                    error, errorLength, *video, nullptr, nullptr, windows, windowCount, main, discord);
         }
-        return StartEngine(*config, count >= 0, endpoints, std::max(0, count),
-            error, errorLength, *video, nullptr, nullptr, windows, windowCount);
+        catch (const std::exception&) {}
+        CopyError(qc::DiscordGrantCurrent(discord->grantUntil)
+            ? "Discord window identity or publisher could not be verified."
+            : "Discord startup authorization expired.", error, errorLength);
+        return 0;
     }
 
-    __declspec(dllexport) int qc_update_companion(const QcGameWindow* windows, int count)
+    __declspec(dllexport) int qc_update_discord_group(const QcGameWindow* windows, int count, HWND main)
     {
-        if (!windows || count < 1 || count > 4) return 0;
         std::shared_lock guard(g_engineLock);
-        return g_engine && g_engine->UpdateCompanionWindows(windows, count) ? 1 : 0;
+        try { return g_engine && g_engine->UpdateCompanionWindows(windows, count, main) ? 1 : 0; }
+        catch (const std::exception&) { return 0; }
+    }
+
+    __declspec(dllexport) int qc_get_discord_layout(QcDiscordLayout* layout)
+    {
+        std::shared_lock guard(g_engineLock);
+        return layout && g_engine && g_engine->GetDiscordLayout(*layout) ? 1 : 0;
     }
 
     __declspec(dllexport) int qc_start_with_display(const QcConfig* config, const QcEndpointTrack* endpoints, int count,
@@ -758,6 +768,23 @@ extern "C"
     __declspec(dllexport) int qc_test_stopped_replay_ownership()
     {
         return qc::Engine::TestStoppedReplayOwnership();
+    }
+
+    __declspec(dllexport) int qc_test_discord_replay_layout(const wchar_t* input, const wchar_t* output)
+    {
+        try { return input && output && qc::Engine::TestDiscordReplayLayout(input, output) ? 1 : 0; }
+        catch (...) { return 0; }
+    }
+
+    __declspec(dllexport) int qc_test_discord_placeholder(const wchar_t* path, int* width, int* height)
+    {
+        if (!path || !width || !height) return 0;
+        const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const auto pixels = qc::ReadDiscordPlaceholder(path);
+        if (SUCCEEDED(com)) CoUninitialize();
+        *width = pixels.width;
+        *height = pixels.height;
+        return !pixels.bgra.empty();
     }
 
     // Hardware-free test of the exact range snapshot path used by shared MKV

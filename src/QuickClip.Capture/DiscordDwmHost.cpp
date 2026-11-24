@@ -1,4 +1,5 @@
 #include "DiscordDwmHost.h"
+#include "DiscordLayout.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -6,7 +7,7 @@
 namespace qc {
 namespace {
 constexpr wchar_t HostClass[] = L"QuickClipDiscordDwmMirrorHost";
-constexpr int MaxDimension = 4096;
+constexpr int MaxDimension = DiscordMaxSourceDimension; // Same pixel-bounded limit as WGC inputs.
 
 int64_t StartTime(HANDLE process)
 {
@@ -63,7 +64,7 @@ void DiscordDwmHost::Close()
     sourceSize_={};destination_={};lastRefresh_=0;layoutInitialized_=false;
 }
 
-bool DiscordDwmHost::Open(const QcGameWindow& source, int width, int height, std::string& error)
+bool DiscordDwmHost::Open(const QcGameWindow& source, int width, int height, std::string& error, int64_t pixelBudget)
 {
     Close();
     try {
@@ -113,7 +114,7 @@ bool DiscordDwmHost::Open(const QcGameWindow& source, int width, int height, std
         capture_.thread=GetWindowThreadProcessId(host_,&pid);
         capture_.process=pid;
         capture_.started=StartTime(GetCurrentProcess());
-        if(!capture_.thread || pid!=GetCurrentProcessId() || !Refresh(error))
+        if(!capture_.thread || pid!=GetCurrentProcessId() || !Refresh(error, pixelBudget))
             throw std::runtime_error(error.empty() ? "Discord mirror initialization failed" : error);
         return true;
     } catch(const std::exception& ex) {
@@ -123,7 +124,7 @@ bool DiscordDwmHost::Open(const QcGameWindow& source, int width, int height, std
     }
 }
 
-bool DiscordDwmHost::Refresh(std::string& error)
+bool DiscordDwmHost::Refresh(std::string& error, int64_t pixelBudget)
 {
     if(!host_ || !thumbnail_ || !ValidSource()) {
         error="Authorized Discord window closed or changed";
@@ -132,8 +133,6 @@ bool DiscordDwmHost::Refresh(std::string& error)
     // Source may move across physical monitors. Only the exact previously
     // authorized HWND can supply pixels; never switch to another application.
     auto now=GetTickCount64();
-    if(layoutInitialized_ && now-lastRefresh_<120) return true;
-    lastRefresh_=now;
     // A visible proxy would defeat this backend's privacy/UX contract.
     int cloak=0;
     if(FAILED(DwmGetWindowAttribute(host_,DWMWA_CLOAKED,&cloak,sizeof(cloak))) ||
@@ -141,14 +140,16 @@ bool DiscordDwmHost::Refresh(std::string& error)
         error="Discord mirror was no longer cloaked; capture stopped";
         return false;
     }
+    if(layoutInitialized_ && now-lastRefresh_<120) return true;
+    lastRefresh_=now;
     SIZE current{};
     HRESULT hr=DwmQueryThumbnailSourceSize(thumbnail_,&current);
     if(FAILED(hr)||current.cx<=0||current.cy<=0 ||
-       current.cx>MaxDimension||current.cy>MaxDimension) {
+       current.cx>MaxDimension||current.cy>MaxDimension || static_cast<int64_t>(current.cx) * current.cy > pixelBudget) {
         error="Discord window source dimensions unavailable";
         return false;
     }
-    // Keep a host at the source's true DWM pixel size: the old composite
+    // Keep a host at the source's true DWM pixel size: the composite
     // shader handles the only proportional scale into the output tile.
     if(current.cx!=width_ || current.cy!=height_) {
         if(!SetWindowPos(host_,HWND_BOTTOM,0,0,current.cx,current.cy,

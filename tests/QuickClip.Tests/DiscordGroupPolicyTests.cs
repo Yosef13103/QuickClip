@@ -10,6 +10,109 @@ public sealed class DiscordGroupPolicyTests
         new(true, 1, 1, 1, 1, targets.Length, "", 30) { Targets = targets };
 
     [Fact]
+    public void Verified_main_and_four_popouts_keep_roles_and_order_when_main_is_hidden()
+    {
+        var policy = new DiscordGroupPolicy();
+        var main = Window(9);
+        var popouts = Enumerable.Range(1, 4).Select(Window).ToArray();
+        var sample = Probe([.. popouts.Reverse(), main]) with { MainCandidates = [main] };
+        DiscordGroupDecision Select(ProbeResult probe) =>
+            policy.Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown, probe, true, _ => true);
+        var initial = Select(Probe(popouts));
+        Assert.Null(initial.Main);
+        Assert.Equal(popouts, initial.Targets);
+        var group = Select(sample);
+        Assert.Equal(main, group.Main);
+        Assert.Equal(new[] { main }.Concat(popouts), group.Targets);
+        var hidden = Select(sample with { Visible = [.. popouts] });
+        Assert.Equal(group.Targets, hidden.Targets);
+        Assert.Equal(main, hidden.Main);
+        var restored = Select(Probe([main, .. popouts.Reverse()]) with { MainCandidates = [main] });
+        Assert.Equal(group.Targets, restored.Targets);
+        Assert.Equal(main, restored.Main);
+        var closed = Select(Probe(popouts));
+        Assert.Null(closed.Main);
+        Assert.Equal(popouts, closed.Targets);
+    }
+
+    [Fact]
+    public void Hidden_unseen_or_ambiguously_classified_windows_do_not_choose_a_main()
+    {
+        var policy = new DiscordGroupPolicy();
+        var main = Window(1);
+        var popout = Window(2);
+        DiscordGroupDecision Select(ProbeResult probe) =>
+            policy.Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown, probe, true, _ => true);
+        var sample = Probe(main, popout) with { MainCandidates = [main], Visible = [popout] };
+        var group = Select(sample);
+        Assert.Null(group.Main);
+        Assert.Equal(new[] { popout }, group.Targets);
+        Assert.Equal(DiscordGroupStatus.Unknown, Select(sample with { MainCandidates = [main, popout], Visible = [main, popout] }).Status);
+    }
+
+    [Fact]
+    public void Inclusion_preferences_and_initial_canvas_use_actual_drawable_roles()
+    {
+        var main = Window(5);
+        var popout = Window(1);
+        var group = new DiscordGroupDecision(DiscordGroupStatus.Eligible, [main, popout], main);
+        var options = DiscordCompositionOptions.Default;
+        Assert.Equal((2560, 1080), options.InitialCanvas(group, 0, _ => true, _ => (2280, 1080)));
+        Assert.Equal((1920, 1080), options.InitialCanvas(group, 0, owner => owner != main, _ => (2280, 1080)));
+        Assert.Equal((2280, 1080), options.InitialCanvas(group, 0, owner => owner == main, _ => (2280, 1080)));
+        Assert.Equal((1920, 1080), options.InitialCanvas(group, 0, _ => false, _ => (2280, 1080)));
+        Assert.Equal((1920, 1080), (options with { DiscordMaxLayoutAspectRatio = "16:9" })
+            .InitialCanvas(group, 0, _ => true, _ => (2280, 1080)));
+        Assert.Equal(60, (options with { DiscordMainWindowWidthPercent = 3 }).MainWidth);
+        Assert.Equal(85, (options with { DiscordMainWindowWidthPercent = 100 }).MainWidth);
+        Assert.Equal("Discord is minimized", options.Message);
+        Assert.Null(options.ImagePath);
+        var image = options with { DiscordPlaceholderMode = "CustomImage", DiscordPlaceholderImagePath = @"C:\fixture.png" };
+        Assert.Equal(@"C:\fixture.png", image.ImagePath);
+
+        var sample = Probe(main, popout) with { MainCandidates = [main] };
+        DiscordGroupDecision Select(DiscordCompositionOptions preference) =>
+            new DiscordGroupPolicy().Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown,
+                sample, true, _ => true, preference);
+        Assert.Equal(new[] { popout }, Select(options with { DiscordIncludeMainWindow = false }).Targets);
+        Assert.Null(Select(options with { DiscordIncludeMainWindow = false }).Main);
+        Assert.Equal(new[] { main }, Select(options with { DiscordIncludePopouts = false }).Targets);
+        Assert.Equal(DiscordGroupStatus.Waiting, Select(options with { DiscordIncludeMainWindow = false, DiscordIncludePopouts = false }).Status);
+    }
+
+    [Theory]
+    [InlineData(1920, 1080, 0, 1920, 1080)]
+    [InlineData(2160, 1080, 0, 2160, 1080)]
+    [InlineData(2280, 1080, 0, 2280, 1080)]
+    [InlineData(2400, 1080, 0, 2400, 1080)]
+    [InlineData(2560, 1080, 0, 2560, 1080)]
+    [InlineData(3840, 1080, 0, 2560, 1080)]
+    [InlineData(1280, 1080, 0, 1920, 1080)]
+    [InlineData(2287, 1081, 0, 2288, 1080)]
+    [InlineData(2401, 1081, 720, 1600, 720)]
+    [InlineData(3840, 1080, 900, 2128, 900)]
+    public void Main_only_canvas_preserves_source_ratio_within_aligned_bounds(
+        int sourceWidth, int sourceHeight, int resolution, int width, int height)
+    {
+        var main = Window(1);
+        var group = new DiscordGroupDecision(DiscordGroupStatus.Eligible, [main], main);
+        Assert.Equal((width, height), DiscordCompositionOptions.Default.InitialCanvas(group, resolution, _ => true,
+            _ => (sourceWidth, sourceHeight)));
+    }
+
+    [Theory]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, false, true, true)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, true, true, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CC0000, 0, false, true, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0x80, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x40CF0000, 0, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0, 0, false, false, false)]
+    [InlineData("Other", 0x00CF0000, 0, false, false, false)]
+    public void Window_classification_uses_chrome_without_titles(string name, long style, long extended,
+        bool owned, bool eligible, bool main) =>
+        Assert.Equal((eligible, main), ActivityProbe.ClassifyWindow(name, style, extended, owned));
+
+    [Fact]
     public void Group_tracks_dynamic_windows_without_reordering_or_requiring_foreground()
     {
         var policy = new DiscordGroupPolicy();
@@ -197,6 +300,107 @@ public sealed class DiscordGroupPolicyTests
         evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => true);
         Assert.Empty(evidence.Decision.Targets);
         Assert.Null(evidence.VerifiedAt);
+    }
+
+    [Fact]
+    public void Closed_last_window_during_verified_session_keeps_placeholder_until_expiry()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var initial = Probe(Window(1));
+        evidence.Reconcile((initial, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, false, _ => true);
+        Assert.Single(evidence.Decision.Targets);
+
+        clock.Advance(1);
+        var closed = Probe();
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, true, _ => false);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+        Assert.Empty(evidence.Decision.Targets);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+
+        clock.Advance(1);
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, true, _ => false);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+
+        clock.Advance(4);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+    }
+
+    [Fact]
+    public void Closed_last_window_keeps_verified_call_only_while_call_evidence_remains()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var current = Probe(Window(1));
+        evidence.Reconcile((current, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, false, _ => true);
+        clock.Advance(2);
+        evidence.Reconcile((current, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, false, _ => true);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+
+        clock.Advance(1);
+        var closed = Probe();
+        evidence.Reconcile((closed, clock.GetTimestamp()), DiscordCaptureMode.DuringCalls,
+            false, true, _ => false);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+        Assert.True(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+
+        clock.Advance(1);
+        evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
+            DiscordCaptureMode.DuringCalls, false, true, _ => false);
+        Assert.True(evidence.Decision.PlaceholderOnly); // Leaving debounce.
+        clock.Advance(4);
+        evidence.Reconcile((closed with { MatchingOwners = 0 }, clock.GetTimestamp()),
+            DiscordCaptureMode.DuringCalls, false, true, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+    }
+
+    [Fact]
+    public void Closed_window_never_starts_a_new_placeholder_capture()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        evidence.Reconcile((Probe(), clock.GetTimestamp()), DiscordCaptureMode.WhileOpen,
+            false, false, _ => false);
+        Assert.NotEqual(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.False(evidence.MaySave(evidence.VerifiedAt, _ => false, () => false));
+    }
+
+    [Fact]
+    public void Changed_selection_revokes_before_a_fresh_probe_and_cannot_add_back_sources()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var main = Window(1);
+        var popout = Window(2);
+        var sample = Probe(main, popout) with { MainCandidates = [main] };
+        evidence.Reconcile((sample, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        var settings = new AppSettings { DiscordIncludeMainWindow = false };
+        var options = DiscordCompositionOptions.FromSettings(settings);
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => true, options);
+        Assert.Equal(new[] { popout }, evidence.Decision.Targets);
+        Assert.Null(evidence.Decision.Main);
+
+        evidence.Reconcile(null, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Equal(new[] { popout }, evidence.Decision.Targets);
+        clock.Advance(1);
+        evidence.Reconcile((sample, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Equal(new[] { main, popout }, evidence.Decision.Targets);
+
+        clock.Advance(1);
+        var incomplete = sample with { Windows = null };
+        evidence.Reconcile((incomplete, clock.GetTimestamp()), DiscordCaptureMode.WhileOpen, false, true, _ => true, options);
+        Assert.Equal(new[] { popout }, evidence.Decision.Targets);
+        Assert.Null(evidence.Decision.Main);
     }
 
     [Fact]
