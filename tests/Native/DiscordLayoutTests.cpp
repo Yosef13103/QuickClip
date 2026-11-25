@@ -138,6 +138,42 @@ void Freshness()
     assert(state.Drawable(restored));
 }
 
+void DisplayHold()
+{
+    // A source moved off its authorized display keeps its last authorized frame
+    // only for the normal lifetime and never accepts frames from the hold interval.
+    DiscordFrameState state;
+    state.Invalidate(100);
+    state.Accept(110);
+    for (int64_t now = 120; now < 160; now += 10) {
+        state.BeginResize(now);
+        assert(state.Drawable(now));
+        assert(!state.CanAccept(now - 1, now));
+    }
+    state.BeginResize(160);
+    assert(!state.Drawable(110 + DiscordFrameLifetime));
+    // After rebinding, only frames newer than the last hold tick are accepted.
+    assert(!state.CanAccept(155, 170));
+    assert(state.CanAccept(160, 170));
+}
+
+void WindowRoles()
+{
+    constexpr uint64_t popup = 0x80000000, visible = 0x10000000, child = 0x40000000;
+    constexpr uint64_t caption = 0x00C00000, sysmenu = 0x00080000, thick = 0x00040000, buttons = 0x00030000;
+    // Electron framed main/pop-out windows.
+    assert(ClassifyDiscordWindowStyle(true, visible | caption | sysmenu | thick | buttons, 0) == DiscordWindowRole::Eligible);
+    assert(ClassifyDiscordWindowStyle(true, visible | thick, 0x100) == DiscordWindowRole::Eligible);
+    // HTML fullscreen strips the frame; it may only continue a known identity.
+    assert(ClassifyDiscordWindowStyle(true, popup | visible, 0) == DiscordWindowRole::RetainOnly);
+    assert(ClassifyDiscordWindowStyle(true, visible, 0x00000100) == DiscordWindowRole::RetainOnly);
+    // Overlays, tool windows, child widgets and other classes never qualify.
+    assert(ClassifyDiscordWindowStyle(true, popup | visible, 0x00000080) == DiscordWindowRole::Ineligible);
+    assert(ClassifyDiscordWindowStyle(true, popup | visible, 0x08000000) == DiscordWindowRole::Ineligible);
+    assert(ClassifyDiscordWindowStyle(true, child | caption, 0) == DiscordWindowRole::Ineligible);
+    assert(ClassifyDiscordWindowStyle(false, caption | sysmenu, 0) == DiscordWindowRole::Ineligible);
+}
+
 void EmptyFrames()
 {
     assert(PlanDiscordEmptyFrame(true, true) == DiscordEmptyFrame::Wait);
@@ -155,6 +191,8 @@ int main()
     MainOnlyResizing();
     Bounds();
     Freshness();
+    DisplayHold();
+    WindowRoles();
     EmptyFrames();
-    std::cout << "7 Discord layout, source bounds, freshness and transition fixtures passed\n";
+    std::cout << "9 Discord layout, source bounds, freshness, display hold, window role and transition fixtures passed\n";
 }
