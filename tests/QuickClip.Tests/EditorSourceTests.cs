@@ -123,7 +123,7 @@ public sealed class EditorSourceTests : IDisposable
         string source = File.ReadAllText(Path.Combine(RepoRoot(), "src", "QuickClip", "MainWindow.GalleryOpen.cs"));
         Assert.DoesNotContain("TrackDestination", source, StringComparison.Ordinal);
         Assert.DoesNotContain("LayoutUpdated", source, StringComparison.Ordinal);
-        Assert.Contains("TimeSpan.FromMilliseconds(100)", source, StringComparison.Ordinal);
+        Assert.Contains("new DoubleAnimation(1, 1.065, TimeSpan.FromMilliseconds(420))", source, StringComparison.Ordinal);
         Assert.Contains("GalleryEditorAutoplay", source, StringComparison.Ordinal);
     }
 

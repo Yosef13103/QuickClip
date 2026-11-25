@@ -322,7 +322,7 @@ public partial class MainWindow
             _layer?.Add(this);
         }
 
-        // A single 100 ms in-place emphasis of the pressed card (Development behavior).
+        // A bounded in-place emphasis that continues through the usual preparation interval.
         // It never tracks or animates toward the staged Editor layout.
         private void AddSnapshot(FrameworkElement host, FrameworkElement card)
         {
@@ -350,9 +350,9 @@ public partial class MainWindow
                 };
                 _snapshotBounds = bounds;
                 _layout.Children.Add(_snapshot);
-                var expand = new DoubleAnimation(1, 1.045, TimeSpan.FromMilliseconds(100))
+                var expand = new DoubleAnimation(1, 1.065, TimeSpan.FromMilliseconds(420))
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                    EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
                 };
                 emphasis.BeginAnimation(ScaleTransform.ScaleXProperty, expand);
                 emphasis.BeginAnimation(ScaleTransform.ScaleYProperty, expand);
