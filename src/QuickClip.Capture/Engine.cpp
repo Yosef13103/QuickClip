@@ -959,12 +959,9 @@ namespace qc
                     previous=index;
                     const int previousRevision = revision;
                     if (!applyRevision()) continue;
-                    const auto displaysCurrent = [&] {
-                        return std::all_of(windows.begin(), windows.end(), [](const auto& owner) {
-                            return !IsWindow(owner.handle) || DiscordDisplayCurrent(owner);
-                        });
-                    };
-                    if (!displaysCurrent()) throw std::runtime_error("Discord recording display changed");
+                    // A window on a display other than its authorized binding is held
+                    // per source by GroupCapture (no new frames) until managed code
+                    // reauthorizes the new display or stops; the encoder continues.
                     const bool revised = previousRevision != revision;
                     av_frame_unref(frame);
                     error.clear();
@@ -972,7 +969,6 @@ namespace qc
                     layout.status.sourceRevision = revision;
                     if (!group.Render(frame, layout, error, started ? 0 : s->discordStartupGrant))
                         throw std::runtime_error(error);
-                    if (!displaysCurrent()) throw std::runtime_error("Discord recording display changed");
                     if (!frame->buf[0] || revision != s->companionRevision) continue;
                     submitted[static_cast<size_t>(index) % submitted.size()] = {index, layout};
                     frame->pts=index;
@@ -1699,17 +1695,25 @@ namespace qc
     bool Engine::UpdateCompanionWindows(const QcGameWindow* windows, int count, HWND main)
     {
         const bool placeholderOnly = count == 0 && !main;
-        if (!shared_->companionMode || shared_->stop || shared_->VideoLost() ||
-            (!placeholderOnly && !ValidateDiscordGroup(windows, count, main))) return false;
+        if (!shared_->companionMode || shared_->stop || shared_->VideoLost()) return false;
         std::vector<QcGameWindow> next, previous;
         if (!placeholderOnly) next.assign(windows, windows + count);
+        bool unchanged = false;
         {
             std::lock_guard lock(shared_->companionLock);
             const auto& current = shared_->companionWindows;
-            if (main == shared_->companionMain && next.size() == current.size() &&
-                std::equal(next.begin(), next.end(), current.begin(), SameDiscordOwner)) return true;
+            // A monitor change alone is a new display binding: publish it so the
+            // capture thread resumes the held source and forces a keyframe.
+            unchanged = main == shared_->companionMain && next.size() == current.size() &&
+                std::equal(next.begin(), next.end(), current.begin(), [](const auto& a, const auto& b) {
+                    return SameDiscordOwner(a, b) && a.monitor == b.monitor;
+                });
             previous = current;
         }
+        // Unchanged identities and bindings were validated when published; per-source
+        // display holds and managed display checks cover later moves.
+        if (unchanged) return true;
+        if (!placeholderOnly && !ValidateDiscordGroup(windows, count, main, previous)) return false;
         if (!placeholderOnly && !VerifyDiscordPublishers(windows, count, previous)) return false;
         std::scoped_lock lock(shared_->videoLock, shared_->companionLock);
         if (shared_->stop || shared_->VideoLost()) return false;

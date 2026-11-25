@@ -163,7 +163,7 @@ internal sealed partial class Recorder
         bool Permits(string identity) => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity);
         int topologyRevision = Volatile.Read(ref _displayTopologyRevision);
         if (_discordActive && (_discordTopologyRevision != topologyRevision || !_discordDisplays.RetainsDisplays(Permits) ||
-            !_discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay)))
+            !_discordDisplays.RetainsWindows(_discordTopology, GameDetector.IsCurrent, LocateDiscordDisplay, Permits)))
         {
             TraceDiscordGate(8);
             ResetDiscordObservation(stop: true);
@@ -300,17 +300,20 @@ internal sealed partial class Recorder
         _sessionDisplay = "Discord windows";
     }
 
-    private bool MaySaveDiscord(AppSettings settings, long? saveGrant) =>
-        settings.RecordingEnabled && settings.DiscordCaptureEnabled && _discordActive &&
-        settings.DiscordCaptureMode == _discordMode &&
-        (_discordMode != DiscordCaptureMode.Manual || _discordManualRequested) &&
-        DiscordGroupPolicy.ApplySelection(_discordEvidence.Decision, DiscordCompositionOptions.FromSettings(settings)) ==
-            _discordEvidence.Decision &&
-        _discordTopologyRevision == Volatile.Read(ref _displayTopologyRevision) &&
-        _discordDisplays.MaySave(_discordEvidence.Decision, LocateDiscordDisplay,
-            identity => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity), GameDetector.IsCurrent) &&
-        _discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay) &&
-        _discordEvidence.MaySave(saveGrant, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
+    private bool MaySaveDiscord(AppSettings settings, long? saveGrant)
+    {
+        bool Permits(string identity) => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity);
+        var topology = _discordTopology;
+        return settings.RecordingEnabled && settings.DiscordCaptureEnabled && _discordActive &&
+            settings.DiscordCaptureMode == _discordMode &&
+            (_discordMode != DiscordCaptureMode.Manual || _discordManualRequested) &&
+            DiscordGroupPolicy.ApplySelection(_discordEvidence.Decision, DiscordCompositionOptions.FromSettings(settings)) ==
+                _discordEvidence.Decision &&
+            _discordTopologyRevision == Volatile.Read(ref _displayTopologyRevision) &&
+            _discordDisplays.MaySave(_discordEvidence.Decision, topology, LocateDiscordDisplay, Permits, GameDetector.IsCurrent) &&
+            _discordDisplays.RetainsWindows(topology, GameDetector.IsCurrent, LocateDiscordDisplay, Permits) &&
+            _discordEvidence.MaySave(saveGrant, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
+    }
 
     private void OnDiscordStartupProbeCompleted(Task<(ProbeResult Sample, long CompletedAt)> completed)
     {

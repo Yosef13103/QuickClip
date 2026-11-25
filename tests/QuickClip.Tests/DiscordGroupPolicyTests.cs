@@ -101,16 +101,51 @@ public sealed class DiscordGroupPolicyTests
     }
 
     [Theory]
-    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, false, true, true)]
-    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, true, true, false)]
-    [InlineData("Chrome_WidgetWin_1", 0x00CC0000, 0, false, true, false)]
-    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0x80, false, false, false)]
-    [InlineData("Chrome_WidgetWin_1", 0x40CF0000, 0, false, false, false)]
-    [InlineData("Chrome_WidgetWin_1", 0, 0, false, false, false)]
-    [InlineData("Other", 0x00CF0000, 0, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, false, true, true, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0, true, true, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CC0000, 0, false, true, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x00CF0000, 0x80, false, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x40CF0000, 0, false, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0, 0, false, false, false, true)]
+    // HTML fullscreen: WS_POPUP | WS_VISIBLE, frame and buttons stripped.
+    [InlineData("Chrome_WidgetWin_1", 0x90000000, 0, false, false, false, true)]
+    [InlineData("Chrome_WidgetWin_1", 0x90000000, 0x80, false, false, false, false)]
+    [InlineData("Chrome_WidgetWin_1", 0x90000000, 0x08000000, false, false, false, false)]
+    [InlineData("Other", 0x00CF0000, 0, false, false, false, false)]
+    [InlineData("Other", 0x90000000, 0, false, false, false, false)]
     public void Window_classification_uses_chrome_without_titles(string name, long style, long extended,
-        bool owned, bool eligible, bool main) =>
-        Assert.Equal((eligible, main), ActivityProbe.ClassifyWindow(name, style, extended, owned));
+        bool owned, bool eligible, bool main, bool retainOnly) =>
+        Assert.Equal((eligible, main, retainOnly), ActivityProbe.ClassifyWindow(name, style, extended, owned));
+
+    [Fact]
+    public void A_known_window_entering_fullscreen_stays_in_the_group_but_a_new_frameless_window_cannot_join()
+    {
+        var policy = new DiscordGroupPolicy();
+        var main = Window(1);
+        var popout = Window(2);
+        var stranger = Window(3);
+        DiscordGroupDecision Select(ProbeResult probe) =>
+            policy.Decide(true, DiscordCaptureMode.WhileOpen, true, false, false, ActivityState.Unknown, probe, true, _ => true);
+
+        // Frameless windows never start a group on their own.
+        Assert.Equal(DiscordGroupStatus.Waiting, Select(Probe(main) with { RetainOnly = [main] }).Status);
+        var group = Select(Probe(main, popout) with { MainCandidates = [main] });
+        Assert.Equal(new[] { main, popout }, group.Targets);
+        Assert.Equal(main, group.Main);
+
+        // Main enters fullscreen: no longer a main candidate, still the same identity and role.
+        var fullscreen = Select(Probe(main, popout, stranger) with { RetainOnly = [main, stranger] });
+        Assert.Equal(DiscordGroupStatus.Eligible, fullscreen.Status);
+        Assert.Equal(new[] { main, popout }, fullscreen.Targets);
+        Assert.Equal(main, fullscreen.Main);
+
+        // Pop-out fullscreen keeps its slot too.
+        var popoutFullscreen = Select(Probe(main, popout) with { MainCandidates = [main], RetainOnly = [popout] });
+        Assert.Equal(group.Targets, popoutFullscreen.Targets);
+        var restored = Select(Probe(main, popout) with { MainCandidates = [main] });
+        Assert.Equal(group.Targets, restored.Targets);
+        Assert.Equal(main, restored.Main);
+    }
 
     [Fact]
     public void Group_tracks_dynamic_windows_without_reordering_or_requiring_foreground()
@@ -326,6 +361,15 @@ public sealed class DiscordGroupPolicyTests
             false, true, _ => false);
         Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
         Assert.True(evidence.Decision.PlaceholderOnly);
+
+        // An unrelated frameless window neither joins nor ends the placeholder.
+        clock.Advance(1);
+        var stranger = Window(9);
+        evidence.Reconcile((Probe(stranger) with { RetainOnly = [stranger] }, clock.GetTimestamp()),
+            DiscordCaptureMode.WhileOpen, false, true, owner => owner == stranger);
+        Assert.Equal(DiscordGroupStatus.Eligible, evidence.Decision.Status);
+        Assert.True(evidence.Decision.PlaceholderOnly);
+        Assert.Empty(evidence.Decision.Targets);
 
         clock.Advance(4);
         Assert.False(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));

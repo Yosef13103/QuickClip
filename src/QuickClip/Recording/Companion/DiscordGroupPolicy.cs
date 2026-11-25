@@ -89,6 +89,9 @@ internal sealed class DiscordGroupPolicy
         // cannot start capture or enter an existing session.
         if (observation.Visible is { } visible)
             targets = targets.Where(t => visible.Contains(t) || _order.Contains(t)).ToArray();
+        // A frameless (fullscreen) window keeps only an exact identity already in the group.
+        if (observation.RetainOnly is { Count: > 0 } retainOnly)
+            targets = targets.Where(t => !retainOnly.Contains(t) || _order.Contains(t)).ToArray();
         if (_main is not { } oldMain || !targets.Contains(oldMain))
         {
             var candidates = observation.MainCandidates.Where(targets.Contains).Take(2).ToArray();
@@ -194,7 +197,9 @@ internal sealed class DiscordEvidence(TimeProvider clock)
             if (capturing && previous.Status == DiscordGroupStatus.Eligible &&
                 (previous.Targets.Count > 0 || previous.PlaceholderOnly) &&
                 IsCurrent(_verifiedAt) && complete && sample.Processes > 0 &&
-                sample.Targets.Length == 0 && next.Status == DiscordGroupStatus.Waiting &&
+                // Frameless windows outside the group are not group windows here either.
+                sample.Targets.All(t => sample.RetainOnly?.Contains(t) == true) &&
+                next.Status == DiscordGroupStatus.Waiting &&
                 (options.DiscordIncludeMainWindow || options.DiscordIncludePopouts) &&
                 (mode is DiscordCaptureMode.WhileOpen ||
                  mode == DiscordCaptureMode.Manual && manualRequested ||

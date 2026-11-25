@@ -15,6 +15,19 @@ inline constexpr int DiscordMainWidthMaximum = 85;
 inline constexpr int DiscordMainWidthDefault = 75;
 inline constexpr int64_t DiscordFrameLifetime = 2 * 10000000LL; // WGC time is in 100 ns ticks.
 
+// Electron top-level window roles. Chromium HTML fullscreen (video, stream,
+// screen share) drops the frame and system-menu bits. Such a frameless window may
+// only continue an identity already authorized while framed; it never starts or
+// joins a group by itself.
+enum class DiscordWindowRole { Ineligible, RetainOnly, Eligible };
+inline constexpr DiscordWindowRole ClassifyDiscordWindowStyle(bool chromeClass, uint64_t style, uint64_t extended)
+{
+    // WS_CHILD; WS_CAPTION | WS_SYSMENU | WS_THICKFRAME; WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE.
+    constexpr uint64_t child = 0x40000000, frameOrSystemMenu = 0x00CC0000, toolOrNonactivating = 0x08000080;
+    if (!chromeClass || (style & child) || (extended & toolOrNonactivating)) return DiscordWindowRole::Ineligible;
+    return (style & frameOrSystemMenu) ? DiscordWindowRole::Eligible : DiscordWindowRole::RetainOnly;
+}
+
 inline constexpr int DiscordStandardWidth(int height) { return (height * 16 + 71) / 72 * 8; }
 inline constexpr int DiscordMaximumWidth(int height) { return height * 2560 / (1080 * 8) * 8; }
 

@@ -54,8 +54,11 @@ bool DiscordDisplayCurrent(const QcGameWindow& owner);
 bool DiscordGrantCurrent(int64_t grantUntil);
 bool DiscordOwnerCurrent(const QcGameWindow& owner, HANDLE process);
 bool DiscordWindowEligible(HWND window);
+bool DiscordWindowRetainable(HWND window);
 bool DiscordWindowDrawable(HWND window);
-bool ValidateDiscordGroup(const QcGameWindow* windows, int count, HWND main);
+// Start passes no retained identities, so it always requires framed windows.
+bool ValidateDiscordGroup(const QcGameWindow* windows, int count, HWND main,
+    const std::vector<QcGameWindow>& retained = {});
 bool VerifyDiscordPublishers(const QcGameWindow* windows, int count,
     const std::vector<QcGameWindow>& verified = {});
 }

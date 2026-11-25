@@ -17,12 +17,11 @@ internal sealed class DiscordDisplayAuthorization
 
         var next = new Dictionary<WindowOwner, WindowDisplay>(group.Targets.Count);
         var identities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // An exact bound identity may rebind when it moves, but only onto a display
+        // that is itself permitted; the move never widens the grant.
         foreach (var owner in group.Targets)
         {
-            if (locate(owner) is not { } window || window.Monitor == IntPtr.Zero ||
-                (_windows.TryGetValue(owner, out var previous) && !Matches(previous, window)) ||
-                displays.FirstOrDefault(d => string.Equals(d.DeviceName, window.Device, StringComparison.OrdinalIgnoreCase))
-                    ?.CaptureIdentity is not { } identity || !permits(identity))
+            if (locate(owner) is not { } window || Permitted(displays, window, permits) is not { } identity)
                 return false;
             next.Add(owner, window);
             identities.Add(identity);
@@ -34,22 +33,24 @@ internal sealed class DiscordDisplayAuthorization
         return true;
     }
 
-    internal bool MaySave(DiscordGroupDecision group, Func<WindowOwner, WindowDisplay?> locate,
-        Func<string, bool> permits, Func<WindowOwner, bool>? exists = null)
+    internal bool MaySave(DiscordGroupDecision group, IReadOnlyList<MonitorInfo> displays,
+        Func<WindowOwner, WindowDisplay?> locate, Func<string, bool> permits, Func<WindowOwner, bool>? exists = null)
     {
         if (_sessionDisplays.Count == 0 || !RetainsDisplays(permits)) return false;
         if (group.PlaceholderOnly) return true;
-        // Every live window must still be on its bound display. A window that closed
-        // since the last probe is skipped, but at least one must remain.
+        // Every live window must be bound and currently on a permitted display. A window
+        // that closed since the last probe is skipped, but at least one must remain.
         var live = group.Targets.Where(owner => exists?.Invoke(owner) ?? true).ToArray();
-        return live.Length > 0 && live.All(owner =>
-            _windows.TryGetValue(owner, out var bound) && locate(owner) is { } current && Matches(bound, current));
+        return live.Length > 0 && live.All(owner => _windows.ContainsKey(owner) &&
+            locate(owner) is { } current && Permitted(displays, current, permits) is not null);
     }
 
     internal bool RetainsDisplays(Func<string, bool> permits) => _sessionDisplays.All(permits);
 
-    internal bool RetainsWindows(Func<WindowOwner, bool> exists, Func<WindowOwner, WindowDisplay?> locate) =>
-        _windows.All(item => !exists(item.Key) || locate(item.Key) is { } current && Matches(item.Value, current));
+    internal bool RetainsWindows(IReadOnlyList<MonitorInfo> displays, Func<WindowOwner, bool> exists,
+        Func<WindowOwner, WindowDisplay?> locate, Func<string, bool> permits) =>
+        _windows.Keys.All(owner => !exists(owner) ||
+            locate(owner) is { } current && Permitted(displays, current, permits) is not null);
 
     internal void Clear()
     {
@@ -57,6 +58,9 @@ internal sealed class DiscordDisplayAuthorization
         _sessionDisplays.Clear();
     }
 
-    private static bool Matches(WindowDisplay first, WindowDisplay second) => first.Monitor == second.Monitor &&
-        string.Equals(first.Device, second.Device, StringComparison.OrdinalIgnoreCase);
+    private static string? Permitted(IReadOnlyList<MonitorInfo> displays, WindowDisplay window,
+        Func<string, bool> permits) =>
+        window.Monitor != IntPtr.Zero &&
+        displays.FirstOrDefault(d => string.Equals(d.DeviceName, window.Device, StringComparison.OrdinalIgnoreCase))
+            ?.CaptureIdentity is { } identity && permits(identity) ? identity : null;
 }

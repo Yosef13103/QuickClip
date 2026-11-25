@@ -114,7 +114,10 @@ struct Source {
         }
         wasDrawable = false;
     }
-    bool Valid() const { return DiscordOwnerCurrent(identity, process) && DiscordWindowEligible(identity.handle); }
+    // Sources exist only for identities validated at the API boundary; a known
+    // window entering HTML fullscreen (frameless) stays the same source.
+    bool Valid() const { return DiscordOwnerCurrent(identity, process) && DiscordWindowRetainable(identity.handle); }
+    bool DisplayCurrent() const { return DiscordDisplayCurrent(identity); }
     int64_t Pixels() const
     {
         const auto poolPixels = static_cast<int64_t>(size.Width) * size.Height;
@@ -359,6 +362,7 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
                 return s && SameDiscordOwner(s->identity, target);
             });
             if (existing != sources.end()) {
+                (*existing)->identity.monitor = target.monitor; // reauthorized display binding
                 next.push_back(std::move(*existing));
             } else {
                 auto source = std::make_unique<Source>();
@@ -434,6 +438,13 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
             const bool current = s.Valid();
             if (!current || !DiscordWindowDrawable(s.identity.handle)) {
                 s.Hide(now);
+            } else if (!s.DisplayCurrent()) {
+                // Moved off its authorized display. Keep the session and canvas, read
+                // nothing new, and keep only the last authorized frame for its normal
+                // lifetime. Frames from this interval stay rejected after rebinding.
+                s.frame.BeginResize(now);
+                if (s.wasDrawable && s.pool && !s.closed->load() && s.frame.Drawable(now))
+                    mask |= 1 << i;
             } else {
                 s.wasDrawable = true;
                 try {
@@ -443,6 +454,8 @@ float4 PS(V v):SV_Target { return float4(img.Sample(linearSampler,v.uv).rgb,1); 
                 } catch (const std::runtime_error&) {
                     s.CloseCapture();
                 }
+                // It may have moved while frames were drained; their origin is unknown.
+                if (!s.DisplayCurrent()) s.frame.Invalidate(Qpc100ns());
                 if (!s.pool && now >= s.retryAt) {
                     s.frame.Invalidate(now);
                     s.retryAt = now + CaptureRetryDelay;

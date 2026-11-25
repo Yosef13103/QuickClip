@@ -10,6 +10,8 @@ internal sealed record ProbeResult(bool Complete, int Processes, int MicrophoneO
     internal WindowOwner[] Targets { get; init; } = [];
     internal WindowOwner[] MainCandidates { get; init; } = [];
     internal HashSet<WindowOwner>? Visible { get; init; }
+    // Frameless (fullscreen) content windows that may only continue a known identity.
+    internal HashSet<WindowOwner>? RetainOnly { get; init; }
     internal bool HasCompleteWindows => Complete && Windows == Targets.Length;
 }
 
@@ -148,26 +150,30 @@ internal static class ActivityProbe
         GameDetector.IsCurrent(owner) && IsWindowVisible(owner.Handle) && !IsIconic(owner.Handle) &&
         DwmGetWindowAttribute(owner.Handle, 14, out int cloaked, 4) == 0 && cloaked == 0;
 
-    internal static (bool Eligible, bool MainCandidate) ClassifyWindow(
+    internal static (bool Eligible, bool MainCandidate, bool RetainOnly) ClassifyWindow(
         ReadOnlySpan<char> windowClass, long style, long extendedStyle, bool owned)
     {
         const long child = 0x40000000, frameOrSystemMenu = 0x00CC0000, minAndMaxButtons = 0x00030000;
         const long toolOrNonactivating = 0x08000080;
         // Electron top-level content windows. Tool windows, child widgets and
         // nonactivating overlays cannot enter the capture group.
-        bool eligible = windowClass.SequenceEqual("Chrome_WidgetWin_1") &&
-            (style & child) == 0 && (style & frameOrSystemMenu) != 0 &&
-            (extendedStyle & toolOrNonactivating) == 0;
-        return (eligible, eligible && !owned && (style & minAndMaxButtons) == minAndMaxButtons);
+        bool content = windowClass.SequenceEqual("Chrome_WidgetWin_1") &&
+            (style & child) == 0 && (extendedStyle & toolOrNonactivating) == 0;
+        bool eligible = content && (style & frameOrSystemMenu) != 0;
+        // HTML fullscreen strips the frame. Such a window may only continue an
+        // exact identity already in the group; it never starts or joins one.
+        return (eligible, eligible && !owned && (style & minAndMaxButtons) == minAndMaxButtons, content && !eligible);
     }
 
-    private sealed record Windows(WindowOwner[] Targets, WindowOwner[] MainCandidates, HashSet<WindowOwner> Visible);
+    private sealed record Windows(WindowOwner[] Targets, WindowOwner[] MainCandidates, HashSet<WindowOwner> Visible,
+        HashSet<WindowOwner> RetainOnly);
 
     private static Windows? ReadWindows(Dictionary<uint, long> owners)
     {
         var windows = new List<WindowOwner>();
         var mains = new List<WindowOwner>();
         var visible = new HashSet<WindowOwner>();
+        var retainOnly = new HashSet<WindowOwner>();
         var windowClass = new char[64];
         bool valid = true;
         bool ok = EnumWindows((hwnd, _) =>
@@ -178,20 +184,21 @@ internal static class ActivityProbe
                 int length = GetClassName(hwnd, windowClass, windowClass.Length);
                 var role = ClassifyWindow(windowClass.AsSpan(0, length), WindowStyle(hwnd, -16),
                     WindowStyle(hwnd, -20), GetWindow(hwnd, 4) != IntPtr.Zero);
-                if (!role.Eligible) return true;
+                if (!role.Eligible && !role.RetainOnly) return true;
                 var owner = new WindowOwner(hwnd, thread, pid, started);
                 if (DwmGetWindowAttribute(hwnd, 14, out int cloaked, 4) != 0) valid = false;
                 else
                 {
                     windows.Add(owner);
                     if (role.MainCandidate) mains.Add(owner);
+                    if (role.RetainOnly) retainOnly.Add(owner);
                     if (cloaked == 0 && IsWindowVisible(hwnd)) visible.Add(owner);
                 }
             }
             return true;
         }, IntPtr.Zero);
         return ok && valid && windows.All(GameDetector.IsCurrent)
-            ? new(windows.ToArray(), mains.ToArray(), visible) : null;
+            ? new(windows.ToArray(), mains.ToArray(), visible, retainOnly) : null;
     }
 
     public static ProbeResult Read(string edition = "Discord", bool requireCallEvidence = true)
@@ -216,7 +223,8 @@ internal static class ActivityProbe
             return new(true, ids.Count, mic.Count, udp.Count, mic.Count(udp.Contains), windows.Targets.Length,
                 "", watch.ElapsedMilliseconds)
             {
-                Targets = windows.Targets, MainCandidates = windows.MainCandidates, Visible = windows.Visible
+                Targets = windows.Targets, MainCandidates = windows.MainCandidates, Visible = windows.Visible,
+                RetainOnly = windows.RetainOnly
             };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

@@ -3,6 +3,7 @@
 #include <shlobj.h>
 #include <softpub.h>
 #include <wintrust.h>
+#include <algorithm>
 #include <cwchar>
 #include <string_view>
 
@@ -79,14 +80,24 @@ bool DiscordOwnerCurrent(const QcGameWindow& owner, HANDLE process)
         static_cast<uint64_t>(owner.started);
 }
 
-bool DiscordWindowEligible(HWND window)
+static DiscordWindowRole DiscordWindowRoleOf(HWND window)
 {
     wchar_t windowClass[64]{};
-    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
-    const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    return GetClassNameW(window, windowClass, ARRAYSIZE(windowClass)) &&
-        wcscmp(windowClass, L"Chrome_WidgetWin_1") == 0 && !(style & WS_CHILD) &&
-        (style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) && !(extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE));
+    const auto style = static_cast<uint64_t>(GetWindowLongPtrW(window, GWL_STYLE));
+    const auto extended = static_cast<uint64_t>(GetWindowLongPtrW(window, GWL_EXSTYLE));
+    const bool chrome = GetClassNameW(window, windowClass, ARRAYSIZE(windowClass)) &&
+        wcscmp(windowClass, L"Chrome_WidgetWin_1") == 0;
+    return ClassifyDiscordWindowStyle(chrome, style, extended);
+}
+
+bool DiscordWindowEligible(HWND window)
+{
+    return DiscordWindowRoleOf(window) == DiscordWindowRole::Eligible;
+}
+
+bool DiscordWindowRetainable(HWND window)
+{
+    return DiscordWindowRoleOf(window) != DiscordWindowRole::Ineligible;
 }
 
 bool DiscordWindowDrawable(HWND window)
@@ -96,13 +107,19 @@ bool DiscordWindowDrawable(HWND window)
         SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
 }
 
-bool ValidateDiscordGroup(const QcGameWindow* windows, int count, HWND main)
+bool ValidateDiscordGroup(const QcGameWindow* windows, int count, HWND main,
+    const std::vector<QcGameWindow>& retained)
 {
     if (!windows || count < 1 || count > (main ? DiscordMaxSources : DiscordMaxPopouts)) return false;
     bool hasMain = !main;
     for (int i = 0; i < count; ++i) {
         const auto& owner = windows[i];
-        if (!DiscordWindowEligible(owner.handle) || !DiscordDisplayCurrent(owner)) return false;
+        // A frameless (fullscreen) window keeps only an exact identity already in the group.
+        const auto role = DiscordWindowRoleOf(owner.handle);
+        const bool known = std::any_of(retained.begin(), retained.end(),
+            [&](const auto& previous) { return SameDiscordOwner(previous, owner); });
+        if (role == DiscordWindowRole::Ineligible || (role == DiscordWindowRole::RetainOnly && !known) ||
+            !DiscordDisplayCurrent(owner)) return false;
         if (owner.handle == main) hasMain = true;
         for (int j = 0; j < i; ++j)
             if (windows[j].handle == owner.handle) return false;
