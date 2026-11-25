@@ -1,5 +1,14 @@
 # Discord companion group capture (owner-approved implementation scope)
 
+## Lifecycle reliability reconciliation (2026-11-25, opus-consolidation)
+
+Owner-observed failures: flashing while minimized, "source changed" on repeated saves, missing buffer intervals. The bridge-direct-discord-next candidate (0aed109 plus uncommitted work) addressed them on the older Development group capture. This consolidation keeps the replay line's fixed-canvas compositor, evidence lifetime and display binding, and adopts only the fixes that still apply:
+- **Late probe.** `Poll` skipped a whole cycle whenever `_gate` was busy, so a save could age the three-second Discord evidence (`DiscordEvidence.Lifetime`) and stop the graph. Poll now waits up to 250 ms for the gate, and a recording Discord session polls every 1 s instead of 2 s. Idle and game cadence are unchanged.
+- **Save rule.** A pop-out that closed after the last probe no longer rejects an otherwise authorized save. Evidence and display checks require at least one exact live window, and every live window must still be on its bound display. Revocation, source loss, expiry and display changes still reject the save.
+- **DWM hiccups.** The cloaked mirror tolerates failed DWM geometry queries on a visible source for 2 s with its last layout. A successful query proving the cloak is gone still fails immediately. The composition pixel budget stays a hard limit. Hidden or minimized sources skip the query.
+- **Not adopted.** Native deferral with `qc_companion_pending` and unconditional packet publication across membership revisions. The compositor already acquires each source lazily with per-source retry, hides undrawable tiles, and forces an IDR on each revision, so it drops at most in-flight frames rather than breaking the reference chain.
+
+Evidence: managed regressions in `DiscordGroupPolicyTests`, `DiscordDisplayAuthorizationTests` and `DiscordMinimizedCaptureSourceTests`. Physical acceptance is pending: Discord minimize, tray and restore, repeated saves while pop-outs open and close, mirror vs direct WGC on Win10 19045, A/V sync of saved clips.
 ## Popup-close crash and continuity follow-up (2026-11-21)
 
 Two native QuickClipCapture.dll crash reports (0xC0000005, module RVA 0x25E83 at 01:38 and 01:50 local) match the user's repro. Disassembly shows a null dereference during a window-group lookup. Moving pending unique_ptr entries into the replacement group left empty slots which a subsequent pending-source lookup dereferenced. Fixed null guard in GroupCapture::Impl::Update. No private process dumps copied/published.

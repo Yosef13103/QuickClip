@@ -308,7 +308,7 @@ internal sealed partial class Recorder
             _discordEvidence.Decision &&
         _discordTopologyRevision == Volatile.Read(ref _displayTopologyRevision) &&
         _discordDisplays.MaySave(_discordEvidence.Decision, LocateDiscordDisplay,
-            identity => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity)) &&
+            identity => CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity), GameDetector.IsCurrent) &&
         _discordDisplays.RetainsWindows(GameDetector.IsCurrent, LocateDiscordDisplay) &&
         _discordEvidence.MaySave(saveGrant, GameDetector.IsCurrent, CaptureEngine.VideoSourceLost);
 
@@ -332,4 +332,21 @@ internal sealed partial class Recorder
 
     private static DiscordDisplayAuthorization.WindowDisplay? LocateDiscordDisplay(WindowOwner owner) =>
         Monitors.ForWindow(owner, out var monitor, includeHidden: true) is { } device ? new(device, monitor) : null;
+
+    // Discord evidence lasts three seconds (DiscordEvidence.Lifetime). While a
+    // Discord session records, observe at ~1 s so a single late poll (the gate
+    // briefly held by a save) or one incomplete probe cannot end the session and
+    // clear its replay. Idle and game paths keep the lighter 2 s cadence.
+    internal const int IdlePollMs = 2000;
+    internal const int DiscordActivePollMs = 1000;
+    internal const int PollGateWaitMs = 250;
+    internal static int PollPeriodMs(bool discordActive) => discordActive ? DiscordActivePollMs : IdlePollMs;
+
+    private void UpdatePollCadence()
+    {
+        int period = PollPeriodMs(_discordActive);
+        if (_poll == null || period == _pollPeriod) return;
+        _pollPeriod = period;
+        _poll.Change(period, period);
+    }
 }

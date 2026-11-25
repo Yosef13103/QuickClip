@@ -19,7 +19,10 @@ public:
     bool SameSource(const QcGameWindow& source) const;
     QcGameWindow CaptureTarget() const { return capture_; }
     int64_t Pixels() const { return static_cast<int64_t>(width_) * height_; }
+    static bool SourceHidden(HWND window);
     void Close();
+    // Bounded tolerance for DWM geometry queries failing on a visible source.
+    static constexpr ULONGLONG TransientFailureMs = 2000;
 private:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
     bool ValidSource() const;
@@ -33,6 +36,7 @@ private:
     SIZE sourceSize_{};
     RECT destination_{};
     ULONGLONG lastRefresh_ = 0;
+    ULONGLONG transientSince_ = 0; // first failed DWM geometry query while visible
     bool layoutInitialized_ = false;
 };
 }

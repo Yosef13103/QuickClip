@@ -140,8 +140,9 @@ internal sealed class DiscordEvidence(TimeProvider clock)
     internal bool MaySave(long? saveGrant, Func<WindowOwner, bool> stillCurrent, Func<bool> sourceLost) =>
         saveGrant == _grantVersion && IsCurrent(_verifiedAt) &&
         Decision is { Status: DiscordGroupStatus.Eligible } decision &&
-        (decision.Targets.Count > 0 || decision.PlaceholderOnly) &&
-        decision.Targets.All(stillCurrent) &&
+        // A pop-out that closed after the last probe does not revoke frames already
+        // composed while it was authorized; at least one exact window must remain.
+        (decision.Targets.Count == 0 ? decision.PlaceholderOnly : decision.Targets.Any(stillCurrent)) &&
         !sourceLost() && IsCurrent(_verifiedAt);
 
     internal void Reset(long? discardThrough = null)

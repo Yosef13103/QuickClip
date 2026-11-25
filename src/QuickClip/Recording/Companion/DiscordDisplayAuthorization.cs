@@ -35,9 +35,16 @@ internal sealed class DiscordDisplayAuthorization
     }
 
     internal bool MaySave(DiscordGroupDecision group, Func<WindowOwner, WindowDisplay?> locate,
-        Func<string, bool> permits) => _sessionDisplays.Count > 0 && RetainsDisplays(permits) &&
-        (group.PlaceholderOnly || group.Targets.Count > 0 && group.Targets.All(owner =>
-            _windows.TryGetValue(owner, out var bound) && locate(owner) is { } current && Matches(bound, current)));
+        Func<string, bool> permits, Func<WindowOwner, bool>? exists = null)
+    {
+        if (_sessionDisplays.Count == 0 || !RetainsDisplays(permits)) return false;
+        if (group.PlaceholderOnly) return true;
+        // Every live window must still be on its bound display. A window that closed
+        // since the last probe is skipped, but at least one must remain.
+        var live = group.Targets.Where(owner => exists?.Invoke(owner) ?? true).ToArray();
+        return live.Length > 0 && live.All(owner =>
+            _windows.TryGetValue(owner, out var bound) && locate(owner) is { } current && Matches(bound, current));
+    }
 
     internal bool RetainsDisplays(Func<string, bool> permits) => _sessionDisplays.All(permits);
 

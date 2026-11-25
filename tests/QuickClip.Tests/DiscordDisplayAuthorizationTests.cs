@@ -55,4 +55,30 @@ public sealed class DiscordDisplayAuthorizationTests
         authorization.Clear();
         Assert.False(authorization.MaySave(placeholder, _ => null, _ => true));
     }
+
+    [Fact]
+    public void A_popout_closing_before_the_next_probe_does_not_reject_the_remaining_bound_window()
+    {
+        var main = new WindowOwner((IntPtr)1, 1, 1, 1);
+        var popout = new WindowOwner((IntPtr)2, 1, 1, 1);
+        var display = new DiscordDisplayAuthorization.WindowDisplay("DISPLAY1", (IntPtr)1);
+        var other = new DiscordDisplayAuthorization.WindowDisplay("DISPLAY2", (IntPtr)2);
+        MonitorInfo[] displays = [new(display.Device, "", 0, 0, 1920, 1080) { CaptureIdentity = "physical-1" },
+            new(other.Device, "", 1920, 0, 1920, 1080) { CaptureIdentity = "physical-2" }];
+        var group = new DiscordGroupDecision(DiscordGroupStatus.Eligible, [main, popout], main);
+        var authorization = new DiscordDisplayAuthorization();
+        var mainDisplay = display;
+        DiscordDisplayAuthorization.WindowDisplay? Locate(WindowOwner owner) => owner == main ? mainDisplay : display;
+        Assert.True(authorization.TryBind(group, displays, Locate, _ => true));
+
+        bool popoutOpen = false;
+        bool Exists(WindowOwner owner) => owner == main || popoutOpen;
+        Assert.True(authorization.MaySave(group, Locate, _ => true, Exists));
+        // The surviving window still cannot move to another display.
+        mainDisplay = other;
+        Assert.False(authorization.MaySave(group, Locate, _ => true, Exists));
+        mainDisplay = display;
+        // Nothing alive and no placeholder: never save.
+        Assert.False(authorization.MaySave(group, Locate, _ => true, _ => false));
+    }
 }

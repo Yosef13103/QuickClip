@@ -36,6 +36,7 @@ internal sealed partial class Recorder
     private readonly GameDetector _games = new();
     private readonly ForegroundGameHandoff _gameHandoff = new();
     private Timer? _poll;
+    private int _pollPeriod;
     private int _pollGeneration;
     private readonly RecordingLifecycle _lifecycle;
     private GameCaptureObservation? _observedGame;
@@ -384,7 +385,8 @@ internal sealed partial class Recorder
     private void StartPolling()
     {
         int generation = ++_pollGeneration;
-        _poll = new Timer(_ => Poll(generation), null, 2000, 2000);
+        _pollPeriod = PollPeriodMs(_discordActive);
+        _poll = new Timer(_ => Poll(generation), null, _pollPeriod, _pollPeriod);
     }
 
     private void ReconcilePersonal(bool submitDiscordProbe = true)
@@ -452,7 +454,7 @@ internal sealed partial class Recorder
                 _captureStartedAt, _captureMicrophones, _gameWindowSource ? "Game window · WGC" :
                     _gameFallbackReason != null ? "Display (DDA) · WGC unavailable" :
                     _lifecycle.Mode == RecordingMode.GameTriggered ? "Display · DDA" : null));
-
+        UpdatePollCadence();
     }
 
     private static bool Eligible(GameCaptureObservation observation) =>
@@ -682,7 +684,9 @@ internal sealed partial class Recorder
 
     private void Poll(int generation)
     {
-        if (!Monitor.TryEnter(_gate)) return;
+        // Wait briefly instead of skipping a whole cycle when a save or status
+        // read holds the gate; a skipped cycle ages the Discord observation.
+        if (!Monitor.TryEnter(_gate, PollGateWaitMs)) return;
         var before = State;
         try
         {

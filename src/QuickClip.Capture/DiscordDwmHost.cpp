@@ -38,6 +38,11 @@ LRESULT CALLBACK DiscordDwmHost::WindowProc(HWND hwnd, UINT message, WPARAM wp, 
 
 DiscordDwmHost::~DiscordDwmHost() { Close(); }
 
+bool DiscordDwmHost::SourceHidden(HWND window)
+{
+    return IsIconic(window)!=FALSE || IsWindowVisible(window)==FALSE;
+}
+
 bool DiscordDwmHost::ValidSource() const
 {
     if(!source_.handle || !IsWindow(source_.handle) || !process_ ||
@@ -61,7 +66,7 @@ void DiscordDwmHost::Close()
     if(owner_) { DestroyWindow(owner_);owner_=nullptr; }
     if(process_) { CloseHandle(process_);process_=nullptr; }
     source_={};capture_={};width_=height_=0;
-    sourceSize_={};destination_={};lastRefresh_=0;layoutInitialized_=false;
+    sourceSize_={};destination_={};lastRefresh_=0;transientSince_=0;layoutInitialized_=false;
 }
 
 bool DiscordDwmHost::Open(const QcGameWindow& source, int width, int height, std::string& error, int64_t pixelBudget)
@@ -132,21 +137,38 @@ bool DiscordDwmHost::Refresh(std::string& error, int64_t pixelBudget)
     }
     // Source may move across physical monitors. Only the exact previously
     // authorized HWND can supply pixels; never switch to another application.
+    // A minimized/hidden source has no meaningful DWM geometry. Keep the exact
+    // authorized HWND and last layout; never fail the whole group or replace it.
+    if(SourceHidden(source_.handle)) transientSince_=0; // restore starts a fresh tolerance interval
+    if(SourceHidden(source_.handle)) return true;
     auto now=GetTickCount64();
-    // A visible proxy would defeat this backend's privacy/UX contract.
+    // A visible proxy would defeat this backend's privacy/UX contract: a
+    // successful query proving the cloak is gone always fails immediately.
     int cloak=0;
-    if(FAILED(DwmGetWindowAttribute(host_,DWMWA_CLOAKED,&cloak,sizeof(cloak))) ||
-       !(cloak&DWM_CLOAKED_APP)) {
+    HRESULT hr=DwmGetWindowAttribute(host_,DWMWA_CLOAKED,&cloak,sizeof(cloak));
+    if(SUCCEEDED(hr) && !(cloak&DWM_CLOAKED_APP)) {
         error="Discord mirror was no longer cloaked; capture stopped";
         return false;
     }
     if(layoutInitialized_ && now-lastRefresh_<120) return true;
     lastRefresh_=now;
     SIZE current{};
-    HRESULT hr=DwmQueryThumbnailSourceSize(thumbnail_,&current);
+    if(SUCCEEDED(hr)) hr=DwmQueryThumbnailSourceSize(thumbnail_,&current);
     if(FAILED(hr)||current.cx<=0||current.cy<=0 ||
-       current.cx>MaxDimension||current.cy>MaxDimension || static_cast<int64_t>(current.cx) * current.cy > pixelBudget) {
+       current.cx>MaxDimension||current.cy>MaxDimension) {
+        if(SourceHidden(source_.handle)) { transientSince_=0; return true; } // minimized during this refresh
+        // DWM briefly refuses queries while a window restores, moves between
+        // monitors or changes DPI. Keep the exact authorized HWND and the last
+        // layout for a bounded interval; never substitute another source.
+        if(!transientSince_) transientSince_=now;
+        if(now-transientSince_<TransientFailureMs) return true;
         error="Discord window source dimensions unavailable";
+        return false;
+    }
+    transientSince_=0;
+    // The composition pixel budget is policy, not a transient DWM failure.
+    if(static_cast<int64_t>(current.cx) * current.cy > pixelBudget) {
+        error="Discord window source exceeds the composition pixel budget";
         return false;
     }
     // Keep a host at the source's true DWM pixel size: the composite

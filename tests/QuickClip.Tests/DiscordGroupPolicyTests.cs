@@ -535,6 +535,28 @@ public sealed class DiscordGroupPolicyTests
         Assert.False(File.Exists(staged));
     }
 
+    [Fact]
+    public void A_popout_closing_between_probes_keeps_the_save_while_one_exact_window_remains()
+    {
+        var clock = new ProbeClock();
+        var evidence = new DiscordEvidence(clock);
+        var sample = (Probe(Window(1), Window(2)), clock.GetTimestamp());
+        evidence.Reconcile(sample, DiscordCaptureMode.WhileOpen, false, false, _ => true);
+        evidence.Reconcile(sample, DiscordCaptureMode.WhileOpen, false, true, _ => true);
+        Assert.Equal(2, evidence.Decision.Targets.Count);
+        Assert.True(evidence.MaySave(evidence.SaveGrant, owner => owner == Window(1), () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, _ => false, () => false));
+        Assert.False(evidence.MaySave(evidence.SaveGrant, owner => owner == Window(1), () => true));
+        clock.Advance(3);
+        Assert.False(evidence.MaySave(evidence.SaveGrant, owner => owner == Window(1), () => false));
+    }
+
+    [Theory]
+    [InlineData(false, 2000)]
+    [InlineData(true, 1000)]
+    public void Discord_sessions_poll_faster_than_idle_watch(bool discordActive, int expected) =>
+        Assert.Equal(expected, Recorder.PollPeriodMs(discordActive));
+
     private sealed class ProbeClock : TimeProvider
     {
         private long _timestamp;
