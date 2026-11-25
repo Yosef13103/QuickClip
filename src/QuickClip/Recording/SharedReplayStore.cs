@@ -47,9 +47,13 @@ internal sealed class SharedReplayStore
         string mediaPath = snapshot.Path;
         string? movedProof = null;
         bool published = false;
+        // Only a lost authorization or cancellation may discard the snapshot.
+        // Any other failure leaves an independently authorized save intact.
+        bool authorizationLost = false;
         bool MayPublish()
         {
             bool authorized = stillAuthorized();
+            if (!authorized || token.IsCancellationRequested) authorizationLost = true;
             token.ThrowIfCancellationRequested();
             return authorized;
         }
@@ -111,7 +115,10 @@ internal sealed class SharedReplayStore
             }
             finally
             {
-                if (!published)
+                // After the rename the pooled MKV is the only copy of the replay.
+                // Without lost authorization keep it (and its registered proof)
+                // rather than deleting footage because publication failed.
+                if (!published && authorizationLost)
                 {
                     if (mediaPath != snapshot.Path) DeleteStage(mediaPath);
                     if (movedProof != null) DeleteStage(movedProof);
@@ -222,6 +229,11 @@ internal sealed class SharedReplayStore
                     {
                         // Proof is optional. The independent save still owns its media.
                     }
+                    // A sidecar that was moved but not accepted is never read;
+                    // remove only the sidecar and keep the media.
+                    if (proof == null)
+                        try { File.Delete(ProofPath(final)); }
+                        catch (Exception ex) when (LibraryFiles.IsAccessError(ex)) { }
                     _catalog.Register(written with { Path = final }, proof, stagedMedia);
                     if (missing.FirstUs == 0 && written.ShortenedAtSessionStart &&
                         written.FirstFrameTime.Ticks / 10 > 0)

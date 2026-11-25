@@ -130,7 +130,8 @@ public partial class GalleryView
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Undo replay combination failed", ex);
-            if (!_released) ShowStatus("Could not restore the original cards. Check that their files and footage are available.");
+            if (!_released) ShowStatus(ex is LibraryConflictException && ex.Message.Contains("saved edit", StringComparison.Ordinal)
+                ? ex.Message : "Could not restore the original cards. Check that their files and footage are available.");
         }
         finally { FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = true; }
     }

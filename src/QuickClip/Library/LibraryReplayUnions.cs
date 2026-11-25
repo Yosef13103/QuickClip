@@ -245,11 +245,18 @@ internal sealed partial class LibraryIndex
             """))
         using (var reader = unions.ExecuteReader())
             while (reader.Read()) active.Add((reader.GetString(0), ReadText(reader, 1)));
+        bool draftBlocked = false;
         foreach (var (id, predecessor) in active)
         {
             cancellation.ThrowIfCancellationRequested();
             using var visibility = ReserveUndoVisibility(db, tx, id);
             if (visibility == null) continue;
+            if (HasResultDraft(db, tx, id))
+            {
+                // A saved edit on the visible result has its own timeline; never hide it.
+                draftBlocked = true;
+                continue;
+            }
             using var reads = HoldUndoSources(db, tx, id, predecessor, settings, cancellation);
             if (reads == null) continue;
             Execute(db, tx, """
@@ -260,10 +267,21 @@ internal sealed partial class LibraryIndex
             tx.Commit();
             return true;
         }
+        if (draftBlocked)
+            throw new LibraryConflictException("The combined clip has a saved edit. Finish or discard the edit before undoing the combination.");
         if (active.Count != 0)
             throw new LibraryConflictException("The clips or footage needed to undo these combinations are unavailable.");
         return false;
     });
+
+    private static bool HasResultDraft(SqliteConnection db, SqliteTransaction tx, string id) =>
+        Convert.ToInt64(Scalar(db, tx, """
+            SELECT count(*) FROM replay_unions u JOIN clips c ON c.id=u.clip_id
+            WHERE u.clip_id=$id AND u.active=1 AND c.path=u.result_path AND c.file_id=u.result_identity
+                AND c.created_ticks=u.result_created AND c.modified_ticks=u.result_modified AND c.bytes=u.result_bytes
+                AND EXISTS(SELECT 1 FROM edit_drafts d WHERE d.file_id=c.file_id
+                    AND d.created_ticks=c.created_ticks AND d.modified_ticks=c.modified_ticks AND d.bytes=c.bytes);
+            """, ("$id", id))) == 1;
 
     private static IDisposable? ReserveUndoVisibility(SqliteConnection db, SqliteTransaction tx, string id)
     {
