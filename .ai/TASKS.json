@@ -947,7 +947,8 @@
       "evidence": [
         ".quickclip-local/agent/evidence/standard-replay/REPORT.md",
         ".quickclip-local/agent/evidence/waveb-aac-preroll/REPORT.md",
-        ".quickclip-local/agent/owner-stabilization-20261124.md"
+        ".quickclip-local/agent/owner-stabilization-20261124.md",
+        "7. Evidence/owner-replay-20261125/REPORT.md (5d96a51: both owner overlap errors fixed in native union; save-time names, latest-saved order, MKV Gallery durations; strict Personal 1374 pass/26 skip, startup registry test excluded)"
       ],
       "blocker": "Foundation review remains blocked on destructive Shell and Project path races. Manual combination does not call those operations.",
       "next_action": "On the exact candidate, verify owner-supervised display and call grants, first and repeated live saves, physical stems and playback, save latency, and Discord window resizing."
