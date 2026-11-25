@@ -10,7 +10,7 @@ public sealed class GalleryDayFeedTests : IDisposable
     [Fact]
     public void Newly_saved_replay_age_uses_file_creation_not_first_retained_frame()
     {
-        var clip = Clip(99, DateTimeOffset.UtcNow.AddMinutes(-2), "Desktop");
+        var clip = Clip(99, DateTimeOffset.UtcNow.AddMinutes(-2), "Desktop", DateTimeOffset.UtcNow);
         Assert.Equal("just now", clip.Ago);
         Assert.True(clip.Created < DateTime.Now.AddMinutes(-1));
         Assert.Equal("just now", TimeAgo.Format(clip.FileCreatedAt, clip.FileCreatedAt.AddSeconds(59)));
@@ -166,17 +166,37 @@ public sealed class GalleryDayFeedTests : IDisposable
         Assert.Equal("", external.DurationText);
     }
 
-    private ClipItem Named(string name, DateTimeOffset captured, double? seconds)
+    [Fact]
+    public void Exports_with_preserved_capture_time_sort_by_file_creation_not_duration_or_suffix()
+    {
+        var older = Named("Desktop (2).mp4", First, 120, First.AddMinutes(1));
+        var later = Named("Desktop (3).mp4", First, 8, First.AddMinutes(7));
+        var newest = Named("Desktop.mp4", First, 8, First.AddMinutes(8));
+        // Metadata edits and renames must not change the creation-based order.
+        older.ApplyDetails(older.Details with { Title = "Newest?" });
+        File.SetLastWriteTimeUtc(older.Path, First.AddHours(1).UtcDateTime);
+        var input = new[] { older, newest, later };
+        Assert.Equal([newest, later, older], input.Order(GalleryDayFeed.NewestSaved));
+        var day = Assert.Single(GalleryDayFeed.GroupDays(input, TimeZoneInfo.Utc, favoritesFirst: false));
+        Assert.Equal([newest, later, older], day.Clips);
+        Assert.All(input, clip => Assert.Equal(First, clip.Details.CapturedAt));
+    }
+
+    private ClipItem Named(string name, DateTimeOffset captured, double? seconds, DateTimeOffset? created = null)
     {
         string path = Path.Combine(_directory, name);
         File.WriteAllText(path, "fixture");
+        // Explicit simulated save instants, independent of test creation order
+        // and the host filesystem's timestamp resolution.
+        File.SetCreationTimeUtc(path, (created ?? captured.AddSeconds(seconds ?? 0)).UtcDateTime);
         return new ClipItem(new FileInfo(path), new(captured, "Desktop"), new(seconds, captured));
     }
 
-    private ClipItem Clip(int id, DateTimeOffset captured, string game)
+    private ClipItem Clip(int id, DateTimeOffset captured, string game, DateTimeOffset? created = null)
     {
         string path = Path.Combine(_directory, $"{id}.mp4");
         File.WriteAllText(path, "fixture");
+        File.SetCreationTimeUtc(path, (created ?? captured).UtcDateTime);
         return new ClipItem(new FileInfo(path), new(captured, game), new(3, captured));
     }
 

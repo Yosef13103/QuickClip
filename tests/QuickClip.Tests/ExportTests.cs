@@ -85,11 +85,16 @@ public sealed class ExportTests(MediaFixture media)
         Assert.Equal(capture.UtcDateTime, exported.EmbeddedCreationTime?.UtcDateTime);
         ClipDetailsStore.Write(finished, new ClipDetails(capture, "Corrected game", "Final round"));
 
+        // The export retains old capture metadata, but its file is newer.
+        File.SetCreationTimeUtc(original, new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc));
+        File.SetCreationTimeUtc(finished, new DateTime(2026, 1, 1, 12, 1, 0, DateTimeKind.Utc));
+        // Write after setting file stamps so the sidecar remains valid.
+        ClipDetailsStore.Write(finished, new ClipDetails(capture, "Corrected game", "Final round"));
         var scanned = ClipLibrary.Scan(dir, ["Ignored"]);
-        Assert.Equal(["legacy", "Final round"], scanned.Select(c => c.Title));
-        Assert.Equal("Corrected game", scanned[1].Folder);
-        Assert.Equal(capture, scanned[1].Details.CapturedAt);
-        Assert.Equal("legacy.mp4", Path.GetFileName(scanned[0].Path));
+        Assert.Equal(["Final round", "legacy"], scanned.Select(c => c.Title));
+        Assert.Equal("Corrected game", scanned[0].Folder);
+        Assert.Equal(capture, scanned[0].Details.CapturedAt);
+        Assert.Equal("legacy.mp4", Path.GetFileName(scanned[1].Path));
     }
 
     [Fact]

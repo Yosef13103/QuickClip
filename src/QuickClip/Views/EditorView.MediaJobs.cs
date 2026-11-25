@@ -36,6 +36,9 @@ public partial class EditorView
     {
         if (OwnerWindow is not { Content: Panel } owner) return overwrite ? null : ExportLimit.Existing;
         ExportRequest current = CreateDraft("", container);
+        long? sourceBudget = null;
+        try { sourceBudget = TargetSizeExport.SourceBudget(current); }
+        catch (ExportException) { } // Original remains available for non-measurable media.
         var panel = new StackPanel();
         panel.Children.Add(new TextBlock { Text = "File size", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
         var presets = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3 };
@@ -47,6 +50,8 @@ public partial class EditorView
         AutomationProperties.SetName(custom, "Custom size in MB");
         foreach (double? size in new double?[] { null, 10, 30, 50, 100, 0 })
         {
+            if (size is > 0 && (sourceBudget is not long budget || size.Value * TargetSizeExport.BytesPerMB >= budget))
+                continue;
             var button = new RadioButton { GroupName = group, Content = size == null ? "Original" : size == 0 ? "Custom" : $"{size} MB",
                 Margin = new Thickness(0, 0, 4, 5), Padding = new Thickness(7, 10, 7, 10),
                 HorizontalContentAlignment = HorizontalAlignment.Center };
@@ -78,7 +83,8 @@ public partial class EditorView
         custom.TextChanged += (_, _) => { choices[^1].Button.IsChecked = true; Refresh(); };
         adaptive.Checked += (_, _) => Refresh();
         adaptive.Unchecked += (_, _) => Refresh();
-        choices[current.Quality == "size" ? choices.Count - 1 : 0].Button.IsChecked = true;
+        choices[current.Quality == "size" && sourceBudget is long budgetBytes &&
+            current.TargetSizeMB * TargetSizeExport.BytesPerMB < budgetBytes ? choices.Count - 1 : 0].Button.IsChecked = true;
         Refresh();
         return ModalDialog.Run(owner, overwrite ? "Save over original" : "Export clip", panel,
             overwrite ? "Save" : "Export", "Cancel", initialFocus: choices.First(x => x.Button.IsChecked == true).Button,
@@ -98,6 +104,11 @@ public partial class EditorView
                     summary.Text = "Enter a size between 0 and 4000 MB (greater than zero).";
                     return null;
                 }
+                if (sourceBudget is not long budget || size * TargetSizeExport.BytesPerMB >= budget)
+                {
+                    summary.Text = "This limit would not reduce the estimated source size. Choose Original or enter a smaller limit.";
+                    return null;
+                }
                 value = size;
             }
             var limit = new ExportLimit(value, capped && adaptive.IsChecked == true, false);
@@ -112,7 +123,8 @@ public partial class EditorView
                     double audio = Math.Clamp(plan.Media.Audio.Sum(a => a.BitRate > 0 ? a.BitRate : 160_000L) * plan.Media.Duration / (8d * plan.Media.Size), 0, 1);
                     estimate *= audio + (1 - audio) * ratio;
                 }
-                summary.Text = capped ? $"Up to {plan.TargetSizeMB:0.##} MB" : $"About {estimate:0.##} MB of source footage";
+                summary.Text = capped ? $"Up to {plan.TargetSizeMB:0.##} MB" :
+                    $"About {estimate:0.##} MB of source footage. No size cap; video is copied when possible, otherwise re-encoded at approximately the source quality.";
                 if (capped && plan.TargetSizeMB < estimate * .35)
                     warning.Text = "Large size reduction — video quality may be noticeably lower.";
                 if (overwrite) summary.Text += " · replaces this clip";

@@ -14,6 +14,14 @@ internal static class TargetSizeExport
     {
         if (!IsValidLimit(limitMB))
             throw new ExportException("Enter a positive size up to 4000 MB.");
+        return Math.Min((long)Math.Floor(limitMB * BytesPerMB), SourceBudget(request));
+    }
+
+    internal static bool IsUsefulLimit(ExportRequest request, double limitMB) =>
+        IsValidLimit(limitMB) && limitMB * BytesPerMB < SourceBudget(request);
+
+    internal static long SourceBudget(ExportRequest request)
+    {
         var source = request.Media;
         if (source.Size <= 0 || !double.IsFinite(source.Duration) || !double.IsFinite(request.Duration) ||
             source.Duration <= 0 || request.Duration <= 0.01)
@@ -29,7 +37,7 @@ internal static class TargetSizeExport
                 source.Duration / (8d * source.Size), 0, 1);
             fraction *= audioRatio + (1 - audioRatio) * cropRatio;
         }
-        return (long)Math.Floor(Math.Min(limitMB * BytesPerMB, source.Size * fraction));
+        return (long)Math.Floor(source.Size * fraction);
     }
 
     internal static ExportRequest Plan(ExportRequest request, double limitMB, bool adaptive)

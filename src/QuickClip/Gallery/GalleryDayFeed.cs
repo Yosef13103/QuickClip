@@ -48,13 +48,13 @@ internal static class GalleryDayFeed
                 .ThenBy(clip => clip, NewestSaved).ToArray()))
             .ToArray();
 
-    // Latest saved first. A replay's captured interval ends at its save
-    // request, so saves from one partially filled buffer (same first frame)
-    // order by their real end. Days still group by the truthful capture date.
-    // Remaining ties use the collision ordinal numerically, never "(10)" < "(2)".
+    // Use the same local file creation instant as the card's relative age.
+    // Capture time and duration describe the footage, not when an export or
+    // a replay file appeared. Days still group by the truthful capture date.
+    // Exact ties use capture time and then numeric collision ordinals.
     internal static readonly IComparer<ClipItem> NewestSaved = Comparer<ClipItem>.Create((a, b) =>
     {
-        int order = SavedTicks(b).CompareTo(SavedTicks(a));
+        int order = b.FileCreatedAt.CompareTo(a.FileCreatedAt);
         if (order == 0) order = b.Details.CapturedAt.UtcTicks.CompareTo(a.Details.CapturedAt.UtcTicks);
         if (order != 0) return order;
         var (baseA, ordinalA) = Collision(a.Path);
@@ -64,13 +64,6 @@ internal static class GalleryDayFeed
         if (order == 0) order = StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
         return order != 0 ? order : StringComparer.Ordinal.Compare(a.Path, b.Path);
     });
-
-    private static long SavedTicks(ClipItem clip)
-    {
-        long start = clip.Details.CapturedAt.UtcTicks;
-        return clip.Duration is double seconds && seconds > 0 && seconds <= 86_400
-            ? start + TimeSpan.FromSeconds(seconds).Ticks : start;
-    }
 
     private static (string Base, int Ordinal) Collision(string path)
     {

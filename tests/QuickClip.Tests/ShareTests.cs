@@ -77,6 +77,20 @@ public sealed class SharePlanTests
         Assert.Equal(expected, ShareCopy.ShortSideFor(w, h, fps, bps));
 
     [Fact]
+    public void Only_caps_below_estimated_selection_bytes_are_useful()
+    {
+        var clip = Clip("hevc", 2576, 1080, 60, 43, 109.17);
+        var request = Plan(clip) with { Start = 0, End = 8.168896 };
+        Assert.InRange(TargetSizeExport.SourceBudget(request), 20_000_000, 21_000_000);
+        Assert.True(TargetSizeExport.IsUsefulLimit(request, 10));
+        Assert.False(TargetSizeExport.IsUsefulLimit(request, 30));
+        Assert.False(TargetSizeExport.IsUsefulLimit(request, 50));
+        Assert.False(TargetSizeExport.IsUsefulLimit(request, 100));
+        Assert.False(TargetSizeExport.IsUsefulLimit(request, TargetSizeExport.SourceBudget(request) / 1e6));
+        Assert.Equal(TargetSizeExport.Ceiling(request, 50), TargetSizeExport.Ceiling(request, 100));
+    }
+
+    [Fact]
     public void Sharing_prefers_a_gpu_h264_encoder()
     {
         Assert.Equal("h264_amf", ShareCopy.Encoder(new HashSet<string> { "libx264", "av1_amf", "h264_amf" }));
