@@ -58,11 +58,21 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
         try
         {
             string before = Snapshot(runtime);
+            int ownPriority = GpuPriority(Process.GetCurrentProcess().Handle);
             var (host, outcome) = ObsHostProcess.Start(HostPath, runtime, scratch, TimeSpan.FromSeconds(30));
             int pid = host.ProcessId;
             using (host)
             {
                 Assert.True(outcome == ObsHostOutcome.Ready, $"Host did not become ready ({outcome}, exit {host.ExitCode}): {string.Join(" | ", host.Lines)}");
+
+                // libobs-d3d11 raises the host to REALTIME/HIGH while creating the device; the host must have
+                // lowered the process class and the device GPU thread priority to normal, after reset and after
+                // the built-in scene rendered. Read independently from outside the host as well.
+                string ready = Assert.Single(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "ready", StringComparison.Ordinal));
+                Assert.Matches(@"gpu-priority=\d->\d/-?\d->2/0 scene-frames=([5-9]|\d\d+) ", ready);
+                using (var observed = Process.GetProcessById(pid))
+                    Assert.Equal(NormalGpuPriority, GpuPriority(observed.Handle));
+                output.WriteLine($"host GPU scheduling class read by the test while ready: {NormalGpuPriority}");
 
                 CheckModules(pid, runtime);
                 Assert.Equal(0, Endpoints(pid));
@@ -76,7 +86,10 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
                 string stopped = Assert.Single(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "stopped", StringComparison.Ordinal));
                 Assert.Contains("initialized=False", stopped);
                 Assert.Contains("cwd=unchanged", stopped);
+                Assert.Contains(host.Lines, line => line == ObsHostProcess.Prefix + "stopping gpu-priority=2/0");
             }
+            Assert.Equal(ownPriority, GpuPriority(Process.GetCurrentProcess().Handle));
+            output.WriteLine($"test process GPU scheduling class unchanged: {ownPriority}");
             Assert.Throws<ArgumentException>(() => Process.GetProcessById(pid).Dispose());
             Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
             Assert.Equal(before, Snapshot(runtime));
@@ -104,6 +117,57 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    // The libraries are copied unchanged from the verified runtime into a generated fixture so the data checks
+    // that follow them are reached; only the fixture's copy of data\libobs is altered.
+    [OptInTheory("QUICKCLIP_TEST_OBS_HOST")]
+    [InlineData("mismatch", "failed payload-mismatch data/default.effect")]
+    [InlineData("missing", "failed payload-missing data/solid.effect")]
+    [InlineData("extra", "failed payload-extra data/extra.effect")]
+    public void Host_refuses_altered_or_extra_libobs_data(string change, string expected)
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        try
+        {
+            string fixture = Path.Combine(root, "runtime");
+            string bin = Directory.CreateDirectory(Path.Combine(fixture, "bin", "64bit")).FullName;
+            foreach (string name in PinnedLibraries) File.Copy(Path.Combine(runtime, "bin", "64bit", name), Path.Combine(bin, name));
+            string data = Directory.CreateDirectory(Path.Combine(fixture, "data", "libobs")).FullName;
+            foreach (string file in Directory.EnumerateFiles(Path.Combine(runtime, "data", "libobs"))) File.Copy(file, Path.Combine(data, Path.GetFileName(file)));
+            switch (change)
+            {
+                case "mismatch": File.AppendAllText(Path.Combine(data, "default.effect"), "\n// generated change\n"); break;
+                case "missing": File.Delete(Path.Combine(data, "solid.effect")); break;
+                default: File.WriteAllText(Path.Combine(data, "extra.effect"), "// generated extra\n"); break;
+            }
+
+            var (host, outcome) = ObsHostProcess.Start(HostPath, fixture, Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30));
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.Exited, outcome);
+                Assert.Equal(3, host.ExitCode);
+                Assert.Contains(ObsHostProcess.Prefix + expected, host.Lines);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static readonly string[] PinnedLibraries =
+    [
+        "obs.dll", "libobs-d3d11.dll", "w32-pthreads.dll", "zlib.dll", "avcodec-62.dll", "avformat-62.dll", "avutil-60.dll",
+        "swresample-6.dll", "swscale-9.dll", "libx264-164.dll", "librist.dll", "srt.dll", "libobs-winrt.dll",
+    ];
+
+    private const int NormalGpuPriority = 2;
+
+    private static int GpuPriority(IntPtr process) =>
+        D3DKMTGetProcessSchedulingPriorityClass(process, out int value) == 0 ? value : -1;
+
+    [DllImport("gdi32.dll")]
+    private static extern int D3DKMTGetProcessSchedulingPriorityClass(IntPtr process, out int priority);
 
     private static string Runtime()
     {

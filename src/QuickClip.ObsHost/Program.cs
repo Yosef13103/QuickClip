@@ -5,7 +5,9 @@ using System.Text;
 
 namespace QuickClip.ObsHost;
 
-// Starts and stops libobs 32.2.2 with no modules, sources, outputs or hooks, in its own process.
+// Starts and stops libobs 32.2.2 in its own process with no modules, outputs or hooks; the only source is a
+// built-in empty private scene shown briefly to prove the render path. The GPU scheduling priority that
+// libobs-d3d11 raises during device creation is returned to normal.
 // The libobs signatures, structure layouts, constants and destroy-queue drain are adapted from
 // Kairos 1.1.2 (2df7237c) src/Kairos/Native/Obs.cs, Engine/ObsHost.cs and Engine/ObsLog.cs,
 // GPL-2.0-or-later, used here under GPL-3.0. Kairos's working-directory change, priority raises
@@ -19,7 +21,8 @@ internal static unsafe class Program
     private const string Prefix = "qc-obs-host: ";
     private const string ExpectedVersion = "32.2.2";
     private const int Ok = 0, BadArguments = 2, PayloadMismatch = 3, LoadFailed = 4, WrongVersion = 5,
-        StartupFailed = 6, AudioFailed = 7, VideoFailed = 8, ProtocolTimeout = 9, Unexpected = 10;
+        StartupFailed = 6, AudioFailed = 7, VideoFailed = 8, ProtocolTimeout = 9, Unexpected = 10,
+        PriorityFailed = 11, SourceFailed = 12;
 
     // Official OBS-Studio-32.2.2-Windows-x64.zip, bin\64bit: obs.dll, its complete non-system import closure, and
     // libobs-winrt.dll, which the libobs graphics thread loads by name (its own imports are obs.dll and System32).
@@ -38,6 +41,33 @@ internal static unsafe class Program
         ("librist.dll", "96463308FF07C31F1BD768CB842B05C4965191CBF080EEADD3B34738D1816059"),
         ("srt.dll", "4BC716719B6F142D60621D992B695E9D83AEACD8019C2C491AE8A7E6ACA00737"),
         ("libobs-winrt.dll", "A77AE0EC5C2C23685D3C6DA15B6CB3339CE3EB7B528E52E969252B8C3F2639F1"),
+    ];
+
+    // The complete data\libobs directory of the same archive. libobs compiles these effects on demand, so the
+    // exact set is verified and locked rather than the files reset happens to read.
+    private static readonly (string Name, string Sha256)[] PinnedData =
+    [
+        ("area.effect", "3BF632F2AB2056CCAF74C1F56A34CADD5B29812CDB7CF967BF3E53757540CAA8"),
+        ("bicubic_scale.effect", "A962B315CD03C3149DEDBFD128F5563CB6DF669DDE198A7632DE76C86E93C055"),
+        ("bilinear_lowres_scale.effect", "EEBFD026DE29E8ECF62D90AE9646ECDD55FF2731CBCC366B47B5353C85965FA0"),
+        ("color.effect", "5FE89AF99F707429BAE0985B65B93473547513EDC5F83C43738CA09CE3D0EEBE"),
+        ("default_rect.effect", "45325B60C89C13FAEFD0533F34EEA048AD7EFB07C68EC5104F6B1F2EA44B615B"),
+        ("default.effect", "707EF4C3B382BF55A250BCDF5B3A3A6E02979BD6E39B7F6DB9DD85FD06CB0CAF"),
+        ("deinterlace_base.effect", "9C1735216BC3268791F711F821C935A8DE3FDEA0559D4031658050F6EE38221F"),
+        ("deinterlace_blend_2x.effect", "A3D8C06245411E3E7A9F1BF0E185848DE8A542A16E42B7EECBF6CCDC4986445A"),
+        ("deinterlace_blend.effect", "7CDD736089D0034B62FACFE17EC71DF6C347AEDD729E75C80F3842D50FACAB9C"),
+        ("deinterlace_discard_2x.effect", "A67FA144B413473506C05EA923ADF62216D0CA9BCF2457861ED6987A58DE8283"),
+        ("deinterlace_discard.effect", "E3F8E4F257CB18815F4E25493D3E385C2A7CB3D940556DD9C5D662561F7D08E9"),
+        ("deinterlace_linear_2x.effect", "3F8565706207A1BB0CA672444DC47525C6B7ADC55C5A90A0BCB4044322D56A10"),
+        ("deinterlace_linear.effect", "555E40CB29F9DC7CAB478D55A1717468835DFDEA7236D297F829C50AD366BD8D"),
+        ("deinterlace_yadif_2x.effect", "AB376F38A814ED99C92133AABF430D9D7B52675BC5439813007A7C2AEAC960AC"),
+        ("deinterlace_yadif.effect", "E627A3007DA2A896EFDC38D6FA7BE98A49446CC6B109D6AE0BB0F8F8A55E280D"),
+        ("format_conversion.effect", "A11DD9A6D6924BFFE8EAAF52B31354F5714418332A046C8A1A922BC6BA5D5A07"),
+        ("lanczos_scale.effect", "1219F404147DE1E0D97E489F7E05477B9CE08E0705B53DBBC3DEF036FACE9EC9"),
+        ("opaque.effect", "CA56AFB3EF6D174DF1D5C7286EB5CEB98063D792B377285B6BE0D9421C312BF8"),
+        ("premultiplied_alpha.effect", "3E299B84421F31B1E088E1BDC2325A69917A85BF3EB3D8D0D8EC7FAE93EC5600"),
+        ("repeat.effect", "CF0A3D164891BC27DD525C3D1530721697892CADD8773D7067DFCC40B1F53194"),
+        ("solid.effect", "8785767DDD87A2BE6F7F29FB7C3C2FD71816B0CD120CE2535CEB0C3E575A49AB"),
     ];
 
     private static int _warnings, _errors, _forwarded;
@@ -78,28 +108,27 @@ internal static unsafe class Program
         var locks = new List<FileStream>();
         try
         {
-            foreach ((string name, string sha) in Pinned)
+            if (VerifyPins(bin, "", Pinned, locks) is string binFailure)
             {
-                string path = Path.Combine(bin, name);
-                FileStream stream;
-                try
+                Emit(binFailure);
+                return PayloadMismatch;
+            }
+            // Data is verified after the libraries; an extra entry could be picked up by a by-name lookup.
+            if (VerifyPins(data, "data/", PinnedData, locks) is string dataFailure)
+            {
+                Emit(dataFailure);
+                return PayloadMismatch;
+            }
+            try
+            {
+                var expected = PinnedData.Select(pin => pin.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (Directory.EnumerateFileSystemEntries(data).Select(Path.GetFileName).FirstOrDefault(n => !expected.Contains(n!)) is string extra)
                 {
-                    if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) throw new IOException();
-                    stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    Emit("failed payload-missing " + name);
-                    return PayloadMismatch;
-                }
-                locks.Add(stream);
-                if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(sha, StringComparison.Ordinal))
-                {
-                    Emit("failed payload-mismatch " + name);
+                    Emit("failed payload-extra data/" + (extra.Length <= 64 ? extra : "?"));
                     return PayloadMismatch;
                 }
             }
-            if (!File.Exists(Path.Combine(data, "default.effect")))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Emit("failed payload-missing data");
                 return PayloadMismatch;
@@ -185,17 +214,43 @@ internal static unsafe class Program
                 Emit("failed video-reset " + videoResult);
                 result = VideoFailed;
             }
-            else if (ForeignPinnedModule(bin) is string foreign)
-            {
-                Emit("failed module-origin " + foreign);
-                result = LoadFailed;
-            }
             else
             {
-                Emit($"ready gpu-priority={gpuBefore}->{GpuPriority(self)} priority-class=0x{cpuBefore:X}->0x{GetPriorityClass(self):X}");
-                string? line;
-                while ((line = Console.In.ReadLine()) is not null && line.Trim() != "stop") { }
-                Emit(line is null ? "stopping end-of-input" : "stopping");
+                // libobs-d3d11 raises this process to REALTIME (HIGH with hardware scheduling) and the device's
+                // GPU thread priority while it creates the device. The host must not compete with the game it
+                // records, so both are returned to normal and checked again after a source has rendered.
+                string raised = Priorities(api, self);
+                bool lowered = LowerPriorities(api, self);
+                string afterReset = Priorities(api, self);
+                uint frames = 0;
+                if (!lowered || afterReset != NormalPriorities)
+                {
+                    Emit($"failed gpu-priority {gpuBefore}->{raised}->{afterReset}");
+                    result = PriorityFailed;
+                }
+                else if (!SceneLifecycle(api, out frames))
+                {
+                    Emit("failed scene-lifecycle frames=" + frames);
+                    result = SourceFailed;
+                }
+                else if (Priorities(api, self) is var afterScene && afterScene != NormalPriorities)
+                {
+                    Emit($"failed gpu-priority-after-scene {afterScene}");
+                    result = PriorityFailed;
+                }
+                else if (ForeignPinnedModule(bin) is string foreign)
+                {
+                    Emit("failed module-origin " + foreign);
+                    result = LoadFailed;
+                }
+                else
+                {
+                    Emit($"ready gpu-priority={gpuBefore}->{raised}->{afterReset} scene-frames={frames} " +
+                         $"priority-class=0x{cpuBefore:X}->0x{GetPriorityClass(self):X}");
+                    string? line;
+                    while ((line = Console.In.ReadLine()) is not null && line.Trim() != "stop") { }
+                    Emit((line is null ? "stopping end-of-input" : "stopping") + " gpu-priority=" + Priorities(api, self));
+                }
             }
         }
         finally
@@ -245,6 +300,105 @@ internal static unsafe class Program
             if (!string.Equals(path, Path.Combine(bin, name), StringComparison.OrdinalIgnoreCase)) return name;
         }
         return null;
+    }
+
+    /// <summary>Hashes and share-locks each pinned file in <paramref name="directory"/>; the first failure, or null.</summary>
+    private static string? VerifyPins(string directory, string label, (string Name, string Sha256)[] pins, List<FileStream> locks)
+    {
+        foreach ((string name, string sha) in pins)
+        {
+            string path = Path.Combine(directory, name);
+            FileStream stream;
+            try
+            {
+                if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) throw new IOException();
+                stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return "failed payload-missing " + label + name;
+            }
+            locks.Add(stream);
+            if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(sha, StringComparison.Ordinal))
+                return "failed payload-mismatch " + label + name;
+        }
+        return null;
+    }
+
+    private const int GpuSchedulingNormal = 2;
+    private const string NormalPriorities = "2/0";
+
+    /// <summary>"process/device": the D3DKMT scheduling class of this process and the libobs device's GPU thread priority.</summary>
+    private static string Priorities(Libobs api, IntPtr self)
+    {
+        int device = int.MinValue;
+        WithDxgiDevice(api, dxgi =>
+        {
+            int value;
+            if (((delegate* unmanaged[Stdcall]<IntPtr, int*, int>)VTable(dxgi, 11))(dxgi, &value) >= 0) device = value;
+            return true;
+        });
+        return GpuPriority(self) + "/" + (device == int.MinValue ? "?" : device.ToString());
+    }
+
+    private static bool LowerPriorities(Libobs api, IntPtr self) =>
+        D3DKMTSetProcessSchedulingPriorityClass(self, GpuSchedulingNormal) == 0
+        && WithDxgiDevice(api, dxgi => ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)VTable(dxgi, 10))(dxgi, 0) >= 0);
+
+    /// <summary>Runs <paramref name="use"/> on the libobs device's IDXGIDevice inside the graphics context.</summary>
+    private static bool WithDxgiDevice(Libobs api, Func<IntPtr, bool> use)
+    {
+        api.EnterGraphics();
+        try
+        {
+            IntPtr device = api.GetDeviceObject(); // ID3D11Device*, owned by libobs; not released here.
+            if (device == IntPtr.Zero) return false;
+            Guid iid = IidDxgiDevice;
+            IntPtr dxgi;
+            if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)VTable(device, 0))(device, &iid, &dxgi) < 0 || dxgi == IntPtr.Zero)
+                return false;
+            try { return use(dxgi); }
+            finally { ((delegate* unmanaged[Stdcall]<IntPtr, uint>)VTable(dxgi, 2))(dxgi); }
+        }
+        finally
+        {
+            api.LeaveGraphics();
+        }
+    }
+
+    private static IntPtr VTable(IntPtr instance, int slot) => (*(IntPtr**)instance)[slot];
+
+    // IDXGIDevice; vtable 0 QueryInterface, 2 Release, 10 SetGPUThreadPriority, 11 GetGPUThreadPriority.
+    private static readonly Guid IidDxgiDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+
+    /// <summary>
+    /// Shows an empty private libobs scene on output channel 0 until the graphics thread has rendered a few
+    /// frames, then clears the channel and releases it. A scene is built into libobs, so no module is loaded.
+    /// </summary>
+    private static bool SceneLifecycle(Libobs api, out uint frames)
+    {
+        frames = 0;
+        IntPtr name = Marshal.StringToCoTaskMemUTF8("qc-probe-scene");
+        IntPtr scene = api.CreatePrivateScene(name);
+        Marshal.FreeCoTaskMem(name);
+        if (scene == IntPtr.Zero) return false;
+        try
+        {
+            IntPtr source = api.SceneSource(scene);
+            if (source == IntPtr.Zero) return false;
+            uint start = api.TotalFrames();
+            api.SetOutputSource(0, source);
+            long deadline = Environment.TickCount64 + 3000;
+            while ((frames = api.TotalFrames() - start) < 5 && Environment.TickCount64 < deadline) Thread.Sleep(15);
+            api.SetOutputSource(0, IntPtr.Zero);
+            return frames >= 5;
+        }
+        finally
+        {
+            api.SetOutputSource(0, IntPtr.Zero);
+            api.ReleaseScene(scene);
+            for (int i = 0; i < 10 && api.WaitForDestroyQueue() != 0; i++) { }
+        }
     }
 
     private static int GpuPriority(IntPtr process) =>
@@ -324,6 +478,23 @@ internal static unsafe class Program
         private readonly delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<int, IntPtr, IntPtr, IntPtr, void>, IntPtr, void> _setLogHandler =
             (delegate* unmanaged[Cdecl]<delegate* unmanaged[Cdecl]<int, IntPtr, IntPtr, IntPtr, void>, IntPtr, void>)NativeLibrary.GetExport(module, "base_set_log_handler");
 
+        private readonly delegate* unmanaged[Cdecl]<void> _enterGraphics = (delegate* unmanaged[Cdecl]<void>)NativeLibrary.GetExport(module, "obs_enter_graphics");
+        private readonly delegate* unmanaged[Cdecl]<void> _leaveGraphics = (delegate* unmanaged[Cdecl]<void>)NativeLibrary.GetExport(module, "obs_leave_graphics");
+        private readonly delegate* unmanaged[Cdecl]<IntPtr> _deviceObject = (delegate* unmanaged[Cdecl]<IntPtr>)NativeLibrary.GetExport(module, "gs_get_device_obj");
+        private readonly delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _createPrivateScene = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)NativeLibrary.GetExport(module, "obs_scene_create_private");
+        private readonly delegate* unmanaged[Cdecl]<IntPtr, IntPtr> _sceneSource = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)NativeLibrary.GetExport(module, "obs_scene_get_source");
+        private readonly delegate* unmanaged[Cdecl]<IntPtr, void> _releaseScene = (delegate* unmanaged[Cdecl]<IntPtr, void>)NativeLibrary.GetExport(module, "obs_scene_release");
+        private readonly delegate* unmanaged[Cdecl]<uint, IntPtr, void> _setOutputSource = (delegate* unmanaged[Cdecl]<uint, IntPtr, void>)NativeLibrary.GetExport(module, "obs_set_output_source");
+        private readonly delegate* unmanaged[Cdecl]<uint> _totalFrames = (delegate* unmanaged[Cdecl]<uint>)NativeLibrary.GetExport(module, "obs_get_total_frames");
+
+        public void EnterGraphics() => _enterGraphics();
+        public void LeaveGraphics() => _leaveGraphics();
+        public IntPtr GetDeviceObject() => _deviceObject();
+        public IntPtr CreatePrivateScene(IntPtr name) => _createPrivateScene(name);
+        public IntPtr SceneSource(IntPtr scene) => _sceneSource(scene);
+        public void ReleaseScene(IntPtr scene) => _releaseScene(scene);
+        public void SetOutputSource(uint channel, IntPtr source) => _setOutputSource(channel, source);
+        public uint TotalFrames() => _totalFrames();
         public bool Startup(IntPtr locale, IntPtr moduleConfig, IntPtr store) => _startup(locale, moduleConfig, store) != 0;
         public void Shutdown() => _shutdown();
         public bool Initialized() => _initialized() != 0;
@@ -360,6 +531,9 @@ internal static unsafe class Program
 
     [DllImport("gdi32.dll")]
     private static extern int D3DKMTGetProcessSchedulingPriorityClass(IntPtr process, out int priority);
+
+    [DllImport("gdi32.dll")]
+    private static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr process, int priority);
 
     [DllImport("ucrtbase.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern int __stdio_common_vsprintf(ulong options, byte* buffer, nuint count, IntPtr format, IntPtr locale, IntPtr args);
