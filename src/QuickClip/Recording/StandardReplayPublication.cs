@@ -39,8 +39,10 @@ internal static class StandardReplayPublication
                 File.Move(stagedProof, finalProof);
                 movedProof = true;
                 var publishedProof = MediaSource.Capture(finalProof);
-                if (publishedProof.Stamp == proof.Stamp)
-                    registered = catalog.Register(staged with { Path = path }, publishedProof, mediaStamp, standard: true) != null;
+                var publishedMedia = MediaSource.Capture(path);
+                if (proof.Stamp.MatchesPublishedRename(publishedProof.Stamp) &&
+                    mediaStamp.Value.MatchesPublishedRename(publishedMedia.Stamp))
+                    registered = catalog.Register(staged with { Path = path }, publishedProof, publishedMedia.Stamp, standard: true) != null;
             }
             catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException or
                 Microsoft.Data.Sqlite.SqliteException or InvalidDataException or ArgumentException)

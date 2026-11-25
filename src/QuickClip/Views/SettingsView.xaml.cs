@@ -829,8 +829,8 @@ public partial class SettingsView : UserControl
             var capture = new DateTimeOffset(2023, 8, 4, 6, 44, 24, TimeSpan.Zero);
             string named = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, "Last round");
             string unnamed = ClipNaming.Stem(FilenameTemplate.Text, "PlateUp", capture, null);
-            string extension = AppProfile.IsPersonal
-                ? SharedReplayManifest.Extension : ReplayOriginalFormat.Extension(false);
+            // New Personal saves are independent standard MKV originals; .qclip is legacy read-only.
+            string extension = ReplayOriginalFormat.Extension(AppProfile.IsPersonal);
             FilenamePreview.Text = $"{named}{extension}\n{unnamed}{extension}";
         }
         catch (ArgumentException ex) { FilenamePreview.Text = ex.Message; }

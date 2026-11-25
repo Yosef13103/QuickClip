@@ -106,6 +106,24 @@ internal static class LibraryFiles
         throw new IOException("The media file is unreadable or is a reparse point.");
     }
 
+    // Delete only the verified occupant, under an exclusive handle. A path-based
+    // check followed by File.Delete could delete a replacement after the check.
+    internal static bool TryDeleteVerified(string path, FileStamp expected)
+    {
+        if (expected.Identity == null || ClipLibrary.IsMomentsPath(path) ||
+            InspectPath(path, directory: false) != ClipAvailability.Available) return false;
+        using var handle = CreateFileW(path, 0x80010000, 0, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (handle.IsInvalid || IsUnavailable(File.GetAttributes(handle)) || ReadStamp(handle) != expected)
+            return false;
+        byte delete = 1;
+        return SetFileInformationByHandle(handle, 4, ref delete, 1);
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass,
+        ref byte information, uint size);
+
     /// <summary>Volume-GUID path bound to an already opened file identity, independent of SUBST drive mappings.</summary>
     internal static string StablePath(SafeFileHandle handle)
     {
@@ -185,6 +203,11 @@ internal static class LibraryFiles
 
 internal readonly record struct FileStamp(long Created, long Modified, long Bytes, string? Identity)
 {
+    // NTFS filename tunneling can preserve the deleted destination's creation time
+    // on rename. Only at publication, bind the new stamp to the same file identity.
+    public bool MatchesPublishedRename(FileStamp other) => Identity != null &&
+        Identity == other.Identity && Modified == other.Modified && Bytes == other.Bytes;
+
     public bool SameOccupant(FileStamp other) => Created == other.Created &&
         (Identity != null && Identity == other.Identity ||
          Identity == null && other.Identity == null && Modified == other.Modified && Bytes == other.Bytes);

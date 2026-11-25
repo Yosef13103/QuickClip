@@ -259,7 +259,9 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
                 token.ThrowIfCancellationRequested();
                 return true;
             });
-            var result = new MediaSource(Path.Combine(folder, Path.GetFileName(output)), staged.Stamp);
+            var result = MediaSource.Capture(Path.Combine(folder, Path.GetFileName(output)));
+            if (!staged.Stamp.MatchesPublishedRename(result.Stamp))
+                throw new LibraryConflictException("The published combined file changed.");
             using var resultRead = result.OpenVerified();
             if (!SavedRecordingFolders.Paths.Equals(LibraryFiles.StablePath(resultRead), output))
                 throw new LibraryConflictException("The Gallery folder changed while combining.");
@@ -287,6 +289,12 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is Microsoft.Data.Sqlite.SqliteException or
                 InvalidDataException or LibraryConflictException or ExportException)
             {
+                Log.Failure(DiagnosticCategory.Library, "Combined replay registration failed", ex);
+                // Roll back only the file this attempt created, and only while it is still
+                // exactly that file; the originals were never changed or hidden.
+                resultRead.Dispose();
+                if (RollBackUnregisteredResult(result))
+                    throw new LibraryConflictException("Could not register the combined clip. Nothing changed; the original clips remain available.");
                 throw new LibraryConflictException("The combined MP4 was saved. Gallery registration failed and the original clips remain available.");
             }
         }
@@ -296,6 +304,15 @@ internal sealed class ReplayOverlapService(LibraryIndex index, ReplaySegmentCata
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    internal static bool RollBackUnregisteredResult(MediaSource result)
+    {
+        try
+        {
+            return LibraryFiles.TryDeleteVerified(result.Path, result.Stamp);
+        }
+        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is ExportException) { return false; }
     }
 
     internal static async Task<IDisposable> ReserveVisibilityAsync(MediaSource[] sources, bool waitForPlayback,

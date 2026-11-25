@@ -98,6 +98,81 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     }
 
     [Fact]
+    public async Task Standard_union_rolls_back_a_failed_registration_and_repeats_after_undo()
+    {
+        string root = Directory.CreateDirectory(media.Out("standard-rollback-gallery")).FullName;
+        string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
+        var catalog = new ReplaySegmentCatalog(media.Out("standard-rollback-sources.sqlite3"));
+        var (master, _) = await GenerateAsync("standard-rollback-master", audio: true);
+        var session = Guid.NewGuid();
+        var gate = new object();
+        string Save(string name, long first, long last)
+        {
+            string path = ClipNaming.ReserveStagingPath(directory, ".mkv");
+            var span = Snapshot(master, path, first, last);
+            var receipt = new ReplaySaveReceipt(path, "Fixture", session, 15, null, TimeSpan.Zero,
+                TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
+                DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
+            string published = StandardReplayPublication.Publish(receipt, directory, name, () => true, gate, catalog);
+            ClipDetailsStore.Write(published, new(receipt.CapturedAt!.Value, receipt.Game) { RecordingSessionId = session });
+            return published;
+        }
+
+        string[] originals = [Save("replay", 1, 4_043_000), Save("replay", 2_043_000, 6_043_000), Save("replay", 3_043_000, 7_043_000)];
+        var stamps = originals.Select(MediaSource.Capture).ToArray();
+        var index = new LibraryIndex(media.Out("standard-rollback-library.sqlite3"),
+            Path.Combine(AppProfile.LocalDirectory, "clip-details"));
+        var settings = new AppSettings { ClipsFolder = root };
+        var rootId = await index.RegisterRootAsync(root);
+        await index.ReconcileAsync(rootId);
+        var service = new ReplayOverlapService(index, catalog);
+        string[] Combined() => Directory.EnumerateFiles(directory, "Combined replay*.mp4").ToArray();
+
+        // A metadata edit after Find changes the catalog revision. The native union is
+        // written, registration refuses it, and only that fresh MP4 is rolled back.
+        var group = Assert.Single(await service.FindAsync(originals, default));
+        var edited = (await index.ReadGalleryAsync(rootId, originals[1])).Single();
+        await index.SaveGalleryDetailsAsync(new(edited.Path, edited.Stamp, edited.Details),
+            edited.Details with { Tags = ["Edited after find"] }, default);
+        var failure = await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
+        Assert.Contains("Nothing changed", failure.Message);
+        Assert.Empty(Combined());
+        Assert.Equal(3, (await index.ReadGalleryAsync(rootId, null)).Count);
+        foreach (var original in stamps) original.Verify();
+
+        // A changed original identity is rejected before any output is written.
+        group = Assert.Single(await service.FindAsync(originals, default));
+        File.SetLastWriteTimeUtc(originals[2], File.GetLastWriteTimeUtc(originals[2]).AddSeconds(1));
+        await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
+        Assert.Empty(Combined());
+        File.SetLastWriteTimeUtc(originals[2], new DateTime(stamps[2].Stamp.Modified, DateTimeKind.Utc));
+        await index.ReconcileAsync(rootId);
+
+        // Repeated combine after Undo yields a new hidden-on-undo result; originals never change.
+        for (int round = 0; round < 2; round++)
+        {
+            group = Assert.Single(await service.FindAsync(originals, default));
+            var id = await service.CombineAsync(group, settings, 60, default);
+            var combined = Assert.Single(await index.ReadGalleryAsync(rootId, null));
+            Assert.Equal(id, combined.Details.IndexId);
+            Assert.Contains("Edited after find", combined.Details.Tags);
+            var info = await MediaInfo.ProbeAsync(combined.Path);
+            Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, info.Audio.Select(a => a.Title));
+            await MatchDecodedAsync(master, combined.Path, group.LastUs);
+            var resultStamp = MediaSource.Capture(combined.Path).Stamp;
+            var draft = new ClipEditDraft(1, 3, 2, false, [], null);
+            await index.SaveEditDraftAsync(combined.Path, resultStamp, null, draft);
+            await Assert.ThrowsAsync<LibraryConflictException>(() => index.UndoReplayUnionAsync(settings, default));
+            await index.SaveEditDraftAsync(combined.Path, resultStamp, draft.Serialize(), null);
+            Assert.True(await index.UndoReplayUnionAsync(settings, default));
+            await index.ReconcileAsync(rootId);
+            Assert.Equal(originals.Order(), (await index.ReadGalleryAsync(rootId, null)).Select(row => row.Path).Order());
+        }
+        Assert.Equal(2, Combined().Length);
+        foreach (var original in stamps) original.Verify();
+    }
+
+    [Fact]
     public async Task Independent_snapshot_starts_at_the_first_keyframe_in_a_nonaligned_epoch()
     {
         string root = Directory.CreateDirectory(media.Out("independent-epoch")).FullName;
