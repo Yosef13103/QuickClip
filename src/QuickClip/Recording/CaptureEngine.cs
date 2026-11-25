@@ -268,8 +268,13 @@ internal static partial class CaptureEngine
         qc_get_discord_layout(out var layout) != 0 ? layout : null;
 
     internal static int PlanDiscordPreview(int width, int height, bool allowWide, int mainWidth,
-        int mainSlot, int mask, DiscordTile[] tiles) => IsAvailable && tiles.Length == DiscordGroupPolicy.MaxWindows
-        ? qc_plan_discord_layout(width, height, allowWide ? 1 : 0, mainWidth, mainSlot, mask, tiles) : 0;
+        int mainSlot, int mask, DiscordTile[] tiles)
+    {
+        if (!IsAvailable || tiles.Length != DiscordGroupPolicy.MaxWindows) return 0;
+        // Settings can be the first consumer of the engine on a fresh, disarmed profile.
+        Initialize();
+        return qc_plan_discord_layout(width, height, allowWide ? 1 : 0, mainWidth, mainSlot, mask, tiles);
+    }
 
     public static void Stop() => qc_stop();
 

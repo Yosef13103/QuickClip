@@ -17,6 +17,7 @@ public partial class SettingsView
     private DispatcherTimer? _discordLayoutSaveTimer;
     private bool _discordLoading;
     private bool _discordLayoutOpen;
+    private bool _discordPreviewReady;
 
     private void InitializeDiscord()
     {
@@ -40,6 +41,7 @@ public partial class SettingsView
                 .FirstOrDefault(item => Equals(item.Tag?.ToString(), s.DiscordCaptureMode.ToString()))
                 ?? DiscordModeCombo.Items[0];
             LoadDiscordLayoutControls(s);
+            _discordPreviewReady = true;
             UpdateDiscordLayoutAvailability();
             UpdateDiscordLayoutPreview();
             ShowDiscordPlaceholderPreview(null);
@@ -142,7 +144,7 @@ public partial class SettingsView
 
     private void UpdateDiscordLayoutPreview()
     {
-        if (DiscordPreviewTiles == null || DiscordMainWidthSlider == null ||
+        if (!_discordPreviewReady || DiscordPreviewTiles == null || DiscordMainWidthSlider == null ||
             DiscordCanvasPreviewSize == null || DiscordPreviewMainAspect == null) return;
         int scenario = DiscordLayoutScenario.SelectedIndex;
         bool includeMain = DiscordMainWindowCheck.IsChecked == true;
