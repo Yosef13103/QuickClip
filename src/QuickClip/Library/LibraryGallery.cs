@@ -7,7 +7,7 @@ namespace QuickClip.Library;
 
 internal sealed partial class LibraryIndex
 {
-    internal sealed record GalleryRow(string Path, ClipMediaStamp Stamp, ClipDetails Details, double? Duration, string? Identity);
+    internal sealed record GalleryRow(string Path, ClipMediaStamp Stamp, ClipDetails Details, double? Duration, string? Identity) { internal bool IsCombined { get; init; } }
     private sealed record BookmarkRow(string Id, long Ticks, string? Label, string? Session);
 
     internal Task<List<GalleryRow>> ReadGalleryAsync(Guid? root, string? path, CancellationToken token = default,
@@ -30,7 +30,7 @@ internal sealed partial class LibraryIndex
                         WHERE ct.clip_id=c.id AND t.color IS NOT NULL),
                     c.game_id,d.id,d.name,d.game_id,d.color,d.folder_leaf,
                     (SELECT json_group_array(json_object('Id',t.id,'Name',t.name,'GameId',nullif(t.game_id,''),'Color',t.color))
-                        FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.clip_id=c.id),c.session_id
+                        FROM clip_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.clip_id=c.id),c.session_id, EXISTS(SELECT 1 FROM visible_unions v WHERE v.id=c.id)
                 FROM clips c JOIN roots r ON r.id=c.root_id
                 LEFT JOIN clip_collections cc ON cc.clip_id=c.id
                 LEFT JOIN collections d ON d.id=cc.collection_id
@@ -76,7 +76,7 @@ internal sealed partial class LibraryIndex
                 };
                 rows.Add(new(reader.GetString(1), new(reader.GetInt64(2),
                     new DateTime(reader.GetInt64(3), DateTimeKind.Utc), new DateTime(reader.GetInt64(4), DateTimeKind.Utc)),
-                    details, reader.IsDBNull(11) ? null : TimeSpan.FromTicks(reader.GetInt64(11)).TotalSeconds, ReadText(reader, 14)));
+                    details, reader.IsDBNull(11) ? null : TimeSpan.FromTicks(reader.GetInt64(11)).TotalSeconds, ReadText(reader, 14)) { IsCombined = reader.GetBoolean(25) });
             }
             return rows;
         });

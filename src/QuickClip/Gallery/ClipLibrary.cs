@@ -35,6 +35,7 @@ public sealed class ClipItem : INotifyPropertyChanged
     public string Folder => Details.Game;
     public string Title => Details.Title ?? System.IO.Path.GetFileNameWithoutExtension(File.Name);
     public bool IsFavorite => Details.IsFavorite;
+    public bool IsCombined => Header.IsCombined;
     public string TagText => string.Join("  \u00B7  ", Details.Collection is { } collection ? new[] { collection.Name }.Concat(Details.Tags) : Details.Tags);
     public sealed record TagBadge(string Name, Brush Fill, Brush Ink, string Tooltip, Guid? CollectionId = null, long? TagId = null);
     public TagBadge[] TagBadges

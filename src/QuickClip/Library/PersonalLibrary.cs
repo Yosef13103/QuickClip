@@ -75,7 +75,7 @@ internal sealed class PersonalLibrary : IClipAnnotationActions, ILibraryInventor
             try
             {
                 if (file.Exists && ClipMediaStamp.Read(file) == row.Stamp)
-                    items.Add(new(file, row.Details, new(row.Duration, row.Details.CapturedAt)));
+                    items.Add(new(file, row.Details, new(row.Duration, row.Details.CapturedAt) { IsCombined = row.IsCombined }));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }

@@ -87,6 +87,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var id = await service.CombineAsync(group, settings, 60, default);
         var combined = (await index.ReadGalleryAsync(rootId, null)).Single(row => row.Details.IndexId == id);
         Assert.EndsWith(".mp4", combined.Path);
+        Assert.True(combined.IsCombined);
+        Assert.True(Assert.Single(PersonalLibrary.MaterializeIndexedClips([combined], default, null, null, null)).IsCombined);
         Assert.Equal(DateTimeOffset.UnixEpoch, combined.Details.CapturedAt);
         Assert.Equal(3, Assert.Single(combined.Details.Bookmarks).Seconds);
         await MatchDecodedAsync(master, combined.Path, group.LastUs);
@@ -94,6 +96,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         await index.ReconcileAsync(rootId);
         var restored = await index.ReadGalleryAsync(rootId, null);
         Assert.All(originals, path => Assert.Contains(restored, row => row.Path == path));
+        Assert.All(restored, row => Assert.False(row.IsCombined));
         File.Delete(SharedReplayStore.ProofPath(b));
         await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
         foreach (var occupant in occupants) occupant.Verify();
