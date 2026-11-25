@@ -12,6 +12,8 @@ namespace QuickClip.Tests;
 [Collection("media")]
 public sealed class ReplayOverlapMediaTests(MediaFixture media)
 {
+    private static readonly string[] HybridRoles = ["QuickClip Full Mix", "Game", "Chat", "Mic"];
+
     [Fact]
     public async Task Independent_short_saves_keep_their_own_proof_and_can_combine_afterwards()
     {
@@ -371,6 +373,97 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         }
     }
 
+    // Owner case: five warm-up saves from the session start end at successive
+    // instants, then a later save overlaps only the last of them. Each save's
+    // final AAC frame was still in the encoder, as in a real capture.
+    [Theory]
+    [InlineData("nested-desktop", new[] { "Desktop" })]
+    [InlineData("nested-hybrid", null)]
+    public async Task Nested_warmup_saves_and_a_later_overlap_union_with_pending_audio_tails(string name, string[]? roles)
+    {
+        roles ??= HybridRoles;
+        var (master, _) = await GenerateAsync(name, audio: true, roles: roles);
+        long[] ends = [1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_600_000];
+        var clips = ends.Select((end, i) => media.Out($"{name}-{i}.mkv")).ToList();
+        for (int i = 0; i < ends.Length; i++) Snapshot(master, clips[i], 0, ends[i], audioEndUs: ends[i]);
+        clips.Add(media.Out($"{name}-late.mkv"));
+        Assert.Equal((4_000_000, 8_500_000), Snapshot(master, clips[^1], 4_000_000, 8_500_000, audioEndUs: 8_500_000));
+        var proofs = clips.Select(SharedReplayStore.ProofPath).ToArray();
+        var originals = clips.Concat(proofs).Select(MediaSource.Capture).ToArray();
+        var hashes = originals.Select(original => SHA256.HashData(File.ReadAllBytes(original.Path))).ToArray();
+
+        string output = media.Out($"{name}-union.mp4");
+        Assert.Equal(0, ReplayOverlapService.VerifyOrPack([.. clips], proofs, 17, 0, 8_500_000, output, default));
+        await MatchDecodedAsync(master, output, 8_500_000, titles: roles, pendingAudio: true);
+        await MatchPacketsAsync(master, output, 0, 8_500_000, pendingAudio: true);
+
+        // Disjoint saves still leave a gap; a shortfall of a whole frame is missing audio.
+        var gap = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack([clips[0], clips[^1]],
+            [proofs[0], proofs[^1]], 17, 0, 8_500_000, media.Out($"{name}-gap.mp4"), default));
+        Assert.Contains("missing", gap.Message);
+        string shortClip = media.Out($"{name}-short.mkv");
+        Snapshot(master, shortClip, 4_000_000, 8_500_000, audioEndUs: 8_500_000 - 21_334);
+        var shortfall = Assert.Throws<ExportException>(() => ReplayOverlapService.VerifyOrPack([.. clips[..^1], shortClip],
+            [.. proofs[..^1], SharedReplayStore.ProofPath(shortClip)], 17, 0, 8_500_000, media.Out($"{name}-short.mp4"), default));
+        Assert.Contains("does not cover the selected end", shortfall.Message);
+        for (int i = 0; i < originals.Length; i++)
+        {
+            originals[i].Verify();
+            Assert.Equal(hashes[i], SHA256.HashData(await File.ReadAllBytesAsync(originals[i].Path)));
+        }
+    }
+
+    // Owner case: two full-buffer saves about a second apart from one desktop or
+    // Discord session, each with a single non-default stem, combine and undo.
+    [Theory]
+    [InlineData("stagger-desktop", new[] { "Desktop" })]
+    [InlineData("stagger-discord", new[] { "Discord" })]
+    [InlineData("stagger-hybrid", null)]
+    public async Task Staggered_full_buffer_saves_combine_with_single_stem_identity_and_undo(string name, string[]? roles)
+    {
+        roles ??= HybridRoles;
+        string root = Directory.CreateDirectory(media.Out($"{name}-gallery")).FullName;
+        string directory = Directory.CreateDirectory(Path.Combine(root, "Fixture")).FullName;
+        var catalog = new ReplaySegmentCatalog(media.Out($"{name}-sources.sqlite3"));
+        var (master, _) = await GenerateAsync(name, audio: true, roles: roles);
+        var session = Guid.NewGuid();
+        var gate = new object();
+        string Save(long first, long last)
+        {
+            string path = ClipNaming.ReserveStagingPath(directory, ".mkv");
+            var span = Snapshot(master, path, first, last, audioEndUs: last);
+            var receipt = new ReplaySaveReceipt(path, "Fixture", session, 15, null, TimeSpan.Zero,
+                TimeSpan.FromTicks(span.First * 10), TimeSpan.FromTicks(span.Last * 10), 17, 17,
+                DateTimeOffset.UnixEpoch.AddTicks(span.First * 10), []) { VideoOutput = new(96, 64, 30) };
+            string published = StandardReplayPublication.Publish(receipt, directory, "replay", () => true, gate, catalog);
+            ClipDetailsStore.Write(published, new(receipt.CapturedAt!.Value, receipt.Game) { RecordingSessionId = session });
+            return published;
+        }
+
+        string[] originals = [Save(1_000_000, 7_000_000), Save(2_000_000, 8_500_000)];
+        var stamps = originals.SelectMany(path => new[] { path, SharedReplayStore.ProofPath(path) })
+            .Select(MediaSource.Capture).ToArray();
+        var index = new LibraryIndex(media.Out($"{name}-library.sqlite3"),
+            Path.Combine(AppProfile.LocalDirectory, "clip-details"));
+        var settings = new AppSettings { ClipsFolder = root };
+        var rootId = await index.RegisterRootAsync(root);
+        await index.ReconcileAsync(rootId);
+        var service = new ReplayOverlapService(index, catalog);
+        for (int round = 0; round < 2; round++)
+        {
+            var group = Assert.Single(await service.FindAsync(originals, default));
+            Assert.Equal((1_000_000, 8_500_000), (group.FirstUs, group.LastUs));
+            var id = await service.CombineAsync(group, settings, 60, default);
+            var combined = Assert.Single(await index.ReadGalleryAsync(rootId, null));
+            Assert.Equal(id, combined.Details.IndexId);
+            await MatchDecodedAsync(master, combined.Path, group.LastUs, group.FirstUs, titles: roles, pendingAudio: true);
+            Assert.True(await index.UndoReplayUnionAsync(settings, default));
+            await index.ReconcileAsync(rootId);
+            Assert.Equal(originals.Order(), (await index.ReadGalleryAsync(rootId, null)).Select(row => row.Path).Order());
+        }
+        foreach (var original in stamps) original.Verify();
+    }
+
     [Fact]
     public async Task Decoder_history_stays_inside_the_active_source_after_a_switch()
     {
@@ -468,12 +561,12 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     }
 
     private async Task<(string Path, long LastVideoUs)> GenerateAsync(string name, bool audio,
-        string videoProfile = "high", int audioTracks = 4, int gop = 30, bool stereoNoise = false)
+        string videoProfile = "high", int audioTracks = 4, int gop = 30, bool stereoNoise = false, string[]? roles = null)
     {
         string master = media.Out(name + ".mp4");
         var args = new List<string> { "-f", "lavfi", "-i", audio ?
             "testsrc2=size=96x64:rate=30:duration=9" : "testsrc2=size=64x48:rate=10:duration=300" };
-        string[] roles = audioTracks == 4 ? ["QuickClip Full Mix", "Game", "Chat", "Mic"] :
+        roles ??= audioTracks == 4 ? HybridRoles :
             ["QuickClip Full Mix", .. Enumerable.Range(1, audioTracks - 1).Select(i => $"Endpoint {i}")];
         if (audio)
             for (int i = 0; i < roles.Length; i++)
@@ -493,13 +586,16 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     }
 
     internal static (long First, long Last) Snapshot(string master, string path, long first, long last, long epoch = 17,
-        long switchUs = -1)
+        long switchUs = -1, long audioEndUs = -1)
     {
         CaptureEngine.Initialize();
         var error = new char[1024];
         string proof = SharedReplayStore.ProofPath(path);
-        int saved = switchUs < 0
-            ? qc_test_write_replay_slice(master, path, proof, first, last, epoch, out long start, out long end, error, error.Length)
+        int saved = audioEndUs >= 0
+            ? qc_test_write_replay_slice_pending_audio(master, path, proof, first, last, epoch, out long start, out long end,
+                error, error.Length, audioEndUs)
+            : switchUs < 0
+            ? qc_test_write_replay_slice(master, path, proof, first, last, epoch, out start, out end, error, error.Length)
             : qc_test_write_replay_slice_after_switch(master, path, proof, first, last, epoch, out start, out end, error, error.Length, switchUs);
         Assert.True(saved != 0, new string(error).TrimEnd('\0'));
         return (start, end);
@@ -516,7 +612,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         File.WriteAllBytes(proof, bytes[..(offset + sizeof(int))]);
     }
 
-    private async Task MatchDecodedAsync(string reference, string result, long endUs, long startUs = 0, int channels = 1)
+    private async Task MatchDecodedAsync(string reference, string result, long endUs, long startUs = 0, int channels = 1,
+        string[]? titles = null, bool pendingAudio = false)
     {
         var frames = await FrameHashesAsync(reference);
         Assert.Equal(270, frames.Length);
@@ -525,9 +622,10 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.Equal(frames[startFrame..(endFrame + 1)], await FrameHashesAsync(result));
         var info = await MediaInfo.ProbeAsync(result);
         Assert.Equal(0, info.StartTime);
-        Assert.Equal(new[] { "QuickClip Full Mix", "Game", "Chat", "Mic" }, info.Audio.Select(a => a.Title));
+        Assert.Equal(titles ?? HybridRoles, info.Audio.Select(a => a.Title));
         const int frameSamples = 1024;
-        long packets = endUs * 48_000 / (1_000_000L * frameSamples) + 1;
+        // A pending final AAC frame was never in the originals, so it is absent.
+        long packets = endUs * 48_000 / (1_000_000L * frameSamples) + (pendingAudio ? 0 : 1);
         long startSample = (long)Math.Round(startUs * 48_000 / 1_000_000d);
         int offset = checked((int)(startSample * channels * sizeof(int)));
         int bytes = checked((int)((packets * frameSamples - startSample) * channels * sizeof(int)));
@@ -553,7 +651,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
             .Select(line => line[(line.LastIndexOf(',') + 1)..].Trim()).ToArray();
     }
 
-    private static async Task MatchPacketsAsync(string reference, string result, long startUs, long endUs)
+    private static async Task MatchPacketsAsync(string reference, string result, long startUs, long endUs,
+        bool pendingAudio = false)
     {
         var expected = await ReadAsync(reference);
         var actual = await ReadAsync(result);
@@ -564,7 +663,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
             long first = (long)Math.Round(startUs * (stream == 0 ? 30 : 48_000) / 1_000_000d);
             long last = (long)Math.Round(endUs * (stream == 0 ? 30 : 48_000) / 1_000_000d);
             if (stream != 0) first = (first / 1024 - 1) * 1024;
-            Assert.Equal(expected[stream].Where(packet => packet.Pts >= first && packet.Pts <= last).Select(packet => packet.Hash),
+            long tail = stream != 0 && pendingAudio ? 1024 : 0;
+            Assert.Equal(expected[stream].Where(packet => packet.Pts >= first && packet.Pts + tail <= last).Select(packet => packet.Hash),
                 actual[stream].Select(packet => packet.Hash));
         }
 
@@ -588,4 +688,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
     [DllImport("QuickClipCapture.dll", CharSet = CharSet.Unicode)]
     private static extern int qc_test_write_replay_slice_after_switch(string master, string path, string proof, long fromUs,
         long toUs, long epoch, out long startUs, out long endUs, [Out] char[] error, int errorLength, long switchUs);
+
+    [DllImport("QuickClipCapture.dll", CharSet = CharSet.Unicode)]
+    private static extern int qc_test_write_replay_slice_pending_audio(string master, string path, string proof, long fromUs,
+        long toUs, long epoch, out long startUs, out long endUs, [Out] char[] error, int errorLength, long audioEndUs);
 }
