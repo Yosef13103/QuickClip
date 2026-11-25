@@ -135,8 +135,22 @@ internal sealed partial class LibraryIndex
         JsonSerializer.Deserialize<ImmutableArray<string>>(reader.GetString(3)), (ClipAvailability)reader.GetInt32(4),
         reader.IsDBNull(5) ? null : new DateTimeOffset(reader.GetInt64(5), TimeSpan.Zero));
 
-    private sealed record Existing(string Id, string Path, string Key, FileStamp Stamp, ClipAvailability Availability);
-    private sealed record Observation(string Path, FileStamp Stamp, ClipHeader? Header, LegacyRead? Legacy);
+    private sealed record Existing(string Id, string Path, string Key, FileStamp Stamp, ClipAvailability Availability,
+        bool MissingDuration = false);
+    private sealed record Observation(string Path, FileStamp Stamp, ClipHeader? Header, LegacyRead? Legacy,
+        long? RecordedTicks = null);
+
+    // The default header reader cannot parse MKV. A native save records the
+    // published file's duration in its identity-stamped sidecar; that is exact
+    // for this occupant only and never overrides a readable header.
+    private long? RecordedTicks(string path, FileStamp stamp, LegacyRead? legacy)
+    {
+        var read = legacy ?? LegacyLibraryMetadata.Read(_legacyDetails, path, stamp);
+        return read.Status == LegacyMetadataStatus.Imported ? Ticks(read.Details?.RecordedDurationSeconds) : null;
+    }
+
+    private static long? Ticks(double? seconds) => seconds is double s && s > 0 && double.IsFinite(s) &&
+        s < TimeSpan.MaxValue.TotalSeconds ? TimeSpan.FromSeconds(s).Ticks : null;
 
     private LibraryScanResult Reconcile(Guid id, LibraryScanOptions options, CancellationToken token, Action<int, int>? progress)
     {
@@ -174,6 +188,7 @@ internal sealed partial class LibraryIndex
         var existing = LoadExisting(connection, id, token);
         var seen = new Dictionary<string, Observation>(StringComparer.Ordinal);
         var unreadable = new HashSet<string>(StringComparer.Ordinal);
+        var durationRepairs = new Dictionary<string, (FileStamp Stamp, long Ticks)>(StringComparer.Ordinal);
         int visited = 0, headerReads = 0, errors = 0;
         bool complete = true;
 
@@ -229,6 +244,9 @@ internal sealed partial class LibraryIndex
                         }
                         if (existing.TryGetValue(key, out var previous) && previous.Stamp == stamp)
                         {
+                            // Heal rows indexed before the sidecar duration was used.
+                            if (previous.MissingDuration && RecordedTicks(path, stamp, null) is long recorded)
+                                durationRepairs[previous.Id] = (stamp, recorded);
                             seen[key] = new(path, stamp, null, null);
                             continue;
                         }
@@ -237,7 +255,8 @@ internal sealed partial class LibraryIndex
                         if (header.IsCombined) continue;
                         var legacy = previous != null && previous.Stamp.SameOccupant(stamp)
                             ? null : LegacyLibraryMetadata.Read(_legacyDetails, path, stamp);
-                        seen[key] = new(path, stamp, header, legacy);
+                        seen[key] = new(path, stamp, header, legacy,
+                            header.Duration == null ? RecordedTicks(path, stamp, legacy) : null);
                     }
                     catch (Exception ex) when (LibraryFiles.IsAccessError(ex) ||
                         ex is InvalidDataException or System.Text.Json.JsonException or NotSupportedException)
@@ -320,6 +339,12 @@ internal sealed partial class LibraryIndex
                 token.ThrowIfCancellationRequested();
                 ApplyObservation(connection, transaction, root, key, observation, matches.GetValueOrDefault(key));
             }
+            foreach (var (clipId, (stamp, ticks)) in durationRepairs)
+                Execute(connection, transaction, """
+                    UPDATE clips SET duration_ticks=$duration WHERE id=$id AND duration_ticks IS NULL AND availability=0
+                        AND created_ticks=$created AND modified_ticks=$modified AND bytes=$bytes;
+                    """, ("$duration", ticks), ("$id", clipId), ("$created", stamp.Created),
+                    ("$modified", stamp.Modified), ("$bytes", stamp.Bytes));
             int markedMissing = 0;
             foreach (var old in missing)
                 markedMissing += Execute(connection, transaction,
@@ -346,9 +371,10 @@ internal sealed partial class LibraryIndex
     private static Dictionary<string, Existing> LoadExisting(SqliteConnection connection, Guid rootId, CancellationToken token)
     {
         using var command = Command(connection, null, """
-            SELECT id,path,path_key,created_ticks,modified_ticks,bytes,file_id,availability FROM clips
+            SELECT id,path,path_key,created_ticks,modified_ticks,bytes,file_id,availability,
+                duration_ticks IS NULL AND legacy_metadata=$imported FROM clips
             WHERE root_id=$root AND path_key IS NOT NULL;
-            """, ("$root", Id(rootId)));
+            """, ("$root", Id(rootId)), ("$imported", (int)LegacyMetadataStatus.Imported));
         using var reader = command.ExecuteReader();
         var result = new Dictionary<string, Existing>(StringComparer.Ordinal);
         while (reader.Read())
@@ -357,7 +383,7 @@ internal sealed partial class LibraryIndex
             string key = reader.GetString(2);
             result.Add(key, new(reader.GetString(0), reader.GetString(1), key,
                 new(reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.IsDBNull(6) ? null : reader.GetString(6)),
-                (ClipAvailability)reader.GetInt32(7)));
+                (ClipAvailability)reader.GetInt32(7), reader.GetInt64(8) == 1));
         }
         return result;
     }
@@ -384,6 +410,7 @@ internal sealed partial class LibraryIndex
         var duration = observation.Header?.Duration;
         long? ticks = duration is >= 0 && double.IsFinite(duration.Value) &&
             duration < TimeSpan.MaxValue.TotalSeconds ? TimeSpan.FromSeconds(duration.Value).Ticks : null;
+        ticks ??= observation.RecordedTicks;
         if (existing != null)
         {
             Execute(connection, transaction, """
