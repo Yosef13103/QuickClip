@@ -28,6 +28,8 @@
   <ItemGroup>
     <Resource Include="Assets\QuickClip.ico" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
+    <!-- Offline voice clipping (MIT). Models are not bundled; they are pinned in Recording/Voice/SpeechModels.cs. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.30.0" />
     <EmbeddedResource Include="Assets\clip-saved.wav" LogicalName="QuickClip.clip-saved.wav" />
     <EmbeddedResource Include="Assets\clip-saved.gif" LogicalName="QuickClip.clip-saved.gif" Condition="'$(QuickClipProfile)' == 'Personal' And Exists('Assets\clip-saved.gif')" />
     <EmbeddedResource Include="Updates\PersonalInstall.ps1" LogicalName="QuickClip.PersonalInstall.ps1" />
