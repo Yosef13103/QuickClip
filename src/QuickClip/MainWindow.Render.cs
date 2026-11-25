@@ -283,17 +283,9 @@ public partial class MainWindow
         timings.Add($"Slow open: visible progress {watch.ElapsedMilliseconds} ms");
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         AssertGallery();
-        if (SystemParameters.ClientAreaAnimation)
-        {
-            await WaitUntilAsync(() => Near(visual.TargetForRender, visual.PosterForRender));
-            if (Near(origin, visual.PosterForRender))
-                throw new InvalidOperationException("The poster did not move toward the Editor preview.");
-            var target = visual.TargetForRender;
-            Width -= 140;
-            UpdateLayout();
-            await WaitUntilAsync(() => !Near(target, visual.TargetForRender) && Near(visual.TargetForRender, visual.PosterForRender));
-            timings.Add($"Poster origin {origin}, destination {target}, resized destination {visual.TargetForRender}");
-        }
+        // The accepted Development feedback is an in-place card emphasis only; it must not fly.
+        if (SystemParameters.ClientAreaAnimation && !origin.IsEmpty && !Near(origin, visual.PosterForRender))
+            throw new InvalidOperationException("The Gallery card emphasis moved toward the staged Editor.");
         var layer = AdornerLayer.GetAdornerLayer(Pages);
         var cancelPoint = visual.ActionForRender.TranslatePoint(
             new Point(visual.ActionForRender.ActualWidth / 2, visual.ActionForRender.ActualHeight / 2), layer);

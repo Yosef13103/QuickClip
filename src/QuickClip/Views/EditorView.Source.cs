@@ -23,26 +23,45 @@ public partial class EditorView
 
     private TaskCompletionSource<bool>? _previewInitialization;
     private TaskCompletionSource<bool>? _preparedPreview;
-    private bool _galleryPreviewStaged;
+    private bool _galleryPreviewStaged, _galleryStartPlayback;
     private (OverwriteUndo Undo, FileStamp Stamp)? _galleryUndo;
 
-    internal void BeginGalleryPreview()
+    internal void BeginGalleryPreview(bool startAtTrim = false)
     {
         _galleryPreviewStaged = true;
+        _galleryStartPlayback = startAtTrim;
+        // A staged (off-screen) preview never plays; only a committed open may start.
+        if (!_paused) _player?.SetProperty("pause", true);
         if (Video.Hwnd != IntPtr.Zero) Video.Visibility = Visibility.Hidden;
         if (_undo is { } undo && _sourceStamp is { } stamp) _galleryUndo = (undo, stamp);
     }
 
-    internal void EndGalleryPreview(bool present)
+    internal void EndGalleryPreview(bool present, bool autoplay = false)
     {
-        _galleryPreviewStaged = false;
+        bool start = _galleryStartPlayback && autoplay;
+        _galleryPreviewStaged = _galleryStartPlayback = false;
         if (present)
         {
             RestoreGalleryUndo();
             RevealNativePreview();
             FocusEditor();
+            if (start) StartVerifiedAutoplay();
         }
         else SuspendPagePreview();
+    }
+
+    // Autoplay preference: only the committed, verified and visible source may start,
+    // from the saved trim start when the restored playhead is outside the selection.
+    private void StartVerifiedAutoplay()
+    {
+        if (!EditorSource.CanAutoplay(_closed, IsVisible, _pagePreviewSuspended, SourceReady, _previewReady,
+            _media != null) || _player == null) return;
+        if (EditorSource.AutoplayNeedsTrimSeek(_timeline.Position, _timeline.In, _timeline.Out)) Seek(_timeline.In);
+        if (_player.SetProperty("pause", false))
+        {
+            _paused = false;
+            PlayButton.Content = PauseGlyph;
+        }
     }
 
     // A superseded open may have prepared another clip's editor state. Retain the

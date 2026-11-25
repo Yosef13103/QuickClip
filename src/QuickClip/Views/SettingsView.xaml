@@ -884,6 +884,10 @@
                             <Button Content="Reset scale" Click="ResetScale_Click" VerticalAlignment="Bottom" Margin="0,0,0,6" />
                         </WrapPanel>
                     </StackPanel>
+                    <CheckBox Style="{StaticResource SwitchCheckBox}" x:Name="GalleryAutoplayCheck" Content="Play clips when opened from Gallery"
+                              Margin="0,8,0,0" Visibility="Collapsed" Click="GalleryAutoplay_Click" />
+                    <TextBlock x:Name="GalleryAutoplayHint" Text="Starts after the preview is verified, from the trim start when the saved playhead is outside it."
+                               Style="{StaticResource Hint}" Margin="28,2,0,8" Visibility="Collapsed" TextWrapping="Wrap" />
                     <TextBlock Text="External player" Style="{StaticResource FieldLabel}" />
                     <DockPanel Margin="0,2,0,6">
                         <Button DockPanel.Dock="Right" Content="Change…" Click="ExternalPlayer_Choose" Margin="8,0,0,0"

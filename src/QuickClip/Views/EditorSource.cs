@@ -35,6 +35,15 @@ internal static class EditorSource
         (sharedInput == null ? MatchesLoadedPreview(playerPath, requestedPath) :
             string.Equals(sharedInput, playerPath, StringComparison.Ordinal));
 
+    /// <summary>Autoplay starts only for a committed, visible, verified and active preview.</summary>
+    internal static bool CanAutoplay(bool closed, bool visible, bool pageSuspended, bool sourceReady,
+        bool previewReady, bool hasMedia) =>
+        !closed && visible && !pageSuspended && sourceReady && previewReady && hasMedia;
+
+    /// <summary>Restart at the trim start when the restored playhead is outside the selection.</summary>
+    internal static bool AutoplayNeedsTrimSeek(double position, double trimIn, double trimOut) =>
+        position < trimIn || trimOut > trimIn && position >= trimOut - 0.05;
+
     /// <summary>Only an exposed, active mpv preview can receive a native repaint on restore.</summary>
     internal static bool ShouldRepaintNativePreview(
         bool windowVisible, bool windowMinimized, bool editorVisible,

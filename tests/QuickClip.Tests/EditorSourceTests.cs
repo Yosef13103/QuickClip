@@ -96,6 +96,44 @@ public sealed class EditorSourceTests : IDisposable
         Assert.Equal(expected, EditorSource.ShouldRepaintNativePreview(
             windowVisible, minimized, editorVisible, sourceReady, previewLoaded, hasMedia));
 
+    [Theory]
+    [InlineData(false, true, false, true, true, true, true)]
+    [InlineData(true, true, false, true, true, true, false)]  // editor closed
+    [InlineData(false, false, false, true, true, true, false)] // superseded: Gallery still visible
+    [InlineData(false, true, true, true, true, true, false)]  // page preview suspended
+    [InlineData(false, true, false, false, true, true, false)] // source revoked or missing
+    [InlineData(false, true, false, true, false, true, false)] // no verified frame
+    [InlineData(false, true, false, true, true, false, false)] // cleared editor
+    public void Autoplay_starts_only_for_the_committed_verified_preview(
+        bool closed, bool visible, bool suspended, bool sourceReady, bool previewReady, bool hasMedia, bool expected) =>
+        Assert.Equal(expected, EditorSource.CanAutoplay(closed, visible, suspended, sourceReady, previewReady, hasMedia));
+
+    [Theory]
+    [InlineData(5, 2, 9, false)]  // inside selection: keep the restored playhead
+    [InlineData(1, 2, 9, true)]   // before trim start
+    [InlineData(8.97, 2, 9, true)] // at trim end
+    [InlineData(0, 0, 0, false)]  // untrimmed, unknown duration
+    public void Autoplay_restarts_from_the_trim_start_only_outside_the_selection(
+        double position, double trimIn, double trimOut, bool expected) =>
+        Assert.Equal(expected, EditorSource.AutoplayNeedsTrimSeek(position, trimIn, trimOut));
+
+    [Fact]
+    public void Gallery_open_feedback_is_the_accepted_in_place_emphasis_not_a_poster_flight()
+    {
+        string source = File.ReadAllText(Path.Combine(RepoRoot(), "src", "QuickClip", "MainWindow.GalleryOpen.cs"));
+        Assert.DoesNotContain("TrackDestination", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("LayoutUpdated", source, StringComparison.Ordinal);
+        Assert.Contains("TimeSpan.FromMilliseconds(100)", source, StringComparison.Ordinal);
+        Assert.Contains("GalleryEditorAutoplay", source, StringComparison.Ordinal);
+    }
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "QuickClip.slnx"))) dir = dir.Parent;
+        return dir?.FullName ?? throw new DirectoryNotFoundException("Repository root not found.");
+    }
+
     private string Fixture(string name)
     {
         string path = Path.Combine(_directory, name);
