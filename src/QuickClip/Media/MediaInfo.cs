@@ -238,13 +238,28 @@ internal sealed class MediaInfo
             "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", media.Path,
         ], ct);
         if (code != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? "ffprobe could not list the keyframes." : stderr.Trim());
+        return ParseKeyframes(stdout, media.StartTime);
+    }
+
+    /// <summary>
+    /// Keyframe times from ffprobe's <c>pts_time,flags</c> CSV, relative to <paramref name="startTime"/>, in order.
+    /// The listing has one line per packet; only keyframes allocate, so a long source no longer creates
+    /// several strings and arrays for every packet.
+    /// </summary>
+    internal static List<double> ParseKeyframes(ReadOnlySpan<char> csv, double startTime)
+    {
         var times = new List<double>();
-        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var raw in csv.EnumerateLines())
         {
-            var parts = line.Split(',');
-            if (parts.Length >= 2 && parts[1].Contains('K')
-                && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var t))
-                times.Add(t - media.StartTime);
+            var line = raw.Trim();
+            int comma = line.IndexOf(',');
+            if (comma < 0) continue;
+            var flags = line[(comma + 1)..];
+            int next = flags.IndexOf(',');
+            if (next >= 0) flags = flags[..next];
+            if (flags.IndexOf('K') >= 0 &&
+                double.TryParse(line[..comma], NumberStyles.Float, CultureInfo.InvariantCulture, out var t))
+                times.Add(t - startTime);
         }
         times.Sort();
         return times;

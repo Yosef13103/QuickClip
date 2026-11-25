@@ -55,8 +55,8 @@ public partial class ProjectView : UserControl
 {
     private const string PlayGlyph = "\uE768", PauseGlyph = "\uE769";
 
-    // Probes are slow-ish (an ffprobe each); keep them for files that haven't changed.
-    private static readonly Dictionary<string, MediaInfo> ProbeCache = new(StringComparer.OrdinalIgnoreCase);
+    // Probes are slow-ish (an ffprobe each); keep them for files that haven't changed. Bounded: one revision per path.
+    private static readonly MediaProbeCache ProbeCache = new();
 
     private readonly ObservableCollection<ProjectClip> _clips = [];
     private readonly DispatcherTimer _childWindowTimer;
@@ -212,11 +212,10 @@ public partial class ProjectView : UserControl
         try
         {
             var file = new FileInfo(path);
-            string key = $"{path}|{file.Length}|{file.LastWriteTimeUtc.Ticks}";
-            lock (ProbeCache)
-                if (ProbeCache.TryGetValue(key, out var cached)) return cached;
+            long length = file.Length, written = file.LastWriteTimeUtc.Ticks;
+            if (ProbeCache.TryGet(path, length, written, out var cached)) return cached;
             var info = await MediaInfo.ProbeAsync(path);
-            lock (ProbeCache) ProbeCache[key] = info;
+            ProbeCache.Set(path, length, written, info);
             return info;
         }
         catch (Exception ex)

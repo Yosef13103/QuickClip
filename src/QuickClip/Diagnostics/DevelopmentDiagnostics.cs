@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Windows.Threading;
@@ -61,24 +60,18 @@ internal sealed class DevelopmentDiagnostics
         }
     }
 
+    // Opt-in, one line per five seconds. The process line continues while the recorder is off, so editor, gallery
+    // and save peaks can be compared with the settled state without a capture session.
     private static void SampleReplayMemory(DiagnosticBuffer buffer)
     {
         try
         {
-            if (!buffer.Enabled || !CaptureEngine.TryGetReplayMemoryStats(out var ring)) return;
-            using var process = Process.GetCurrentProcess();
-            long workingSet = process.WorkingSet64;
-            long privateBytes = process.PrivateMemorySize64;
-            long gcCommit = GC.GetGCMemoryInfo().TotalCommittedBytes;
-            string sample = string.Create(CultureInfo.InvariantCulture,
-                $"replay-memory videoPayloadBytes={ring.VideoPayloadBytes} audioPayloadBytes={ring.AudioPayloadBytes} " +
-                $"videoPackets={ring.VideoPackets} audioPackets={ring.AudioPackets} " +
-                $"retainedSpanUs={ring.RetainedSpanUs} videoSpanUs={ring.VideoSpanUs} " +
-                $"referencedBufferBytes={ring.ReferencedBufferBytes} sideDataBytes={ring.SideDataBytes} " +
-                $"workingSetBytes={workingSet} privateBytes={privateBytes} gcCommittedBytesAtLastGc={gcCommit}");
-            buffer.Publish(DiagnosticCategory.Capture, DiagnosticSeverity.Information, sample);
+            if (!buffer.Enabled) return;
+            CaptureEngine.ReplayMemoryStats? ring = CaptureEngine.TryGetReplayMemoryStats(out var stats) ? stats : null;
+            var category = ring.HasValue ? DiagnosticCategory.Capture : DiagnosticCategory.General;
+            buffer.Publish(category, DiagnosticSeverity.Information, ProcessMemorySample.Capture().ToLogLine(ring));
         }
-        catch (Exception ex) when (ex is Win32Exception or EntryPointNotFoundException)
+        catch (Exception ex) when (ex is Win32Exception or EntryPointNotFoundException or InvalidOperationException)
         {
             // Keep the existing development log available if this optional probe cannot run.
         }
