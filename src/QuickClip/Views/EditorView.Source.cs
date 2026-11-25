@@ -141,6 +141,7 @@ public partial class EditorView
 
     private void LoadNativePreview(string path)
     {
+        _trimSeekPending = false;
         // Retire even queued entries that never reached mpv StartFile before A/B/A.
         _player?.StopPlayback();
         ReleaseSharedPreview();
@@ -359,6 +360,7 @@ public partial class EditorView
         _childWindowTimer.Stop();
         _audioSyncTimer.Stop();
         _paused = true;
+        _trimSeekPending = false;
         _previewReady = false;
         _previewEntry = 0;
         if (!keepLoading) HidePreviewProgress();

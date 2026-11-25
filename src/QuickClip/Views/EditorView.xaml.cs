@@ -148,6 +148,8 @@ public partial class EditorView : UserControl
     }
     private readonly DispatcherTimer _fullscreenControlsTimer;
     private (double Start, double End)? _appliedLoop;
+    private readonly EditorTrimPlayback _trimPlayback = new();
+    private bool _trimSeekPending;
     internal event Action<bool>? FullscreenRequested;
     private bool _deletingMedia;
     private string? _openedDraft;
@@ -989,6 +991,7 @@ public partial class EditorView : UserControl
             AspectCombo.SelectedIndex = 0;
             SetUpEditDraft(storedDraft);
             OfferRecovery(recovery);
+            _trimPlayback.Reset(_timeline.Position, _timeline.Out);
 
             if (_player != null && ShouldLoadNativePreview)
             {
@@ -1361,6 +1364,23 @@ public partial class EditorView : UserControl
         _timePosQueued = 0;
         if (_closed || _media == null || _scrubbing || !SourceReady || !_previewReady) return;
         double t = _mpvTimePos;
+        // The UI coalesces time-pos notifications. Confirm a candidate boundary
+        // against the live player before pausing; do not stop on a scrub/seek.
+        if (_trimPlayback.ShouldPause(t, _timeline.Out, _timeline.Duration,
+                !_paused, LoopToggle.IsChecked == true, _trimSeekPending) &&
+            _player is { } player && player.GetString("seeking") != "yes" &&
+            player.GetDouble("time-pos") is double current &&
+            current >= _timeline.Out && player.SetProperty("pause", true))
+        {
+            _trimPlayback.MarkPaused();
+            _paused = true;
+            PlayButton.Content = PlayGlyph;
+            if (_fullscreenPlay != null) _fullscreenPlay.Content = PlayGlyph;
+            // Snap back to the requested boundary if a coalesced update overshot.
+            // This internal seek must not rearm the one-shot stop.
+            Seek(_timeline.Out, resetTrimStop: false);
+            return;
+        }
         _timeline.SetPosition(t);
         ApplyLoop();
         if (!_paused) _timeline.Follow(t);
@@ -1412,6 +1432,9 @@ public partial class EditorView : UserControl
             if (_closed) return;
             switch (id)
             {
+                case MpvEventId.PlaybackRestart:
+                    _trimSeekPending = false;
+                    break;
                 case MpvEventId.VideoReconfig:
                     Video.DisableChildWindows();
                     UpdateOsdGeometry();
@@ -1445,16 +1468,17 @@ public partial class EditorView : UserControl
     // Transport
     // ------------------------------------------------------------------------------------------
 
-    private void Seek(double t, bool exact = true)
+    private void Seek(double t, bool exact = true, bool resetTrimStop = true)
     {
         if (_player == null || _media == null || !SourceReady) return;
         if (_audioSyncTimer.IsEnabled) SyncPreviewAudio();
         t = Math.Clamp(t, 0, _timeline.Duration);
+        if (resetTrimStop) _trimPlayback.Reset(t, _timeline.Out);
         _timeline.SetPosition(t);
         if (exact) QueueEditDraft();
         ApplyLoop();
         UpdateTimeText();
-        _player.CommandAsync("seek", Fmt.Num(t, "0.######"), exact ? "absolute+exact" : "absolute+keyframes");
+        _trimSeekPending = _player.CommandAsync("seek", Fmt.Num(t, "0.######"), exact ? "absolute+exact" : "absolute+keyframes");
     }
 
     private void OnSeekRequested(double t, bool final)
@@ -1476,7 +1500,7 @@ public partial class EditorView : UserControl
         if (_paused)
         {
             double pos = _timeline.Position;
-            if (_eof || pos >= _timeline.Duration - 0.05) Seek(0);
+            if (_eof || (pos >= _timeline.Duration - 0.05 && !_trimPlayback.PausedAtOut)) Seek(0);
             ApplyLoop();
             _player.SetProperty("pause", false);
         }
@@ -1507,6 +1531,7 @@ public partial class EditorView : UserControl
     private void ZoomFit_Click(object sender, RoutedEventArgs e) => _timeline.Fit();
     private void Loop_Changed(object sender, RoutedEventArgs e)
     {
+        _trimPlayback.Reset(_timeline.Position, _timeline.Out);
         ApplyLoop();
         QueueEditDraft();
     }
@@ -1526,6 +1551,7 @@ public partial class EditorView : UserControl
 
     private void OnSelectionChanged()
     {
+        _trimPlayback.Reset(_timeline.Position, _timeline.Out);
         if (!InBox.IsKeyboardFocused) InBox.Text = Fmt.Time(_timeline.In);
         if (!OutBox.IsKeyboardFocused) OutBox.Text = Fmt.Time(_timeline.Out);
         SelectionText.Text = $"Clip length {Fmt.Time(_timeline.Out - _timeline.In)}";

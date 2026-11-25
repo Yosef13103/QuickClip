@@ -176,6 +176,7 @@ public partial class EditorView
         if (draft.Start > 0) _timeline.SetIn(draft.Start);
         if (draft.End < duration && duration >= TimelineState.MinSelection) _timeline.SetOut(draft.End);
         _timeline.SetPosition(draft.Position);
+        _trimPlayback.Reset(_timeline.Position, _timeline.Out);
         LoopToggle.IsChecked = draft.Loop;
         var tracks = draft.Tracks.ToDictionary(track => track.Index);
         foreach (var track in _tracks.Where(track => !track.IsSound))
