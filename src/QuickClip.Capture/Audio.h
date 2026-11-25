@@ -190,9 +190,27 @@ namespace qc
     struct AudioLevels { float peak, rms; };
     AudioLevels MeasureAudioLevels(const float* samples, size_t count);
 
-    /// Whether Windows can capture single apps (Windows 11, or Windows 10 build 20348 and later). Without it,
+    /// Whether Windows can capture single apps: build 19041 or later (Windows 10 2004+, Windows 11) and a process
+    /// loopback stream of this process activates and initializes (checked once, nothing played). Without it,
     /// Desktop records everything the speakers play and the Chat and Music tracks stay silent.
     bool PerAppCaptureAvailable();
+
+    /// Process loopback streams are opened as 32-bit float 7.1 (as Kairos does: a stereo request from a 7.1
+    /// device came out about 13 dB quieter) and folded to stereo with ITU-R BS.775 weights; LFE is dropped.
+    constexpr int ProcessLoopbackChannels = 8;
+    constexpr DWORD ProcessLoopbackChannelMask = 0x63F; // FL FR FC LFE BL BR SL SR
+    void DownmixSurround71ToStereo(const float* surround, uint32_t frames, float* stereo);
+
+    /// Tests: plays generated noise from this process and captures it through process loopback, including `pid`'s
+    /// tree (0 = this process) or everything but it. Mirrored by CaptureEngine.ProcessLoopbackProbe.
+    struct ProcessLoopbackProbe
+    {
+        int build, gate;
+        HRESULT activate, initialize, start, read;
+        int64_t packets, nonzeroPackets;
+        float peak;
+    };
+    ProcessLoopbackProbe TestProcessLoopback(DWORD pid, bool include, int milliseconds, float amplitude);
 
     /// The default output's own sample rate, which per-app captures keep exactly when they're made at it.
     int DefaultOutputRate();

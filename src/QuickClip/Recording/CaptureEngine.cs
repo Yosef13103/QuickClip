@@ -304,6 +304,31 @@ internal static partial class CaptureEngine
     /// <summary>Tests: plays quiet noise from this process for a while (returns at once).</summary>
     internal static void TestPlayNoise(int milliseconds, float amplitude) => qc_test_play_noise(milliseconds, amplitude);
 
+    /// <summary>Mirrors qc::ProcessLoopbackProbe.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ProcessLoopbackProbe
+    {
+        public int Build, Gate, Activate, Initialize, Start, Read;
+        public long Packets, NonzeroPackets;
+        public float Peak;
+    }
+
+    /// <summary>Tests: plays generated noise from this process and captures it through process loopback,
+    /// including <paramref name="pid"/>'s tree (0 = this process) or everything but it. Blocks for the duration.</summary>
+    internal static ProcessLoopbackProbe TestProcessLoopback(uint pid, bool include, int milliseconds, float amplitude)
+    {
+        qc_test_process_loopback(pid, include ? 1 : 0, milliseconds, amplitude, out var probe);
+        return probe;
+    }
+
+    /// <summary>Tests: folds interleaved 7.1 float frames to stereo as process loopback capture does.</summary>
+    internal static float[] TestDownmix71(float[] surround)
+    {
+        var stereo = new float[surround.Length / 8 * 2];
+        qc_test_downmix71(surround, surround.Length / 8, stereo);
+        return stereo;
+    }
+
     /// <summary>Which apps each track records; see <see cref="AudioRouting"/>.</summary>
     public static void SetAudioProcesses(AudioRouting.Plan plan) =>
         qc_set_audio_processes(plan.Exclude, [.. plan.Desktop], plan.Desktop.Count, [.. plan.Chat], plan.Chat.Count, [.. plan.Music], plan.Music.Count,
@@ -435,6 +460,9 @@ internal static partial class CaptureEngine
     [DllImport(Dll)] private static extern void qc_set_audio_processes(uint desktopExclude, uint[] desktopInclude, int desktopCount,
         uint[] chat, int chatCount, uint[] music, int musicCount, uint[] subtract, int subtractCount);
     [DllImport(Dll)] private static extern long qc_test_subtract_offset(uint pid);
+    [DllImport(Dll)] private static extern void qc_test_process_loopback(uint pid, int include, int milliseconds, float amplitude,
+        out ProcessLoopbackProbe probe);
+    [DllImport(Dll)] private static extern void qc_test_downmix71(float[] surround, int frames, [Out] float[] stereo);
     [DllImport(Dll)] private static extern void qc_test_play_noise(int milliseconds, float amplitude);
     [DllImport(Dll, CharSet = CharSet.Unicode)] private static extern int qc_start_with_source(ref Config config,
         [In] EndpointConfig[] endpoints, int count, ref VideoOptions video, string? displayIdentity, in GameWindow game,

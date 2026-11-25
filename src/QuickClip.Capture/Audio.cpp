@@ -11,6 +11,7 @@
 #include <wrl/implements.h>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 extern "C" {
@@ -573,16 +574,98 @@ namespace qc
             wchar_t value[8];
             return GetEnvironmentVariableW(L"QUICKCLIP_NO_PROCESS_LOOPBACK", value, 8) > 0;
         }
+
+        int WindowsBuild()
+        {
+            // GetVersionEx reports what the host's manifest claims to support; ntdll reports the real build.
+            using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+            auto getVersion = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+            OSVERSIONINFOW version{ sizeof(version) };
+            return getVersion && getVersion(&version) == 0 ? static_cast<int>(version.dwBuildNumber) : 0;
+        }
+
+        // Process loopback (VAD\Process_Loopback) shipped with build 19041; Kairos gates on the same build.
+        constexpr int ProcessLoopbackMinimumBuild = 19041;
+
+        // Adapted from Kairos src/Kairos/Engine/Audio/ProcessLoopback.cs @ 2df7237 (GPL-2.0-or-later, used here
+        // under GPL-3.0): float 7.1 at the capture rate, loopback + event callback only, 100 ms buffer. The
+        // virtual device converts to whatever it's asked for, so AUTOCONVERTPCM isn't requested.
+        HRESULT InitializeProcessLoopback(IAudioClient* client, int rate)
+        {
+            WAVEFORMATEXTENSIBLE format{};
+            format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            format.Format.nChannels = ProcessLoopbackChannels;
+            format.Format.nSamplesPerSec = static_cast<DWORD>(rate);
+            format.Format.wBitsPerSample = 32;
+            format.Format.nBlockAlign = ProcessLoopbackChannels * 4;
+            format.Format.nAvgBytesPerSec = static_cast<DWORD>(rate) * format.Format.nBlockAlign;
+            format.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+            format.Samples.wValidBitsPerSample = 32;
+            format.dwChannelMask = ProcessLoopbackChannelMask;
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, spelled out to avoid ksmedia.h's GUID linkage.
+            format.SubFormat = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            return client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                1000000 /* 100 ms */, 0, &format.Format, nullptr);
+        }
+
+        // Packets are folded into a buffer that only grows to the largest packet seen (at least 1 s). The buffer
+        // size Windows reports isn't used: on 19045 it can be past int range. Longer than 10 s is an error.
+        class StereoBuffer
+        {
+        public:
+            explicit StereoBuffer(int rate) : maxFrames_(static_cast<uint32_t>(rate) * 10)
+            {
+                data_.resize(static_cast<size_t>(rate) * Channels);
+            }
+            const float* Fold(const float* surround, uint32_t frames)
+            {
+                if (frames > maxFrames_) return nullptr;
+                const size_t needed = static_cast<size_t>(frames) * Channels;
+                if (data_.size() < needed) data_.resize(needed);
+                DownmixSurround71ToStereo(surround, frames, data_.data());
+                return data_.data();
+            }
+
+        private:
+            const uint32_t maxFrames_;
+            std::vector<float> data_;
+        };
+
+        HRESULT ProbeProcessLoopbackOnce()
+        {
+            HRESULT result = E_FAIL;
+            // Its own MTA thread: the caller's COM state is unknown.
+            std::thread([&result] {
+                const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                ComPtr<IAudioClient> client;
+                result = ActivateProcessLoopback(GetCurrentProcessId(), true, client);
+                if (SUCCEEDED(result)) result = InitializeProcessLoopback(client.Get(), SampleRate);
+                client.Reset();
+                if (SUCCEEDED(init)) CoUninitialize();
+            }).join();
+            return result;
+        }
+    }
+
+    void DownmixSurround71ToStereo(const float* s, uint32_t frames, float* out)
+    {
+        // ITU-R BS.775: centre and surrounds at -3 dB, LFE dropped (as Kairos StereoBuffer does).
+        constexpr float k = 0.70710677f;
+        for (uint32_t i = 0; i < frames; ++i, s += ProcessLoopbackChannels, out += Channels)
+        {
+            const float c = k * s[2];
+            out[0] = s[0] + c + k * (s[4] + s[6]);
+            out[1] = s[1] + c + k * (s[5] + s[7]);
+        }
     }
 
     bool PerAppCaptureAvailable()
     {
         static const bool supported = [] {
-            // GetVersionEx reports what the host's manifest claims to support; ntdll reports the real build.
-            using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
-            auto getVersion = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
-            OSVERSIONINFOW version{ sizeof(version) };
-            return getVersion && getVersion(&version) == 0 && version.dwBuildNumber >= 20348;
+            if (WindowsBuild() < ProcessLoopbackMinimumBuild) return false;
+            const HRESULT probe = ProbeProcessLoopbackOnce();
+            if (FAILED(probe)) Log(LogCategory::Audio, "Per-app audio capture probe failed", LogSeverity::Warning, probe);
+            return SUCCEEDED(probe);
         }();
         return supported && !ProcessLoopbackDisabled();
     }
@@ -734,6 +817,7 @@ namespace qc
             lastPacketUs_ = recentPeakUs_ = 0;
         }
         HRESULT hr;
+        bool processLoopback = false;
         if (kind_ == SourceKind::Microphone || kind_ == SourceKind::RenderLoopback)
         {
             hr = ActivateEndpoint(kind_ == SourceKind::Microphone ? eCapture : eRender, deviceId_, client, &stage_,
@@ -746,7 +830,16 @@ namespace qc
         }
         else
         {
+            stage_ = AudioStage::Activate;
             hr = PerAppCaptureAvailable() ? ActivateProcessLoopback(pid_, kind_ == SourceKind::ProcessInclude, client) : E_NOTIMPL;
+            if (SUCCEEDED(hr))
+            {
+                stage_ = AudioStage::Initialize;
+                if (stopped()) return S_OK;
+                hr = InitializeProcessLoopback(client.Get(), rate_);
+                processLoopback = SUCCEEDED(hr);
+                if (!processLoopback) client.Reset();
+            }
             // Without per-app capture, Desktop records everything the speakers play.
             if (FAILED(hr) && kind_ == SourceKind::ProcessExclude)
             {
@@ -783,26 +876,31 @@ namespace qc
             signal_ = info;
         }
 
-        WAVEFORMATEX format{};
-        format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-        format.nChannels = Channels;
-        format.nSamplesPerSec = static_cast<DWORD>(rate_);
-        format.wBitsPerSample = 32;
-        format.nBlockAlign = Channels * 4;
-        format.nAvgBytesPerSec = static_cast<DWORD>(rate_) * format.nBlockAlign;
+        if (!processLoopback)
+        {
+            WAVEFORMATEX format{};
+            format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+            format.nChannels = Channels;
+            format.nSamplesPerSec = static_cast<DWORD>(rate_);
+            format.wBitsPerSample = 32;
+            format.nBlockAlign = Channels * 4;
+            format.nAvgBytesPerSec = static_cast<DWORD>(rate_) * format.nBlockAlign;
 
-        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if (kind_ != SourceKind::Microphone) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-        stage_ = AudioStage::Initialize;
-        if (stopped()) return S_OK;
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000 /* 200 ms */, 0, &format, nullptr);
-        if (FAILED(hr)) return hr;
+            DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if (kind_ != SourceKind::Microphone) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            stage_ = AudioStage::Initialize;
+            if (stopped()) return S_OK;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000 /* 200 ms */, 0, &format, nullptr);
+            if (FAILED(hr)) return hr;
+        }
         if (inspect)
         {
             std::lock_guard guard(signalLock_);
-            signal_.captureRate = format.nSamplesPerSec;
-            signal_.captureChannels = format.nChannels;
+            signal_.captureRate = rate_;
+            signal_.captureChannels = processLoopback ? ProcessLoopbackChannels : Channels;
         }
+        std::optional<StereoBuffer> stereo;
+        if (processLoopback) stereo.emplace(rate_);
 
         stage_ = AudioStage::Event;
         ComPtr<IAudioCaptureClient> capture;
@@ -854,10 +952,19 @@ namespace qc
                     : static_cast<int64_t>(qpcPosition / 10);
                 const bool silent = (bufferFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 const auto* samples = silent ? nullptr : reinterpret_cast<const float*>(data);
+                const bool fold = samples && stereo;
+                if (fold)
+                    samples = stereo->Fold(samples, frames);
+                if (fold && !samples)
+                {
+                    capture->ReleaseBuffer(frames);
+                    hr = E_BOUNDS; // a packet longer than 10 s: the stream is broken, start it again
+                    break;
+                }
                 const bool discontinuity = (bufferFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
                 if (inspect && frames > 0)
                 {
-                    const auto levels = MeasureAudioLevels(samples, static_cast<size_t>(frames) * format.nChannels);
+                    const auto levels = MeasureAudioLevels(samples, static_cast<size_t>(frames) * Channels);
                     const int64_t now = NowUs();
                     std::lock_guard guard(signalLock_);
                     ++signal_.packets;
@@ -943,6 +1050,58 @@ namespace qc
             }
             CoUninitialize();
         }).detach();
+    }
+
+    ProcessLoopbackProbe TestProcessLoopback(DWORD pid, bool include, int milliseconds, float amplitude)
+    {
+        ProcessLoopbackProbe probe{ WindowsBuild(), PerAppCaptureAvailable() ? 1 : 0, E_PENDING, E_PENDING, E_PENDING, E_PENDING };
+        std::thread([&] {
+            const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ComPtr<IAudioClient> client;
+            ComPtr<IAudioCaptureClient> capture;
+            HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            probe.activate = ActivateProcessLoopback(pid ? pid : GetCurrentProcessId(), include, client);
+            if (SUCCEEDED(probe.activate)) probe.initialize = InitializeProcessLoopback(client.Get(), SampleRate);
+            if (SUCCEEDED(probe.initialize))
+            {
+                probe.start = client->GetService(IID_PPV_ARGS(&capture));
+                if (SUCCEEDED(probe.start)) probe.start = ready ? client->SetEventHandle(ready) : E_HANDLE;
+                if (SUCCEEDED(probe.start)) probe.start = client->Start();
+            }
+            if (SUCCEEDED(probe.start))
+            {
+                StereoBuffer stereo(SampleRate);
+                PlayTestNoise(milliseconds, amplitude);
+                const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(milliseconds) + 500;
+                HRESULT hr = S_OK;
+                while (SUCCEEDED(hr) && GetTickCount64() < end)
+                {
+                    WaitForSingleObject(ready, 100);
+                    UINT32 packetFrames = 0;
+                    while (SUCCEEDED(hr = capture->GetNextPacketSize(&packetFrames)) && packetFrames > 0)
+                    {
+                        BYTE* data = nullptr;
+                        UINT32 frames = 0;
+                        DWORD flags = 0;
+                        if (FAILED(hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                        const float* samples = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr
+                            : stereo.Fold(reinterpret_cast<const float*>(data), frames);
+                        const float peak = AudioPacketPeak(samples, static_cast<size_t>(frames) * Channels);
+                        ++probe.packets;
+                        probe.nonzeroPackets += peak > 0;
+                        probe.peak = std::max(probe.peak, peak);
+                        if (FAILED(hr = capture->ReleaseBuffer(frames))) break;
+                    }
+                }
+                probe.read = hr;
+                client->Stop();
+            }
+            capture.Reset();
+            client.Reset();
+            if (ready) CloseHandle(ready);
+            if (SUCCEEDED(init)) CoUninitialize();
+        }).join();
+        return probe;
     }
 
     namespace

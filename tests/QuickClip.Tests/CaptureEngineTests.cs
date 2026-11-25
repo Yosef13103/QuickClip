@@ -21,6 +21,45 @@ public sealed class CaptureEngineTests(MediaFixture media, Xunit.Abstractions.IT
         Assert.True(CaptureEngine.TestAuthorizedVideoInvalidation(stall: false));
     }
 
+    [Fact]
+    public void Process_loopback_folds_7_1_to_stereo_with_BS775_weights_and_drops_LFE()
+    {
+        if (Environment.GetEnvironmentVariable("QUICKCLIP_CI") == "1") Assert.True(CaptureEngine.IsAvailable);
+        if (!CaptureEngine.IsAvailable) return;
+        //                 FL   FR   FC   LFE  BL   BR   SL   SR
+        float[] surround = [0.1f, 0.2f, 0.4f, 9f, 0.3f, 0.05f, 0.2f, 0.1f,
+                            0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f];
+        var stereo = CaptureEngine.TestDownmix71(surround);
+        const float k = 0.70710677f;
+        Assert.Equal(4, stereo.Length);
+        Assert.Equal(0.1f + k * 0.4f + k * (0.3f + 0.2f), stereo[0], 5);
+        Assert.Equal(0.2f + k * 0.4f + k * (0.05f + 0.1f), stereo[1], 5);
+        Assert.Equal(0f, stereo[2]);
+        Assert.Equal(0f, stereo[3]);
+    }
+
+    /// <summary>
+    /// The real Windows round trip: this process plays generated noise at -80 dB and captures only its own process
+    /// tree through process loopback (nothing else on the machine is captured). Proves the 19041 gate on this build.
+    /// </summary>
+    [OptInFact("QUICKCLIP_TEST_PROCESS_LOOPBACK")]
+    public void Process_loopback_captures_this_processes_generated_audio()
+    {
+        Assert.True(CaptureEngine.IsAvailable);
+        CaptureEngine.Initialize();
+        var probe = CaptureEngine.TestProcessLoopback(0, include: true, milliseconds: 1500, amplitude: 1e-4f);
+        output.WriteLine($"build {probe.Build} gate {probe.Gate} activate 0x{probe.Activate:X8} initialize 0x{probe.Initialize:X8} " +
+            $"start 0x{probe.Start:X8} read 0x{probe.Read:X8} packets {probe.Packets} nonzero {probe.NonzeroPackets} peak {probe.Peak:G3}");
+        Assert.True(probe.Build >= 19041);
+        Assert.Equal(1, probe.Gate);
+        Assert.Equal(0, probe.Activate);
+        Assert.Equal(0, probe.Initialize);
+        Assert.Equal(0, probe.Start);
+        Assert.Equal(0, probe.Read);
+        Assert.True(probe.NonzeroPackets > 0);
+        Assert.InRange(probe.Peak, 1e-6f, 1e-3f);
+    }
+
     [Theory]
     [InlineData((int)CaptureEngine.MonitorBackend.GameWindowGraphics, true)]
     [InlineData((int)CaptureEngine.MonitorBackend.GameWindowGraphics, false)]

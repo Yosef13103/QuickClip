@@ -507,6 +507,17 @@ extern "C"
         qc::PlayTestNoise(milliseconds, amplitude);
     }
 
+    __declspec(dllexport) void qc_test_process_loopback(uint32_t pid, int include, int milliseconds, float amplitude,
+        qc::ProcessLoopbackProbe* probe)
+    {
+        if (probe) *probe = qc::TestProcessLoopback(pid, include != 0, milliseconds, amplitude);
+    }
+
+    __declspec(dllexport) void qc_test_downmix71(const float* surround, int frames, float* stereo)
+    {
+        if (surround && stereo && frames > 0) qc::DownmixSurround71ToStereo(surround, static_cast<uint32_t>(frames), stereo);
+    }
+
     __declspec(dllexport) void qc_restart_video()
     {
         std::shared_lock guard(g_engineLock);
