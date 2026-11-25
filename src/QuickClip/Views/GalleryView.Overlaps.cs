@@ -101,8 +101,13 @@ public partial class GalleryView
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Replay combination failed", ex);
-            if (!_released) ShowStatus(ex is InvalidDataException or ExportException or LibraryConflictException or SharedTimelinePlanner.SliceLimitException
-                ? ex.Message : "Could not combine clips. The original clips are still saved.");
+            if (!_released)
+            {
+                string message = ex is InvalidDataException or ExportException or LibraryConflictException or SharedTimelinePlanner.SliceLimitException
+                    ? ex.Message : "Could not combine clips. The original clips are still saved.";
+                ShowStatus(message);
+                ModalDialog.Show(Window.GetWindow(this), message, "Can't combine clips", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
         finally
         {
@@ -130,8 +135,13 @@ public partial class GalleryView
         catch (Exception ex)
         {
             Log.Failure(DiagnosticCategory.Library, "Undo replay combination failed", ex);
-            if (!_released) ShowStatus(ex is LibraryConflictException && ex.Message.Contains("saved edit", StringComparison.Ordinal)
-                ? ex.Message : "Could not restore the original cards. Check that their files and footage are available.");
+            if (!_released)
+            {
+                string message = ex is LibraryConflictException && ex.Message.Contains("saved edit", StringComparison.Ordinal)
+                    ? ex.Message : "Could not restore the original cards. Check that their files and footage are available.";
+                ShowStatus(message);
+                ModalDialog.Show(Window.GetWindow(this), message, "Can't undo combination", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
         finally { FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = true; }
     }
