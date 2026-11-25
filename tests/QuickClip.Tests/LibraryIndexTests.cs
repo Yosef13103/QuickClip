@@ -229,6 +229,56 @@ public sealed class LibraryIndexTests : IDisposable
     }
 
     [Fact]
+    public async Task Reconcile_UsesStampedRecordedDurationForHeaderlessClipsAndHealsOlderRows()
+    {
+        // Owner regression: native MKV saves showed a blank Gallery duration
+        // because the indexed header reader returns no duration for MKV while
+        // the identity-stamped save sidecar records it.
+        string details = Directory.CreateDirectory(Path.Combine(_fixture.FullName, "recorded")).FullName;
+        var index = new LibraryIndex(Db, details, _ => default);
+        string saved = FileIn("Desktop", "saved.mkv");
+        string older = FileIn("Desktop", "older.mkv");
+        string stale = FileIn("Desktop", "stale.mkv");
+        string external = FileIn("Desktop", "external.mkv");
+        WriteDetails(saved, 12.5, mismatch: false);
+        WriteDetails(older, null, mismatch: false);
+        WriteDetails(stale, 9, mismatch: true);
+        Guid root = await index.RegisterRootAsync(Media, MediaCategory.Legacy);
+        await index.ReconcileAsync(root);
+        var rows = (await index.QueryClipsAsync(new())).ToDictionary(clip => clip.Path);
+        Assert.Equal(TimeSpan.FromSeconds(12.5), rows[saved].Duration);
+        Assert.Equal(CaptureTime, rows[saved].CapturedAt);
+        Assert.Null(rows[older].Duration);
+        Assert.Null(rows[stale].Duration);
+        Assert.Null(rows[external].Duration);
+
+        // A row indexed before the duration was honoured heals on the next
+        // unchanged-stamp reconcile; a mismatched stamp is never trusted.
+        WriteDetails(older, 24.625, mismatch: false);
+        WriteDetails(external, 5, mismatch: true);
+        await index.ReconcileAsync(root);
+        rows = (await index.QueryClipsAsync(new())).ToDictionary(clip => clip.Path);
+        Assert.Equal(TimeSpan.FromSeconds(24.625), rows[older].Duration);
+        Assert.Equal(TimeSpan.FromSeconds(12.5), rows[saved].Duration);
+        Assert.Null(rows[stale].Duration);
+        Assert.Null(rows[external].Duration);
+        Assert.Equal(CaptureTime, rows[older].CapturedAt);
+
+        void WriteDetails(string path, double? seconds, bool mismatch)
+        {
+            var file = new FileInfo(path);
+            File.WriteAllText(Path.Combine(details,
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant()))) + ".json"),
+                JsonSerializer.Serialize(new
+                {
+                    CreatedTicks = file.CreationTimeUtc.Ticks, ModifiedTicks = file.LastWriteTimeUtc.Ticks,
+                    Length = file.Length + (mismatch ? 1 : 0),
+                    Details = new ClipDetails(CaptureTime, "Desktop", null) { RecordedDurationSeconds = seconds }
+                }));
+        }
+    }
+
+    [Fact]
     public async Task Annotations_FilterUpdateAndEnforceRealOffsetsAndRevisions()
     {
         var index = NewIndex();

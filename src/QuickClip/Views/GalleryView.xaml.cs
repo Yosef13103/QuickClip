@@ -392,7 +392,7 @@ public partial class GalleryView : UserControl
                     }
                     if (scopes != null)
                         loaded.AddRange(_clips.Where(clip => sources.Any(folder => LibraryFiles.Within(clip.Path, folder))));
-                    _clips = loaded.OrderByDescending(clip => clip.Details.CapturedAt).ToList();
+                    _clips = loaded.Order(GalleryDayFeed.NewestSaved).ToList();
                     if (incomplete) ShowStatus("One or more Gallery sources are unavailable or could not be fully scanned.");
                 }
                 else if (rereadIndex)
@@ -407,7 +407,7 @@ public partial class GalleryView : UserControl
             }
             else
                 _clips = await Task.Run(() => available.SelectMany(folder => ClipLibrary.Scan(folder, exclusions, previous))
-                    .OrderByDescending(clip => clip.Details.CapturedAt).ToList(), _lifetime.Token);
+                    .Order(GalleryDayFeed.NewestSaved).ToList(), _lifetime.Token);
             if (sources.Any(folder => !available.Contains(folder, SavedRecordingFolders.Paths)))
                 ShowStatus("A saved Gallery source is offline. Its folder remains in Settings → Library.");
             if (_released) return;

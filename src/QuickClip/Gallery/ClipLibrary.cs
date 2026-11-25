@@ -237,7 +237,7 @@ internal static class ClipLibrary
                 // Gallery scan or conceal other healthy saved recordings.
             }
         }
-        return clips.OrderByDescending(c => c.Details.CapturedAt).ToList();
+        return clips.Order(GalleryDayFeed.NewestSaved).ToList();
     }
 
     private static ClipHeader ReadHeader(string path)

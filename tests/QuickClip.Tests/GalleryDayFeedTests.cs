@@ -124,6 +124,55 @@ public sealed class GalleryDayFeedTests : IDisposable
         Assert.Equal(1000, rows.SelectMany(row => row.Clips).Select(clip => clip.Path).Distinct().Count());
     }
 
+    [Fact]
+    public void Saves_from_one_partially_filled_buffer_order_latest_saved_first_with_numeric_ordinals()
+    {
+        // Owner regression: five saves seconds apart shared the first kept
+        // frame (ms jitter) and showed as 1, (2), (5), (3), (4).
+        var start = new DateTimeOffset(2026, 11, 25, 5, 10, 55, TimeSpan.FromHours(3));
+        var saves = new[]
+        {
+            Named("Desktop__2026-11-25-05-10-55.mkv", start.AddMilliseconds(4), 7),
+            Named("Desktop__2026-11-25-05-10-55 (2).mkv", start.AddMilliseconds(1), 14),
+            Named("Desktop__2026-11-25-05-10-55 (3).mkv", start.AddMilliseconds(3), 21),
+            Named("Desktop__2026-11-25-05-10-55 (4).mkv", start.AddMilliseconds(2), 28),
+            Named("Desktop__2026-11-25-05-10-55 (5).mkv", start, 35),
+        };
+        var external = Named("external.mkv", start.AddSeconds(30), null);
+        var tiedTwo = Named("Tie (2).mp4", start.AddHours(1), 10);
+        var tiedTen = Named("Tie (10).mp4", start.AddHours(1), 10);
+        var tiedBase = Named("Tie.mp4", start.AddHours(1), 10);
+        var midnight = Named("late.mkv", new DateTimeOffset(2026, 11, 24, 23, 59, 50, TimeSpan.Zero), 60);
+        ClipItem[] input = [saves[2], tiedTwo, saves[0], external, saves[4], tiedBase, midnight, saves[3], tiedTen, saves[1]];
+        string[] expected =
+        [
+            "Tie (10).mp4", "Tie (2).mp4", "Tie.mp4",
+            "Desktop__2026-11-25-05-10-55 (5).mkv", "external.mkv", "Desktop__2026-11-25-05-10-55 (4).mkv",
+            "Desktop__2026-11-25-05-10-55 (3).mkv", "Desktop__2026-11-25-05-10-55 (2).mkv", "Desktop__2026-11-25-05-10-55.mkv",
+        ];
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var days = GalleryDayFeed.GroupDays(input, TimeZoneInfo.Utc, favoritesFirst: false);
+            Assert.Equal([new DateTime(2026, 11, 25), new DateTime(2026, 11, 24)], days.Select(day => day.Day));
+            Assert.Equal(expected, days[0].Clips.Select(clip => Path.GetFileName(clip.Path)));
+            Assert.Equal("late.mkv", Path.GetFileName(Assert.Single(days[1].Clips).Path));
+            Assert.Equal(expected.Append("late.mkv"),
+                input.Order(GalleryDayFeed.NewestSaved).Select(clip => Path.GetFileName(clip.Path)));
+            input = input.Reverse().ToArray();
+        }
+        // Capture time and the visible duration are untouched by ordering.
+        Assert.Equal(start, saves[4].Details.CapturedAt);
+        Assert.Equal("35s", saves[4].DurationText);
+        Assert.Equal("", external.DurationText);
+    }
+
+    private ClipItem Named(string name, DateTimeOffset captured, double? seconds)
+    {
+        string path = Path.Combine(_directory, name);
+        File.WriteAllText(path, "fixture");
+        return new ClipItem(new FileInfo(path), new(captured, "Desktop"), new(seconds, captured));
+    }
+
     private ClipItem Clip(int id, DateTimeOffset captured, string game)
     {
         string path = Path.Combine(_directory, $"{id}.mp4");

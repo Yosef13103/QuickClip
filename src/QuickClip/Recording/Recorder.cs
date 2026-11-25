@@ -892,7 +892,7 @@ internal sealed partial class Recorder
             if (ClipLibrary.IsMomentsPath(dir)) throw new IOException("Choose a clips folder outside the Moments archive.");
             Directory.CreateDirectory(dir);
             DateTimeOffset requestedAt = DateTimeOffset.Now;
-            if (AppProfile.IsPersonal) _ = ClipNaming.Stem(s.ClipFilenameTemplate, folder, requestedAt, null);
+            if (AppProfile.IsPersonal) _ = SaveStem(s.ClipFilenameTemplate, folder, requestedAt);
 
             long toUs = position.FrameUs;
             // An epoch can begin off the frame grid while older packets remain in the ring.
@@ -962,7 +962,10 @@ internal sealed partial class Recorder
             DateTimeOffset? capturedAt = AppProfile.IsPersonal
                 ? capture : Mp4Info.Read(stagingPath).CaptureTime?.ToLocalTime();
             capture = capturedAt ?? capture;
-            string stem = AppProfile.IsPersonal ? ClipNaming.Stem(s.ClipFilenameTemplate, folder, capture, null)
+            // Name by the save request, not the first kept frame: partially
+            // filled buffers saved seconds apart share a start and would
+            // otherwise collide into (2)..(n). Capture time stays in details.
+            string stem = AppProfile.IsPersonal ? SaveStem(s.ClipFilenameTemplate, folder, requestedAt)
                 : $"{folder} {requestedAt:yyyy-MM-dd HH-mm-ss}";
             cancellationToken.ThrowIfCancellationRequested();
             bool MayPublish()
@@ -1044,6 +1047,11 @@ internal sealed partial class Recorder
             }
         }
     }
+
+    // A saved replay is named by its wall-clock save request; the first-frame
+    // capture time remains the clip's CapturedAt metadata.
+    internal static string SaveStem(string? template, string folder, DateTimeOffset requestedAt) =>
+        ClipNaming.Stem(template, folder, requestedAt, null);
 
     internal static bool MaySaveFromDisplay(AppSettings settings, RecordingMode mode, string? identity, bool manualGranted) =>
         settings.RecordingEnabled && identity != null && CaptureSourcePolicy.AllowsRecordingDisplay(settings, identity) && (mode switch

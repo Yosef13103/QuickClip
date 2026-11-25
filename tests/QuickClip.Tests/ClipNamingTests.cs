@@ -17,6 +17,37 @@ public sealed class ClipNamingTests
         Assert.Equal(expected, ClipNaming.Stem(template, "PlateUp", Captured, title));
 
     [Fact]
+    public void Replay_saves_are_named_by_request_time_and_suffix_only_same_second_collisions()
+    {
+        // Owner regression: saves seconds apart from a partially filled buffer
+        // share their first kept frame and were all named after it, (2)..(5).
+        var bufferStart = new DateTimeOffset(2026, 11, 25, 5, 10, 55, TimeSpan.FromHours(3));
+        string dir = Directory.CreateTempSubdirectory("quickclip-naming-").FullName;
+        try
+        {
+            string Save(DateTimeOffset requestedAt)
+            {
+                string staged = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".partial");
+                File.WriteAllBytes(staged, [1]);
+                return Path.GetFileName(ClipNaming.Publish(staged, dir,
+                    QuickClip.Recording.Recorder.SaveStem(ClipNaming.DefaultTemplate, "Desktop", requestedAt), ".mkv"));
+            }
+            Assert.Equal(
+                ["Desktop__2026-11-25-05-11-02.mkv", "Desktop__2026-11-25-05-11-09.mkv", "Desktop__2026-11-25-05-11-09 (2).mkv"],
+                [Save(bufferStart.AddSeconds(7)), Save(bufferStart.AddSeconds(14)), Save(bufferStart.AddSeconds(14.6))]);
+            Assert.Equal("Desktop__2026-11-25-05-11-02_Final",
+                QuickClip.Recording.Recorder.SaveStem("{game}__{yyyy-MM-dd}-{HH-mm-ss}_Final", "Desktop", bufferStart.AddSeconds(7)));
+        }
+        finally { Directory.Delete(dir, true); }
+
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root != null && !Directory.Exists(Path.Combine(root.FullName, "src", "QuickClip"))) root = root.Parent;
+        string recorder = File.ReadAllText(Path.Combine(root!.FullName, "src", "QuickClip", "Recording", "Recorder.cs"));
+        Assert.Contains("SaveStem(s.ClipFilenameTemplate, folder, requestedAt)", recorder);
+        Assert.DoesNotContain("ClipNaming.Stem(s.ClipFilenameTemplate, folder, capture", recorder);
+    }
+
+    [Fact]
     public void Existing_configured_templates_are_preserved_and_new_settings_use_the_new_default()
     {
         const string legacy = "{game}__{yyyy-MM-dd}__{HH-mm-ss}_{custom_title}";

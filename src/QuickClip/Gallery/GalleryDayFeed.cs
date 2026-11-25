@@ -45,9 +45,44 @@ internal static class GalleryDayFeed
         clips.GroupBy(clip => TimeZoneInfo.ConvertTime(clip.Details.CapturedAt, zone).Date)
             .OrderByDescending(group => group.Key)
             .Select(group => new GalleryDayHeader(group.Key, group.OrderByDescending(clip => favoritesFirst && clip.IsFavorite)
-                .ThenByDescending(clip => clip.Details.CapturedAt)
-                .ThenBy(clip => clip.Path, StringComparer.OrdinalIgnoreCase).ToArray()))
+                .ThenBy(clip => clip, NewestSaved).ToArray()))
             .ToArray();
+
+    // Latest saved first. A replay's captured interval ends at its save
+    // request, so saves from one partially filled buffer (same first frame)
+    // order by their real end. Days still group by the truthful capture date.
+    // Remaining ties use the collision ordinal numerically, never "(10)" < "(2)".
+    internal static readonly IComparer<ClipItem> NewestSaved = Comparer<ClipItem>.Create((a, b) =>
+    {
+        int order = SavedTicks(b).CompareTo(SavedTicks(a));
+        if (order == 0) order = b.Details.CapturedAt.UtcTicks.CompareTo(a.Details.CapturedAt.UtcTicks);
+        if (order != 0) return order;
+        var (baseA, ordinalA) = Collision(a.Path);
+        var (baseB, ordinalB) = Collision(b.Path);
+        order = StringComparer.OrdinalIgnoreCase.Compare(baseA, baseB);
+        if (order == 0) order = ordinalB.CompareTo(ordinalA);
+        if (order == 0) order = StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
+        return order != 0 ? order : StringComparer.Ordinal.Compare(a.Path, b.Path);
+    });
+
+    private static long SavedTicks(ClipItem clip)
+    {
+        long start = clip.Details.CapturedAt.UtcTicks;
+        return clip.Duration is double seconds && seconds > 0 && seconds <= 86_400
+            ? start + TimeSpan.FromSeconds(seconds).Ticks : start;
+    }
+
+    private static (string Base, int Ordinal) Collision(string path)
+    {
+        string directory = Path.GetDirectoryName(path) ?? "";
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string extension = Path.GetExtension(path);
+        if (stem.EndsWith(')') && stem.LastIndexOf(" (", StringComparison.Ordinal) is int open and > 0 &&
+            int.TryParse(stem.AsSpan(open + 2, stem.Length - open - 3), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int ordinal) && ordinal >= 2)
+            return (Path.Combine(directory, stem[..open] + extension), ordinal);
+        return (path, 1);
+    }
 
     internal static List<object> BuildRows(IReadOnlyList<GalleryDayHeader> days, int columns)
     {
