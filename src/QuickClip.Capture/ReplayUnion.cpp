@@ -250,6 +250,19 @@ namespace
             a.duration == b.duration && a.key == b.key && a.skipSamples == b.skipSamples;
     }
 
+    // MP4 has no default flag. The muxer enables every default track and, when
+    // a media type has none, its first track; readback reports enabled tracks
+    // as default. Model that exactly instead of accepting any disposition.
+    bool Mp4Default(const AVFormatContext* format, unsigned index)
+    {
+        const auto type = format->streams[index]->codecpar->codec_type;
+        if (format->streams[index]->disposition & AV_DISPOSITION_DEFAULT) return true;
+        for (unsigned i = 0; i < format->nb_streams; ++i)
+            if (format->streams[i]->codecpar->codec_type == type &&
+                ((format->streams[i]->disposition & AV_DISPOSITION_DEFAULT) || i < index)) return false;
+        return true;
+    }
+
     void ValidateOutput(const wchar_t* path, AVFormatContext* reference,
         const std::vector<std::map<int64_t, KeptPacket>>& kept, const std::vector<AVRational>& bases,
         int64_t startUs, Hasher& hasher, Cancel cancelled)
@@ -268,8 +281,8 @@ namespace
                 a.sample_rate == b.sample_rate && av_channel_layout_compare(&a.ch_layout, &b.ch_layout) == 0 &&
                 a.extradata_size == b.extradata_size &&
                 (!a.extradata_size || memcmp(a.extradata, b.extradata, a.extradata_size) == 0) &&
-                (i == 0 || (TrackTitle(original) == TrackTitle(actual, "handler_name") &&
-                    ((original->disposition ^ actual->disposition) & AV_DISPOSITION_DEFAULT) == 0)),
+                !!(actual->disposition & AV_DISPOSITION_DEFAULT) == Mp4Default(reference, i) &&
+                (i == 0 || TrackTitle(original) == TrackTitle(actual, "handler_name")),
                 "Combined replay codec configuration or track identity changed.");
             next.push_back(kept[i].begin());
         }
@@ -351,7 +364,8 @@ namespace
                     b->codecpar->frame_size = AacFrameSamples;
                 b->time_base = bases[s];
                 b->avg_frame_rate = a->avg_frame_rate;
-                b->disposition = a->disposition;
+                b->disposition = (a->disposition & ~AV_DISPOSITION_DEFAULT) |
+                    (Mp4Default(original, s) ? AV_DISPOSITION_DEFAULT : 0);
                 av_dict_copy(&b->metadata, a->metadata, 0);
                 if (auto title = TrackTitle(a); !title.empty()) av_dict_set(&b->metadata, "handler_name", title.data(), 0);
             }
@@ -480,8 +494,14 @@ namespace
         {
             Require(!kept[s].empty(), "An original replay stream is empty.");
             const auto& end = kept[s].rbegin()->second.timing;
+            // A replay keeps every AAC frame that starts by its last video
+            // frame, but the frame containing that instant can still be in
+            // the encoder when the replay is saved. Every original ends within
+            // that one frame, so a union may too; a longer shortfall is
+            // missing audio. Kept frames are already proven contiguous.
             Require(s == 0 ? end.timeUs == toUs :
-                end.duration > 0 && av_compare_ts(end.pts + end.duration, bases[s], toUs, Microseconds) >= 0,
+                end.duration > 0 &&
+                av_compare_ts(end.pts + end.duration + AacFrameSamples, bases[s], toUs, Microseconds) > 0,
                 "An original stream does not cover the selected end.");
         }
         if (output.format)
@@ -564,7 +584,7 @@ extern "C" __declspec(dllexport) int qc_combine_shared_replay(
 // AAC masters use the capture encoder's LC profile with PNS disabled.
 static int WriteGeneratedReplaySlice(const wchar_t* reference, const wchar_t* destination,
     const wchar_t* proofPath, int64_t fromUs, int64_t toUs, int64_t epoch, int64_t* startUs, int64_t* endUs,
-    wchar_t* error, int errorLength, int64_t switchUs)
+    wchar_t* error, int errorLength, int64_t switchUs, int64_t audioEndUs = -1)
 {
     try
     {
@@ -584,7 +604,16 @@ static int WriteGeneratedReplaySlice(const wchar_t* reference, const wchar_t* de
             // those same encoder packets before any container adds the edit.
             if (p->stream_index > 0 && p->pts == -AacFrameSamples)
                 av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
-            int64_t time = av_rescale_q_rnd(p->pts, in->streams[p->stream_index]->time_base, Microseconds, AV_ROUND_DOWN);
+            const auto base = in->streams[p->stream_index]->time_base;
+            int64_t time = av_rescale_q_rnd(p->pts, base, Microseconds, AV_ROUND_DOWN);
+            // At save time the AAC frame containing the final video instant
+            // can still be in the encoder: omit frames ending after audioEndUs.
+            if (audioEndUs >= 0 && p->stream_index > 0 &&
+                av_compare_ts(p->pts + p->duration, base, audioEndUs, Microseconds) > 0)
+            {
+                av_packet_unref(p);
+                continue;
+            }
             auto* copy = av_packet_clone(p);
             if (!copy) throw std::bad_alloc();
             const auto videoEpoch = switchUs >= 0 && time < switchUs ? epoch - 1 : epoch;
@@ -615,8 +644,10 @@ static int WriteGeneratedReplaySlice(const wchar_t* reference, const wchar_t* de
             b->codecpar->codec_tag = 0;
             b->time_base = a->time_base;
             b->avg_frame_rate = a->avg_frame_rate;
-            b->disposition = a->disposition;
+            // Capture marks only the hybrid Full Mix default; MP4 masters
+            // report their enabled first tracks as default.
             auto title = TrackTitle(a, "handler_name");
+            b->disposition = s && title == "QuickClip Full Mix" ? AV_DISPOSITION_DEFAULT : 0;
             if (s && !title.empty()) av_dict_set(&b->metadata, "title", title.data(), 0);
             bases.push_back(a->time_base);
         }
@@ -659,4 +690,12 @@ extern "C" __declspec(dllexport) int qc_test_write_replay_slice_after_switch(con
 {
     return WriteGeneratedReplaySlice(reference, destination, proofPath, fromUs, toUs, epoch,
         startUs, endUs, error, errorLength, switchUs);
+}
+
+extern "C" __declspec(dllexport) int qc_test_write_replay_slice_pending_audio(const wchar_t* reference,
+    const wchar_t* destination, const wchar_t* proofPath, int64_t fromUs, int64_t toUs, int64_t epoch,
+    int64_t* startUs, int64_t* endUs, wchar_t* error, int errorLength, int64_t audioEndUs)
+{
+    return WriteGeneratedReplaySlice(reference, destination, proofPath, fromUs, toUs, epoch,
+        startUs, endUs, error, errorLength, -1, audioEndUs);
 }
