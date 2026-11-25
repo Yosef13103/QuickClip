@@ -1,0 +1,243 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32;
+using QuickClip.Recording.Obs;
+using Xunit.Abstractions;
+
+namespace QuickClip.Tests;
+
+public sealed class ObsHostProcessTests(ITestOutputHelper output)
+{
+    private static readonly string HostPath = Path.Combine(AppContext.BaseDirectory, "QuickClip.ObsHost.exe");
+
+    [Fact]
+    public void Launcher_requires_absolute_paths_and_a_new_working_directory()
+    {
+        string root = NewDirectory();
+        try
+        {
+            Assert.Throws<ArgumentException>(() => ObsHostProcess.Start(HostPath, "runtime", Path.Combine(root, "s"), TimeSpan.FromSeconds(5)));
+            Assert.Throws<IOException>(() => ObsHostProcess.Start(HostPath, root, root, TimeSpan.FromSeconds(5)));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false, "failed payload-missing obs.dll")]
+    [InlineData(true, "failed payload-mismatch obs.dll")]
+    public void Host_refuses_an_unverified_runtime_before_it_can_be_told_to_load(bool present, string expected)
+    {
+        Assert.True(File.Exists(HostPath), "QuickClip.ObsHost.exe is not in the test output.");
+        string root = NewDirectory();
+        try
+        {
+            string bin = Directory.CreateDirectory(Path.Combine(root, "runtime", "bin", "64bit")).FullName;
+            if (present) File.WriteAllBytes(Path.Combine(bin, "obs.dll"), "MZ generated, not libobs"u8.ToArray());
+
+            var (host, outcome) = ObsHostProcess.Start(HostPath, Path.Combine(root, "runtime"), Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30));
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.Exited, outcome);
+                Assert.Equal(3, host.ExitCode);
+                Assert.Contains(ObsHostProcess.Prefix + expected, host.Lines);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [OptInFact("QUICKCLIP_TEST_OBS_HOST")]
+    public void Host_starts_and_stops_libobs_without_modules_sources_or_side_effects()
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        string scratch = Path.Combine(root, "scratch");
+        try
+        {
+            string before = Snapshot(runtime);
+            var (host, outcome) = ObsHostProcess.Start(HostPath, runtime, scratch, TimeSpan.FromSeconds(30));
+            int pid = host.ProcessId;
+            using (host)
+            {
+                Assert.True(outcome == ObsHostOutcome.Ready, $"Host did not become ready ({outcome}, exit {host.ExitCode}): {string.Join(" | ", host.Lines)}");
+
+                CheckModules(pid, runtime);
+                Assert.Equal(0, Endpoints(pid));
+                output.WriteLine("network endpoints owned by host while ready: 0 (TCP/UDP, IPv4/IPv6)");
+
+                var timer = Stopwatch.StartNew();
+                Assert.True(host.Stop(TimeSpan.FromSeconds(2)), "Host needed to be killed after the cooperative stop window.");
+                output.WriteLine($"cooperative stop: {timer.ElapsedMilliseconds} ms");
+                Log(host);
+                Assert.Equal(0, host.ExitCode);
+                string stopped = Assert.Single(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "stopped", StringComparison.Ordinal));
+                Assert.Contains("initialized=False", stopped);
+                Assert.Contains("cwd=unchanged", stopped);
+            }
+            Assert.Throws<ArgumentException>(() => Process.GetProcessById(pid).Dispose());
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            Assert.Equal(before, Snapshot(runtime));
+            output.WriteLine("registry/AppData/ProgramData/payload snapshot: unchanged; scratch: empty");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [OptInFact("QUICKCLIP_TEST_OBS_HOST")]
+    public void Host_is_killed_when_the_startup_deadline_passes()
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        try
+        {
+            var (host, outcome) = ObsHostProcess.Start(HostPath, runtime, Path.Combine(root, "scratch"), TimeSpan.FromMilliseconds(1));
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.TimedOut, outcome);
+                Assert.True(host.HasExited);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "ready", StringComparison.Ordinal));
+                Assert.Throws<ArgumentException>(() => Process.GetProcessById(host.ProcessId).Dispose());
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static string Runtime()
+    {
+        string? runtime = Environment.GetEnvironmentVariable("QUICKCLIP_OBS_RUNTIME");
+        Assert.False(string.IsNullOrEmpty(runtime), "Set QUICKCLIP_OBS_RUNTIME to the extracted official OBS 32.2.2 portable payload.");
+        return Path.GetFullPath(runtime!);
+    }
+
+    private static string NewDirectory()
+    {
+        string parent = Environment.GetEnvironmentVariable("QUICKCLIP_PERSONAL_DATA_DIR") is { Length: > 0 } fixture ? fixture : Path.GetTempPath();
+        return Directory.CreateDirectory(Path.Combine(parent, "obs-host-" + Guid.NewGuid().ToString("N"))).FullName;
+    }
+
+    private void Log(ObsHostProcess host)
+    {
+        foreach (string line in host.Lines) output.WriteLine(line);
+        output.WriteLine($"exit code: {host.ExitCode}");
+    }
+
+    // libobs and its closure come only from the verified runtime; no plugin, hook or installed OBS is mapped.
+    // Other modules are counted, not named, so the evidence carries no software inventory.
+    private void CheckModules(int pid, string runtime)
+    {
+        string bin = Path.Combine(runtime, "bin", "64bit") + "\\";
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows) + "\\";
+        // The .NET install root (shared\Microsoft.NETCore.App\<version>\ is three levels below it) also holds hostfxr.
+        string dotnet = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "..", "..", "..")) + "\\";
+        string[] forbidden =
+        [
+            Path.Combine(runtime, "obs-plugins") + "\\",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "obs-studio") + "\\",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "obs-studio-hook") + "\\",
+        ];
+        int payload = 0, system = 0, runtimeFiles = 0, hostFiles = 0, other = 0;
+        var names = new List<string>();
+        using var process = Process.GetProcessById(pid);
+        foreach (ProcessModule module in process.Modules)
+        {
+            string path = module.FileName;
+            Assert.DoesNotContain(forbidden, prefix => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain("graphics-hook", Path.GetFileName(path), StringComparison.OrdinalIgnoreCase);
+            if (path.StartsWith(bin, StringComparison.OrdinalIgnoreCase)) { payload++; names.Add(Path.GetFileName(path)); }
+            else if (path.StartsWith(windows, StringComparison.OrdinalIgnoreCase)) system++;
+            else if (path.StartsWith(dotnet, StringComparison.OrdinalIgnoreCase)) runtimeFiles++;
+            else if (path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase)) hostFiles++;
+            else
+            {
+                other++;
+                output.WriteLine($"module outside the expected roots: {OtherRoot(path)}");
+            }
+        }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        output.WriteLine($"modules: payload {payload} [{string.Join(", ", names)}], Windows {system}, .NET {runtimeFiles}, host {hostFiles}, other {other}");
+        Assert.Contains("obs.dll", names, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("libobs-d3d11.dll", names, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("w32-pthreads.dll", names, StringComparer.OrdinalIgnoreCase);
+    }
+
+    // Names only the kind of location, never the file, so injected third-party modules are noticed without an inventory.
+    private static string OtherRoot(string path)
+    {
+        foreach ((Environment.SpecialFolder folder, string label) in new[]
+        {
+            (Environment.SpecialFolder.ProgramFiles, "Program Files"),
+            (Environment.SpecialFolder.ProgramFilesX86, "Program Files (x86)"),
+            (Environment.SpecialFolder.CommonApplicationData, "ProgramData"),
+            (Environment.SpecialFolder.UserProfile, "user profile"),
+        })
+        {
+            if (path.StartsWith(Environment.GetFolderPath(folder) + "\\", StringComparison.OrdinalIgnoreCase)) return label;
+        }
+        return "elsewhere";
+    }
+
+    // A digest of read-only observations libobs or an OBS installer could change; only equality is reported.
+    private static string Snapshot(string runtime)
+    {
+        var text = new StringBuilder();
+        foreach (RegistryKey hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            foreach (string path in new[] { @"Software\Khronos\Vulkan\ImplicitLayers", @"Software\OBS Studio" })
+            {
+                using RegistryKey? key = hive.OpenSubKey(path);
+                text.Append(hive.Name).Append('\\').Append(path).Append('=')
+                    .AppendJoin('|', key is null ? new[] { "absent" } : key.GetValueNames().Concat(key.GetSubKeyNames()).Order(StringComparer.Ordinal).ToArray()).Append('\n');
+            }
+        }
+        foreach (string directory in new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "obs-studio"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "obs-studio"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "obs-studio-hook"),
+        })
+        {
+            text.Append(directory).Append('=').Append(Directory.Exists(directory) ? Directory.GetLastWriteTimeUtc(directory).Ticks : -1).Append('\n');
+        }
+        foreach (string file in Directory.EnumerateFiles(runtime, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        {
+            var info = new FileInfo(file);
+            text.Append(Path.GetRelativePath(runtime, file)).Append('|').Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks).Append('\n');
+        }
+        text.Append("runtime-directories=").Append(Directory.EnumerateDirectories(runtime, "*", SearchOption.AllDirectories).Count());
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
+    }
+
+    private static int Endpoints(int pid) =>
+        Count(pid, tcp: true, 2, 20, 24) + Count(pid, tcp: true, 23, 52, 56) + Count(pid, tcp: false, 2, 8, 12) + Count(pid, tcp: false, 23, 24, 28);
+
+    // Rows owned by pid in the TCP (all states) or UDP owner-PID table for one address family.
+    private static int Count(int pid, bool tcp, int family, int pidOffset, int rowSize)
+    {
+        int size = 0;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            IntPtr buffer = size == 0 ? IntPtr.Zero : Marshal.AllocHGlobal(size);
+            try
+            {
+                uint status = tcp ? GetExtendedTcpTable(buffer, ref size, false, family, 5, 0) : GetExtendedUdpTable(buffer, ref size, false, family, 1, 0);
+                if (status == 122) continue; // ERROR_INSUFFICIENT_BUFFER: size now holds the requirement.
+                Assert.Equal(0u, status);
+                int rows = Marshal.ReadInt32(buffer), owned = 0;
+                for (int i = 0; i < rows; i++)
+                    if (Marshal.ReadInt32(buffer, 4 + i * rowSize + pidOffset) == pid) owned++;
+                return owned;
+            }
+            finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+        }
+        throw new InvalidOperationException("The endpoint table kept growing.");
+    }
+
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, [MarshalAs(UnmanagedType.Bool)] bool order, int family, int tableClass, uint reserved);
+
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetExtendedUdpTable(IntPtr table, ref int size, [MarshalAs(UnmanagedType.Bool)] bool order, int family, int tableClass, uint reserved);
+}

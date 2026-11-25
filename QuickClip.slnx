@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/QuickClip/QuickClip.csproj" />
+    <Project Path="src/QuickClip.ObsHost/QuickClip.ObsHost.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/QuickClip.Tests/QuickClip.Tests.csproj" />

@@ -18,6 +18,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\QuickClip\QuickClip.csproj" />
+    <!-- Copies the isolated libobs host (apphost and runtimeconfig) next to the tests. -->
+    <ProjectReference Include="..\..\src\QuickClip.ObsHost\QuickClip.ObsHost.csproj" />
   </ItemGroup>
 
   <ItemGroup>
