@@ -235,14 +235,14 @@ internal sealed partial class LibraryIndex
             return Guid.ParseExact(id, "N");
         });
 
-    internal Task<bool> UndoReplayUnionAsync(AppSettings settings, CancellationToken token) => Run(token, cancellation =>
+    internal Task<bool> UndoReplayUnionAsync(AppSettings settings, CancellationToken token, Guid? resultId = null) => Run(token, cancellation =>
     {
         using var db = _database.Open();
         using var tx = db.BeginTransaction(deferred: false);
         var active = new List<(string Id, string? Predecessor)>();
         using (var unions = Command(db, tx, """
-            SELECT clip_id,predecessor_id FROM replay_unions WHERE active=1 ORDER BY published_ticks DESC,clip_id DESC;
-            """))
+            SELECT clip_id,predecessor_id FROM replay_unions WHERE active=1 AND ($result IS NULL OR clip_id=$result) ORDER BY published_ticks DESC,clip_id DESC;
+            """, ("$result", resultId?.ToString("N"))))
         using (var reader = unions.ExecuteReader())
             while (reader.Read()) active.Add((reader.GetString(0), ReadText(reader, 1)));
         bool draftBlocked = false;

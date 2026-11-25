@@ -39,6 +39,7 @@
                             <MenuItem Header="Add to project" Tag="projects">
                                 <MenuItem Header="New project…" />
                             </MenuItem>
+                            <MenuItem Header="Undo combination" Tag="undo-combine" Click="UndoCombine_Click" Visibility="Collapsed" />
                             <MenuItem Header="Show in Explorer" Click="RevealClip_Click" />
                             <MenuItem Header="Select" Click="SelectClip_Click" />
                             <Separator />
@@ -310,8 +311,6 @@
                 <WrapPanel DockPanel.Dock="Top" Margin="0,0,14,6">
                     <Button x:Name="FindOverlapsButton" Content="Find overlapping clips" Style="{StaticResource TextButton}"
                             Click="FindOverlaps_Click" Visibility="Collapsed" />
-                    <Button x:Name="UndoCombineButton" Content="Undo combine" Style="{StaticResource TextButton}"
-                            Click="UndoCombine_Click" Visibility="Collapsed" />
                 </WrapPanel>
 
                 <Border x:Name="GameHub" DockPanel.Dock="Top" Margin="0,0,14,10" Padding="10" CornerRadius="8"

@@ -1072,6 +1072,12 @@ public partial class GalleryView : UserControl
                 SharingDialogs.Populate(entry.Items, Window.GetWindow(this), profile => _ = ClipSharing.ShareAsync(item.Path, profile));
             if (entry.Tag is "details" or "favorite") entry.Visibility = PersonalAnnotations ? Visibility.Visible : Visibility.Collapsed;
             if (entry.Tag is "collection") entry.Visibility = PersonalLibrary.Enabled ? Visibility.Visible : Visibility.Collapsed;
+            if (entry.Tag is "undo-combine")
+            {
+                entry.Visibility = PersonalLibrary.Enabled && item.IsCombined && item.Details.IndexId.HasValue
+                    ? Visibility.Visible : Visibility.Collapsed;
+                entry.IsEnabled = FindOverlapsButton.IsEnabled && !_released;
+            }
             if (entry.Tag is "favorite") entry.Header = item.IsFavorite ? "Remove from favorites" : "Add to favorites";
             if (entry.Tag as string == "copy") entry.Header = count == 1 ? "Copy to folder…" : $"Copy{clips} to folder…";
             if (entry.Tag is "delete") entry.IsEnabled = paths.Any(Recording.SharedReplaySourceProtection.CanMutate);

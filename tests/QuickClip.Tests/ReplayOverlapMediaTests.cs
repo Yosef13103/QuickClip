@@ -92,7 +92,20 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.Equal(DateTimeOffset.UnixEpoch, combined.Details.CapturedAt);
         Assert.Equal(3, Assert.Single(combined.Details.Bookmarks).Seconds);
         await MatchDecodedAsync(master, combined.Path, group.LastUs);
-        Assert.True(await index.UndoReplayUnionAsync(settings, default));
+        // A second independent result is newer; targeted Undo must not restore it.
+        session = Guid.NewGuid();
+        string d = Save(catalog, "other replay", 1, 4_043_000);
+        string e = Save(catalog, "other replay", 2_043_000, 6_043_000);
+        await index.ReconcileAsync(rootId);
+        var otherGroup = Assert.Single(await service.FindAsync([d, e], default));
+        var otherId = await service.CombineAsync(otherGroup, settings, 60, default);
+        Assert.False(await index.UndoReplayUnionAsync(settings, default, Guid.NewGuid()));
+        Assert.True(await index.UndoReplayUnionAsync(settings, default, id));
+        var remaining = await index.ReadGalleryAsync(rootId, null);
+        Assert.Contains(remaining, row => row.Details.IndexId == otherId && row.IsCombined);
+        Assert.All(originals, path => Assert.Contains(remaining, row => row.Path == path));
+        Assert.False(await index.UndoReplayUnionAsync(settings, default, id));
+        Assert.True(await index.UndoReplayUnionAsync(settings, default, otherId));
         await index.ReconcileAsync(rootId);
         var restored = await index.ReadGalleryAsync(rootId, null);
         Assert.All(originals, path => Assert.Contains(restored, row => row.Path == path));

@@ -32,19 +32,19 @@ public partial class GalleryView
     {
         if (_released) return;
         QueueScopedReload(path);
-        ShowReplayCombinationNotice("Clips combined. Use Undo combine to restore the previous Gallery cards.");
+        ShowReplayCombinationNotice("Clips combined. Use Undo combination in the combined clip menu to restore the previous Gallery cards.");
     });
 
     private void UpdateOverlapButtons()
     {
-        FindOverlapsButton.Visibility = UndoCombineButton.Visibility =
+        FindOverlapsButton.Visibility =
             PersonalLibrary.Enabled ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void FindOverlaps_Click(object sender, RoutedEventArgs e)
     {
-        if (!PersonalLibrary.Enabled || _released) return;
-        FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = false;
+        if (!PersonalLibrary.Enabled || _released || !FindOverlapsButton.IsEnabled) return;
+        FindOverlapsButton.IsEnabled = false;
         var token = _lifetime.Token;
         try
         {
@@ -95,7 +95,7 @@ public partial class GalleryView
                 if (!settings.TrySave()) settings.ReplayCombinationLimitSeconds = previous;
             }
             await ReloadAsync(rereadIndex: true);
-            ShowStatus("Clips combined. Use Undo combine to restore the original Gallery cards.");
+            ShowStatus("Clips combined. Use Undo combination in the combined clip menu to restore the original Gallery cards.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
@@ -112,20 +112,24 @@ public partial class GalleryView
         finally
         {
             SuppressHoverPreview = false;
-            FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = true;
+            FindOverlapsButton.IsEnabled = true;
         }
     }
 
     private async void UndoCombine_Click(object sender, RoutedEventArgs e)
     {
-        if (!PersonalLibrary.Enabled || _released) return;
-        FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = false;
+        if (!PersonalLibrary.Enabled || _released || !FindOverlapsButton.IsEnabled ||
+            ItemOf(sender) is not { IsCombined: true } item || item.Details.IndexId is not Guid resultId) return;
+        FindOverlapsButton.IsEnabled = false;
         try
         {
             if (!await FlushAnnotationsAsync()) return;
-            if (!await PersonalLibrary.Current.UndoReplayUnionAsync(_lifetime.Token))
+            StopHoverPreview();
+            if (PrepareReplayCombinationAsync != null && !await PrepareReplayCombinationAsync([item.Path])) return;
+            if (_released || !PersonalLibrary.Enabled) return;
+            if (!await PersonalLibrary.Current.UndoReplayUnionAsync(resultId, _lifetime.Token))
             {
-                ShowStatus("No combined clips to undo.");
+                ShowStatus("This combination is no longer available to undo.");
                 return;
             }
             await ReloadAsync(rereadIndex: true);
@@ -143,6 +147,6 @@ public partial class GalleryView
                 ModalDialog.Show(Window.GetWindow(this), message, "Can't undo combination", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
-        finally { FindOverlapsButton.IsEnabled = UndoCombineButton.IsEnabled = true; }
+        finally { FindOverlapsButton.IsEnabled = true; }
     }
 }
