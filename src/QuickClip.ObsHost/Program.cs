@@ -16,8 +16,10 @@ namespace QuickClip.ObsHost;
 //
 // Protocol: stdout lines start with "qc-obs-host: ". The host prints "waiting", loads nothing
 // until it reads "start", prints "ready" after video and audio reset, and shuts down on "stop"
-// or end of input. Only with "--target-control on" does it consider "target ..." lines (ObsGameTarget.cs): one
-// exact window is admitted, re-checked and revoked, but no capture module is loaded, so no source is created.
+// or end of input. Only with "--target-control on" does it consider "target seq=N ..." and "untarget seq=N" lines
+// (ObsGameTarget.cs): every reply repeats the request's sequence number; one exact window is admitted under a destroy
+// watch, re-checked on a schedule that commands cannot postpone and revoked for good, but no capture module is
+// loaded, so no source is created. The owner (ObsTargetOwner.cs) treats a target as held only after "target-held".
 internal static unsafe class Program
 {
     private const string Prefix = "qc-obs-host: ";
@@ -249,7 +251,9 @@ internal static unsafe class Program
                 {
                     Emit($"ready gpu-priority={gpuBefore}->{raised}->{afterReset} scene-frames={frames} " +
                          $"priority-class=0x{cpuBefore:X}->0x{GetPriorityClass(self):X}");
-                    bool endOfInput = CommandLoop(new ObsTargetControl(targetControl, Win32TargetProbe.Instance, (uint)Environment.ProcessId));
+                    var targets = new ObsTargetControl(targetControl, Win32TargetProbe.Instance, WinEventLifetimeWatcher.Instance,
+                        (uint)Environment.ProcessId);
+                    bool endOfInput = ObsTargetLoop.Run(targets, new ConsoleLineSource(Console.In), Emit, ObsTargetLoop.MonotonicMs);
                     Emit((endOfInput ? "stopping end-of-input" : "stopping") + " gpu-priority=" + Priorities(api, self));
                 }
             }
@@ -264,31 +268,6 @@ internal static unsafe class Program
         Emit($"stopped initialized={api.Initialized()} allocs={api.Allocations()} warnings={_warnings} errors={_errors} " +
              $"cwd={(string.Equals(after, scratch, StringComparison.OrdinalIgnoreCase) ? "unchanged" : "changed")}");
         return result;
-    }
-
-    /// <summary>
-    /// Reads commands until "stop" (false) or end of input (true). A held target is re-checked every 250 ms and
-    /// discarded as soon as it no longer matches; whatever is held is released before the host stops.
-    /// </summary>
-    private static bool CommandLoop(ObsTargetControl targets)
-    {
-        Task<string?> pending = Task.Run(Console.In.ReadLine);
-        while (true)
-        {
-            if (!pending.Wait(250))
-            {
-                if (targets.Poll() is string revoked) Emit(revoked);
-                continue;
-            }
-            string? line = pending.Result?.Trim();
-            if (line is null || line == "stop")
-            {
-                if (targets.Stop(line is null) is string released) Emit(released);
-                return line is null;
-            }
-            if (targets.Handle(line) is string response) Emit(response);
-            pending = Task.Run(Console.In.ReadLine);
-        }
     }
 
     private static bool TryParse(string[] args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl)

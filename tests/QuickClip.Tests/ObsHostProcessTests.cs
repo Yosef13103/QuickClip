@@ -102,6 +102,49 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    // The target loop under real libobs, with no source: the owner refuses its own window and an ambiguous one
+    // locally, so nothing reaches the host, and a cooperative stop still ends the loop and libobs.
+    [OptInFact("QUICKCLIP_TEST_OBS_HOST")]
+    public void Host_with_target_control_stays_source_free_and_stops_cooperatively()
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        IntPtr hwnd = CreateWindowExW(0, "STATIC", "qc-generated-target", 0, 0, 0, 16, 16, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        Assert.NotEqual(IntPtr.Zero, hwnd);
+        try
+        {
+            var (host, outcome) = ObsHostProcess.Start(HostPath, runtime, Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30), targetControl: true);
+            using (host)
+            {
+                Assert.True(outcome == ObsHostOutcome.Ready, $"Host did not become ready ({outcome}, exit {host.ExitCode}): {string.Join(" | ", host.Lines)}");
+                ObsGameTarget own = Assert.NotNull(ObsTargetAdmission.Describe(hwnd, Win32TargetProbe.Instance));
+                Assert.Equal("forbidden", host.SendTarget(own, Win32TargetProbe.Instance));
+                Assert.Equal("ambiguous", host.SendTarget(own with { Hwnd = 0 }, Win32TargetProbe.Instance));
+                Assert.Equal(OwnerTargetState.Idle, host.TargetState);
+                Assert.False(host.ReleaseTarget());
+                CheckModules(host.ProcessId, runtime);
+
+                Assert.True(host.Stop(TimeSpan.FromSeconds(2)), "Host needed to be killed after the cooperative stop window.");
+                Log(host);
+                Assert.Equal(0, host.ExitCode);
+                Assert.Equal(OwnerTargetState.Closed, host.TargetState);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "target-", StringComparison.Ordinal));
+                Assert.Contains(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "stopped", StringComparison.Ordinal));
+            }
+        }
+        finally
+        {
+            DestroyWindow(hwnd);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(uint exStyle, string className, string windowName, uint style, int x, int y, int width, int height,
+        IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+
     [OptInFact("QUICKCLIP_TEST_OBS_HOST")]
     public void Host_is_killed_when_the_startup_deadline_passes()
     {

@@ -23,7 +23,8 @@ internal sealed class ObsHostProcess : IDisposable
     private readonly TaskCompletionSource _waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _input = new();
-    private bool _disposed, _inputClosed, _targetControl;
+    private bool _disposed, _inputClosed;
+    private ObsTargetOwner? _owner;
 
     private ObsHostProcess(Process process, ExportProcessScope scope)
     {
@@ -71,8 +72,9 @@ internal sealed class ObsHostProcess : IDisposable
         info.ArgumentList.Add(targetControl ? "on" : "off");
 
         var scope = new ExportProcessScope();
-        var process = new Process { StartInfo = info };
-        var host = new ObsHostProcess(process, scope) { _targetControl = targetControl };
+        var process = new Process { StartInfo = info, EnableRaisingEvents = true };
+        var host = new ObsHostProcess(process, scope) { _owner = targetControl ? new ObsTargetOwner(ObsTargetLoop.MonotonicMs) : null };
+        process.Exited += (_, _) => host._owner?.Close("exit");
         process.OutputDataReceived += (_, e) => host.OnLine(e.Data);
         process.ErrorDataReceived += (_, e) => host.OnLine(e.Data is null ? null : "stderr " + e.Data);
         try
@@ -106,6 +108,7 @@ internal sealed class ObsHostProcess : IDisposable
     /// <summary>Asks the host to shut libobs down, waits <paramref name="cooperative"/>, then kills it. True when it stopped by itself.</summary>
     internal bool Stop(TimeSpan cooperative)
     {
+        _owner?.Close("stop");
         lock (_input)
         {
             if (!_inputClosed && !_process.HasExited)
@@ -135,34 +138,67 @@ internal sealed class ObsHostProcess : IDisposable
     /// Opt-in: names one exact game window to a host started with target control. The owner admits it first in its
     /// own process (the host admits it again and keeps re-checking it); a refused target is never sent. The owner's
     /// eligibility decision stays the authority: this only carries a window it already chose, and never resolves one.
-    /// The host's reply ("target-held", "target-refused ...", later "target-revoked ...") arrives in <see cref="Lines"/>.
+    /// Returns "pending" when the request was sent: that is local admission only, not host acceptance, which is
+    /// <see cref="TargetState"/> <see cref="OwnerTargetState.Held"/> after the host's correlated reply (see
+    /// <see cref="WaitTarget"/>). Otherwise the refusal reason ("busy", "closed", "discarded", a verdict, "exit").
     /// </summary>
-    internal TargetVerdict SendTarget(in ObsGameTarget target, IWindowTargetProbe probe)
+    internal string SendTarget(in ObsGameTarget target, IWindowTargetProbe probe)
     {
-        if (!_targetControl) throw new InvalidOperationException("The libobs host was started without target control.");
-        TargetVerdict verdict = ObsTargetAdmission.Evaluate(target, probe, (uint)Environment.ProcessId);
-        if (verdict == TargetVerdict.Admitted && !Send(target.ToCommand())) verdict = TargetVerdict.ProcessGone;
-        return verdict;
+        if (_owner is null) throw new InvalidOperationException("The libobs host was started without target control.");
+        lock (_input)
+        {
+            // Requested and written under one lock, so sequence numbers reach the host in order.
+            string? command = _owner.Request(target, probe, (uint)Environment.ProcessId, out string reason);
+            if (command is null) return reason;
+            if (SendLocked(command)) return reason;
+            _owner.Close("exit");
+            return "exit";
+        }
     }
 
-    /// <summary>Asks the host to discard its held target. False when the host can no longer be told anything.</summary>
-    internal bool ReleaseTarget() => _targetControl && Send(ObsTargetControl.Release);
-
-    private bool Send(string line)
+    /// <summary>Asks the host to discard the target it acknowledged. False when nothing is held or the host can't be told.</summary>
+    internal bool ReleaseTarget()
     {
+        if (_owner is null) return false;
         lock (_input)
         {
             if (_inputClosed || _process.HasExited) return false;
-            try
-            {
-                _process.StandardInput.WriteLine(line);
-                _process.StandardInput.Flush();
-                return true;
-            }
-            catch (IOException)
-            {
-                return false;
-            }
+            if (_owner.Release() is not string command) return false;
+            if (SendLocked(command)) return true;
+            _owner.Close("exit");
+            return false;
+        }
+    }
+
+    /// <summary>Where the owner's request stands; only <see cref="OwnerTargetState.Held"/> means the host accepted it.</summary>
+    internal OwnerTargetState TargetState => _owner?.State ?? OwnerTargetState.Closed;
+
+    /// <summary>Waits for the host's reply to a request or release; an overdue or protocol-violating reply kills the host.</summary>
+    internal OwnerTargetState WaitTarget(TimeSpan wait)
+    {
+        if (_owner is null) return OwnerTargetState.Closed;
+        OwnerTargetState state = _owner.WaitSettled(wait);
+        if (state == OwnerTargetState.Faulted) KillNow();
+        return state;
+    }
+
+    private bool Send(string line)
+    {
+        lock (_input) return SendLocked(line);
+    }
+
+    private bool SendLocked(string line)
+    {
+        if (_inputClosed || _process.HasExited) return false;
+        try
+        {
+            _process.StandardInput.WriteLine(line);
+            _process.StandardInput.Flush();
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
         }
     }
 
@@ -170,6 +206,7 @@ internal sealed class ObsHostProcess : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _owner?.Close("disposed");
         Kill();
         _scope.Dispose();
         _process.Dispose();
@@ -202,15 +239,36 @@ internal sealed class ObsHostProcess : IDisposable
         }
     }
 
+    /// <summary>Kills without waiting: safe from the output callback, where waiting for exit would block the drain.</summary>
+    private void KillNow()
+    {
+        try
+        {
+            if (!_process.HasExited) _process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // Never started or already reaped.
+        }
+    }
+
     private void OnLine(string? line)
     {
-        if (line is null) return;
+        if (line is null)
+        {
+            _owner?.Close("exit");
+            return;
+        }
         if (line.Length > MaxLineLength) line = line[..MaxLineLength];
         lock (_lines)
         {
             if (_lines.Count < MaxLines) _lines.Add(line);
         }
-        if (line.StartsWith(Prefix + "waiting", StringComparison.Ordinal)) _waiting.TrySetResult();
+        if (_owner is not null && line.StartsWith(Prefix + "target-", StringComparison.Ordinal))
+        {
+            if (!_owner.OnReply(line[Prefix.Length..])) KillNow(); // A protocol violation ends the host.
+        }
+        else if (line.StartsWith(Prefix + "waiting", StringComparison.Ordinal)) _waiting.TrySetResult();
         else if (line.StartsWith(Prefix + "ready", StringComparison.Ordinal)) _ready.TrySetResult();
     }
 }
