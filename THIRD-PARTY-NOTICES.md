@@ -17,3 +17,7 @@ QuickClip Personal is licensed under GPL-3.0 (see `LICENSE`). Components below k
 The model files are not part of this repository or of any package yet. They are accepted only with
 the exact sizes and SHA-256 hashes pinned in `SpeechModels.cs`. Any build that distributes them must
 also include the full Apache-2.0 and MIT license texts.
+
+`tests/QuickClip.Tests/VoiceFixtureTests.cs` is adapted from Kairos 1.1.2's voice tests (GPL-2.0-or-later,
+used under GPL-3.0). Its opt-in fixtures, Kairos's synthetic Windows text-to-speech WAVs, are not in this
+repository; they are read from a local folder and accepted only with the sizes and SHA-256 hashes pinned there.
