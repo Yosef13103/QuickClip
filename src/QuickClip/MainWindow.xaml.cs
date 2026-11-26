@@ -225,12 +225,14 @@ public partial class MainWindow : Window
         await ShowPageAsync(sender == EditorNav ? EditorPage : sender == SettingsNav ? SettingsPage : Gallery);
     }
 
-    private bool _renderOffscreenForEditor() =>
+    private bool _renderOffscreenForEditor()
+    {
 #if DEBUG
-        !ShowActivated;
+        return !ShowActivated;
 #else
-        false;
+        return false;
 #endif
+    }
 
     private async Task<bool> ShowPageAsync(UIElement page)
     {

@@ -166,13 +166,13 @@ internal sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>Runs a command synchronously. Keep these short; the UI thread waits for mpv's core.</summary>
-    public bool Command(params string[] args) => RunCommand(args, async: false);
+    public bool Command(params string[] args) => RunCommand(args, runAsync: false);
 
     /// <summary>Like <see cref="Command"/>, but an expected failure isn't logged.</summary>
-    public bool TryCommand(params string[] args) => RunCommand(args, async: false, logFailure: false);
+    public bool TryCommand(params string[] args) => RunCommand(args, runAsync: false, logFailure: false);
 
     /// <summary>Queues a command without waiting for it to finish.</summary>
-    public bool CommandAsync(params string[] args) => RunCommand(args, async: true);
+    public bool CommandAsync(params string[] args) => RunCommand(args, runAsync: true);
 
     // Ownership transfers even if the native command is rejected.
     internal long LoadPlayback(string input, IDisposable? sources, CancellationToken token = default)
@@ -182,7 +182,7 @@ internal sealed class MpvPlayer : IDisposable
             try
             {
                 token.ThrowIfCancellationRequested();
-                if (_disposing || !RunCommand(["loadfile", input, "replace"], async: false, replyUserdata: 0,
+                if (_disposing || !RunCommand(["loadfile", input, "replace"], runAsync: false, replyUserdata: 0,
                     returnPlaylistEntry: true, out long entry)) return 0;
                 if (entry == 0)
                 {
@@ -210,7 +210,7 @@ internal sealed class MpvPlayer : IDisposable
             // stop removes queued entries but doesn't wait for the demuxer.
             // The reply follows any earlier StartFile events. Entries that
             // actually started retain their reads until EndFile.
-            RunCommand(["ignore"], async: true, replyUserdata: (ulong)entry);
+            RunCommand(["ignore"], runAsync: true, replyUserdata: (ulong)entry);
         }
     }
 
@@ -226,10 +226,10 @@ internal sealed class MpvPlayer : IDisposable
         if (_sourceReads.Remove(entry, out var sources)) sources.Dispose();
     }
 
-    private bool RunCommand(string[] args, bool async, bool logFailure = true, ulong replyUserdata = 0) =>
-        RunCommand(args, async, replyUserdata, returnPlaylistEntry: false, out _, logFailure);
+    private bool RunCommand(string[] args, bool runAsync, bool logFailure = true, ulong replyUserdata = 0) =>
+        RunCommand(args, runAsync, replyUserdata, returnPlaylistEntry: false, out _, logFailure);
 
-    private bool RunCommand(string[] args, bool async, ulong replyUserdata, bool returnPlaylistEntry,
+    private bool RunCommand(string[] args, bool runAsync, ulong replyUserdata, bool returnPlaylistEntry,
         out long entry, bool logFailure = true)
     {
         entry = 0;
@@ -249,7 +249,7 @@ internal sealed class MpvPlayer : IDisposable
                     finally { mpv_free_node_contents(ref result); }
                 }
             }
-            else r = async ? mpv_command_async(_ctx, replyUserdata, ptrs) : mpv_command(_ctx, ptrs);
+            else r = runAsync ? mpv_command_async(_ctx, replyUserdata, ptrs) : mpv_command(_ctx, ptrs);
             if (r < 0 && logFailure) Log.Event(DiagnosticCategory.Editor, "mpv command failed", DiagnosticSeverity.Error, r);
             return r >= 0;
         }
