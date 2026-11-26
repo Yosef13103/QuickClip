@@ -28,8 +28,8 @@
   <ItemGroup>
     <Resource Include="Assets\QuickClip.ico" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
-    <!-- Offline voice clipping (MIT). Models are not bundled; they are pinned in Recording/Voice/SpeechModels.cs. -->
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.30.0" />
+    <!-- Offline voice clipping (MIT). Models are not bundled by default; see "Voice models" below. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.30.0" GeneratePathProperty="true" />
     <EmbeddedResource Include="Assets\clip-saved.wav" LogicalName="QuickClip.clip-saved.wav" />
     <EmbeddedResource Include="Assets\clip-saved.gif" LogicalName="QuickClip.clip-saved.gif" Condition="'$(QuickClipProfile)' == 'Personal' And Exists('Assets\clip-saved.gif')" />
     <EmbeddedResource Include="Updates\PersonalInstall.ps1" LogicalName="QuickClip.PersonalInstall.ps1" />
@@ -66,5 +66,50 @@
     <None Include="$(DepsDir)libmpv-2.dll" Link="libmpv-2.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(DepsDir)libmpv-2.dll')" />
     <None Include="$(DepsDir)ffmpeg\**\*" Link="ffmpeg\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- License notices. The ONNX Runtime binaries always ship, so their MIT license and third-party notices do too. -->
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(MSBuildThisFileDirectory)..\..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime)\LICENSE" Link="licenses\ONNX-Runtime-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" Condition="'$(PkgMicrosoft_ML_OnnxRuntime)' != ''" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime)\ThirdPartyNotices.txt" Link="licenses\ONNX-Runtime-ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" Condition="'$(PkgMicrosoft_ML_OnnxRuntime)' != ''" />
+  </ItemGroup>
+  <Target Name="RequireOnnxRuntimeNotices" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(PkgMicrosoft_ML_OnnxRuntime)' == '' Or !Exists('$(PkgMicrosoft_ML_OnnxRuntime)\LICENSE') Or !Exists('$(PkgMicrosoft_ML_OnnxRuntime)\ThirdPartyNotices.txt')"
+           Text="ONNX Runtime LICENSE/ThirdPartyNotices.txt not found in the restored package; restore before building." />
+  </Target>
+
+  <!-- Voice models. Off by default: nothing is bundled and nothing is downloaded. A local build may include the three
+       pinned models from an existing local folder with -p:QuickClipVoiceModelsDir=<folder>; each file must match
+       its SHA-256 pin (the same pins as Recording/Voice/SpeechModels.cs; a test keeps them equal) or the build fails.
+       They are copied to models\voice\ with the Apache-2.0 and Silero MIT texts. Publishing them is refused: the
+       redistribution license of openWakeWord's mel/embedding models is unresolved (see THIRD-PARTY-NOTICES.md). -->
+  <ItemGroup>
+    <QuickClipVoiceModelPin Include="melspectrogram.onnx" Sha256="BA2B0E0F8B7B875369A2C89CB13360FF53BAC436F2895CCED9F479FA65EB176F" />
+    <QuickClipVoiceModelPin Include="embedding_model.onnx" Sha256="70D164290C1D095D1D4EE149BC5E00543250A7316B59F31D056CFF7BD3075C1F" />
+    <QuickClipVoiceModelPin Include="silero_vad.onnx" Sha256="A35EBF52FD3CE5F1469B2A36158DBA761BC47B973EA3382B3186CA15B1F5AF28" />
+  </ItemGroup>
+  <Target Name="IncludeVoiceModels" BeforeTargets="BeforeBuild" Condition="'$(QuickClipVoiceModelsDir)' != ''">
+    <PropertyGroup>
+      <_VoiceModelsDir>$([MSBuild]::EnsureTrailingSlash('$(QuickClipVoiceModelsDir)'))</_VoiceModelsDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_VoiceModel Include="@(QuickClipVoiceModelPin->'$(_VoiceModelsDir)%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_VoiceModel.FullPath)')" Text="Voice model missing: %(_VoiceModel.FullPath)" />
+    <GetFileHash Files="@(_VoiceModel)" Algorithm="SHA256" HashEncoding="hex">
+      <Output TaskParameter="Items" ItemName="_VoiceModelHashed" />
+    </GetFileHash>
+    <Error Condition="'%(_VoiceModelHashed.FileHash)' != '%(_VoiceModelHashed.Sha256)'"
+           Text="Voice model does not match its SHA-256 pin: %(_VoiceModelHashed.Filename)%(_VoiceModelHashed.Extension) (%(_VoiceModelHashed.FileHash))" />
+    <ItemGroup>
+      <None Include="@(_VoiceModelHashed)" Link="models\voice\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(MSBuildThisFileDirectory)..\..\licenses\Apache-2.0.txt" Link="licenses\Apache-2.0.txt" CopyToOutputDirectory="PreserveNewest" />
+      <None Include="$(MSBuildThisFileDirectory)..\..\licenses\Silero-VAD-LICENSE.txt" Link="licenses\Silero-VAD-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+  <Target Name="RefuseVoiceModelsInPublish" BeforeTargets="PrepareForPublish" Condition="'$(QuickClipVoiceModelsDir)' != ''">
+    <Error Text="Voice models are not cleared for redistribution (openWakeWord mel/embedding license unresolved). Publish without QuickClipVoiceModelsDir." />
+  </Target>
 
 </Project>

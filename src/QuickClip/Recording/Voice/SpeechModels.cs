@@ -4,8 +4,9 @@
 // of the path); ONNX Runtime is first touched only after verification; Kairos's
 // detector-only mode (captions) and its default models directory are not carried over.
 //
-// Models: openWakeWord v0.5.1 melspectrogram.onnx and embedding_model.onnx (Apache-2.0)
-// and Silero VAD silero_vad.onnx as packaged there (MIT). See THIRD-PARTY-NOTICES.md.
+// Models: openWakeWord v0.5.1 melspectrogram.onnx and embedding_model.onnx (Apache-2.0 per Kairos;
+// redistribution license unresolved upstream) and Silero VAD silero_vad.onnx as packaged there (MIT).
+// See THIRD-PARTY-NOTICES.md; the pins below are repeated in QuickClip.csproj for the build-time check.
 
 using System.Security.Cryptography;
 using Microsoft.ML.OnnxRuntime;
