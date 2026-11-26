@@ -48,6 +48,29 @@ public sealed class GameCatalogIndexTests
     }
 
     [Fact]
+    public void Deeper_verified_folder_claim_wins_but_other_claim_exclusions_still_veto()
+    {
+        const string path = @"C:\Fixture\Outer\Inner\Game.exe";
+        var shallow = new CatalogEntry("folder:outer", "Outer", CatalogSource.Folder,
+            [@"C:\Fixture\Outer"], [path], new(Classification: AppClassification.Game));
+        var deep = shallow with { Id = "folder:inner", InstallDirectories = [@"C:\Fixture\Outer\Inner"] };
+
+        foreach (var claims in new[] { new[] { shallow, deep }, new[] { deep, shallow } })
+        {
+            var match = BuildIndex(claims).Match(path, true);
+            Assert.Equal(CatalogMatchKind.Game, match.Kind);
+            Assert.Equal(deep.Id, match.Entry!.Id);
+        }
+
+        Assert.Equal(CatalogMatchKind.Ambiguous,
+            BuildIndex(deep, deep with { Id = "folder:tie" }).Match(path, true).Kind);
+        var excluded = shallow with { Rules = shallow.Rules with { Inclusion = CatalogInclusion.Exclude } };
+        var denied = BuildIndex(deep, excluded).Match(path, true);
+        Assert.Equal(CatalogMatchKind.Ignored, denied.Kind);
+        Assert.Equal(excluded.Id, denied.Entry!.Id);
+    }
+
+    [Fact]
     public void Explicit_manual_non_game_selection_overrides_only_the_exact_path()
     {
         const string path = @"C:\Fixture\DiscordCanary\Update.exe";
