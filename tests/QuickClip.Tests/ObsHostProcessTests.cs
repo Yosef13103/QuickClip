@@ -202,6 +202,107 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    // A stock module is asked for explicitly; the runtime's libobs pins are still checked first, and only the one
+    // module name the gate knows is accepted at all.
+    [Theory]
+    [InlineData("win-capture", 3, "failed payload-missing obs.dll")]
+    [InlineData("obs-browser", 2, "failed arguments")]
+    [InlineData("WIN-CAPTURE", 2, "failed arguments")]
+    public void Host_checks_a_requested_stock_module_only_after_the_libobs_payload(string module, int exitCode, string expected)
+    {
+        Assert.True(File.Exists(HostPath), "QuickClip.ObsHost.exe is not in the test output.");
+        string root = NewDirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "runtime", "bin", "64bit"));
+            var (host, outcome) = ObsHostProcess.Start(HostPath, Path.Combine(root, "runtime"), Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30),
+                stockModule: module);
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.Exited, outcome);
+                Assert.Equal(exitCode, host.ExitCode);
+                Assert.Contains(ObsHostProcess.Prefix + expected, host.Lines);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // The real pinned runtime with win-capture requested: its files verify, its module ABI resolves, and the gate
+    // refuses it before obs_startup because no machine-wide initialization effect is approved. Nothing is opened,
+    // initialized or written, and libobs is never started.
+    [OptInFact("QUICKCLIP_TEST_OBS_HOST")]
+    public void Host_refuses_stock_win_capture_before_libobs_starts_and_changes_nothing()
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        string scratch = Path.Combine(root, "scratch");
+        try
+        {
+            string before = Snapshot(runtime);
+            var (host, outcome) = ObsHostProcess.Start(HostPath, runtime, scratch, TimeSpan.FromSeconds(30), stockModule: "win-capture");
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.Exited, outcome);
+                Assert.Equal(13, host.ExitCode);
+                string refused = Assert.Single(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "module-refused win-capture abi=ok ", StringComparison.Ordinal));
+                foreach (string effect in ObsStockModuleGate.WinCaptureInitEffects) Assert.Contains("effect:" + effect, refused);
+                Assert.Contains(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "ready", StringComparison.Ordinal)
+                    || line.StartsWith(ObsHostProcess.Prefix + "stopped", StringComparison.Ordinal)
+                    || line.StartsWith(ObsHostProcess.Prefix + "module-loaded", StringComparison.Ordinal));
+            }
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            Assert.Equal(before, Snapshot(runtime));
+            output.WriteLine("registry/AppData/ProgramData/payload snapshot: unchanged; scratch: empty");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // A generated fixture with the verified libobs payload and the win-capture files; one module file is altered.
+    [OptInTheory("QUICKCLIP_TEST_OBS_HOST")]
+    [InlineData("dll", "failed payload-mismatch module/obs-plugins/64bit/win-capture.dll")]
+    [InlineData("hook", "failed payload-mismatch module/data/obs-plugins/win-capture/graphics-hook64.dll")]
+    [InlineData("missing", "failed payload-missing module/data/obs-plugins/win-capture/compatibility.json")]
+    public void Host_refuses_an_altered_stock_module_before_it_can_be_told_to_load(string change, string expected)
+    {
+        string runtime = Runtime();
+        string root = NewDirectory();
+        try
+        {
+            string fixture = Path.Combine(root, "runtime");
+            string bin = Directory.CreateDirectory(Path.Combine(fixture, "bin", "64bit")).FullName;
+            foreach (string name in PinnedLibraries) File.Copy(Path.Combine(runtime, "bin", "64bit", name), Path.Combine(bin, name));
+            string data = Directory.CreateDirectory(Path.Combine(fixture, "data", "libobs")).FullName;
+            foreach (string file in Directory.EnumerateFiles(Path.Combine(runtime, "data", "libobs"))) File.Copy(file, Path.Combine(data, Path.GetFileName(file)));
+            string plugins = Directory.CreateDirectory(Path.Combine(fixture, "obs-plugins", "64bit")).FullName;
+            File.Copy(Path.Combine(runtime, "obs-plugins", "64bit", "win-capture.dll"), Path.Combine(plugins, "win-capture.dll"));
+            string moduleData = Directory.CreateDirectory(Path.Combine(fixture, "data", "obs-plugins", "win-capture", "locale")).FullName;
+            moduleData = Path.GetDirectoryName(moduleData)!;
+            foreach (string file in Directory.EnumerateFiles(Path.Combine(runtime, "data", "obs-plugins", "win-capture"))) File.Copy(file, Path.Combine(moduleData, Path.GetFileName(file)));
+            File.Copy(Path.Combine(runtime, "data", "obs-plugins", "win-capture", "locale", "en-US.ini"), Path.Combine(moduleData, "locale", "en-US.ini"));
+            switch (change)
+            {
+                case "dll": File.AppendAllText(Path.Combine(plugins, "win-capture.dll"), "generated change"); break;
+                case "hook": File.AppendAllText(Path.Combine(moduleData, "graphics-hook64.dll"), "generated change"); break;
+                default: File.Delete(Path.Combine(moduleData, "compatibility.json")); break;
+            }
+
+            var (host, outcome) = ObsHostProcess.Start(HostPath, fixture, Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30), stockModule: "win-capture");
+            using (host)
+            {
+                Log(host);
+                Assert.Equal(ObsHostOutcome.Exited, outcome);
+                Assert.Equal(3, host.ExitCode);
+                Assert.Contains(ObsHostProcess.Prefix + expected, host.Lines);
+                Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     private static readonly string[] PinnedLibraries =
     [
         "obs.dll", "libobs-d3d11.dll", "w32-pthreads.dll", "zlib.dll", "avcodec-62.dll", "avformat-62.dll", "avutil-60.dll",

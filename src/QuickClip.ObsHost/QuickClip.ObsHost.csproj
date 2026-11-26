@@ -15,6 +15,7 @@
   <!-- The same exact-target admission the owner applies, re-applied in the host process. -->
   <ItemGroup>
     <Compile Include="..\QuickClip\Recording\Obs\ObsGameTarget.cs" Link="ObsGameTarget.cs" />
+    <Compile Include="..\QuickClip\Recording\Obs\ObsStockModuleGate.cs" Link="ObsStockModuleGate.cs" />
   </ItemGroup>
 
 </Project>

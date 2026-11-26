@@ -42,9 +42,10 @@ internal sealed class ObsHostProcess : IDisposable
     /// <summary>
     /// Starts the host and waits until it reports libobs ready, it exits, or <paramref name="deadline"/> passes
     /// (the host is then killed). <paramref name="scratch"/> must not exist yet; it becomes the host's working directory.
+    /// <paramref name="stockModule"/> asks for one stock module (see <see cref="ObsStockModuleGate"/>); null loads none.
     /// </summary>
     internal static (ObsHostProcess Host, ObsHostOutcome Outcome) Start(string hostPath, string runtime, string scratch, TimeSpan deadline,
-        bool targetControl = false)
+        bool targetControl = false, string? stockModule = null)
     {
         if (!Path.IsPathFullyQualified(hostPath) || !Path.IsPathFullyQualified(runtime) || !Path.IsPathFullyQualified(scratch))
             throw new ArgumentException("The libobs host, runtime and scratch paths must be absolute.");
@@ -70,6 +71,12 @@ internal sealed class ObsHostProcess : IDisposable
         info.ArgumentList.Add(((int)Math.Clamp(deadline.TotalMilliseconds, 1, 600_000)).ToString());
         info.ArgumentList.Add("--target-control");
         info.ArgumentList.Add(targetControl ? "on" : "off");
+        // Opt-in only; the host verifies the module's pins and refuses it unless ObsStockModuleGate permits it.
+        if (stockModule is not null)
+        {
+            info.ArgumentList.Add("--stock-module");
+            info.ArgumentList.Add(stockModule);
+        }
 
         var scope = new ExportProcessScope();
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };

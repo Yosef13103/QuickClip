@@ -11,8 +11,13 @@ namespace QuickClip.ObsHost;
 // libobs-d3d11 raises during device creation is returned to normal.
 // The libobs signatures, structure layouts, constants and destroy-queue drain are adapted from
 // Kairos 1.1.2 (2df7237c) src/Kairos/Native/Obs.cs, Engine/ObsHost.cs and Engine/ObsLog.cs,
-// GPL-2.0-or-later, used here under GPL-3.0. Kairos's working-directory change, priority raises
-// and module loading are deliberately not carried over.
+// GPL-2.0-or-later, used here under GPL-3.0. Kairos's working-directory change and priority raises are
+// deliberately not carried over. Its module path layout and open/init/post-load sequence (ObsHost.ModulePaths,
+// ObsHost.LoadModule, ObsHost.Start; Native/Obs.cs obs_open_module, obs_init_module, obs_post_load_modules,
+// obs_log_loaded_modules, ObsConst.ModuleSuccess) are ported for one stock module, win-capture, requested only with
+// "--stock-module win-capture". Its pinned files are verified first, then ObsStockModuleGate refuses it unless every
+// machine-wide initialization effect is approved and no installed OBS owns the hook directory or Vulkan layer. No
+// effect is approved, so the host currently answers such a request with "module-refused" before libobs starts.
 //
 // Protocol: stdout lines start with "qc-obs-host: ". The host prints "waiting", loads nothing
 // until it reads "start", prints "ready" after video and audio reset, and shuts down on "stop"
@@ -26,7 +31,28 @@ internal static unsafe class Program
     private const string ExpectedVersion = "32.2.2";
     private const int Ok = 0, BadArguments = 2, PayloadMismatch = 3, LoadFailed = 4, WrongVersion = 5,
         StartupFailed = 6, AudioFailed = 7, VideoFailed = 8, ProtocolTimeout = 9, Unexpected = 10,
-        PriorityFailed = 11, SourceFailed = 12;
+        PriorityFailed = 11, SourceFailed = 12, ModuleRefused = 13;
+
+    // Machine-wide win-capture initialization effects the owner has approved for this host: none.
+    private static readonly string[] ApprovedInitEffects = [];
+
+    // The same archive's win-capture module and the data files its initialization and capture use by name
+    // (locale\en-US.ini for the host's locale). The other locales, PDBs and schemas are not read by a load.
+    private static readonly (string Name, string Sha256)[] PinnedWinCapture =
+    [
+        ("obs-plugins/64bit/win-capture.dll", "D251F79DAA9179F50A43C10FECB277ACAC3AEE7489A961BFDBB9C629E1A4DEE0"),
+        ("data/obs-plugins/win-capture/compatibility.json", "2D0B0D8005CAEF5E823FD9BAF9361DF473BA264B7BE38233E08C1312F9D39F12"),
+        ("data/obs-plugins/win-capture/package.json", "06E8EC3C8D75F07DE3D783AE3A585DAF7251AEA1C94506CD99BC4F3D389A1788"),
+        ("data/obs-plugins/win-capture/obs-vulkan64.json", "7B6B0813FB58B276847A8583EB5C3F94AEE7D7AD0AE3A1EF6133D5D8771F20F4"),
+        ("data/obs-plugins/win-capture/obs-vulkan32.json", "C16E0707AE66AD71E8A0720AEB6E6997A1017F19762333452AEF692115A9AB41"),
+        ("data/obs-plugins/win-capture/graphics-hook64.dll", "49C0DDEAC72B130D4F8AE90510219949022C1F992ADB48D81A4972F2CD6C2585"),
+        ("data/obs-plugins/win-capture/graphics-hook32.dll", "566B095DD1DE495A3F0233CB08D75AB3E7D7B184C80E2FC23F23F22CA8558632"),
+        ("data/obs-plugins/win-capture/inject-helper64.exe", "A785AE14B5DEBAE83404942D5EF7A51C83A53C603D6F5A23162D7F52FF96D9FF"),
+        ("data/obs-plugins/win-capture/inject-helper32.exe", "226DA6B414470D17A4B4D368BB55916AB3922B1AE10BB2325EA627F63B1AEA71"),
+        ("data/obs-plugins/win-capture/get-graphics-offsets64.exe", "79ED6D2A983CC93A7AD6B96EB9D0FAE21871988A2823CCE11D4060ACE35753FB"),
+        ("data/obs-plugins/win-capture/get-graphics-offsets32.exe", "4627F12B8295B1EBAFD9909DFD0EAA46583E68E8976C8FEF76E64122FD2149B6"),
+        ("data/obs-plugins/win-capture/locale/en-US.ini", "A4ADF55F3115083E9EADE4C9C41E95E31F3512C1EE6BE050CF955770E35B38F6"),
+    ];
 
     // Official OBS-Studio-32.2.2-Windows-x64.zip, bin\64bit: obs.dll, its complete non-system import closure, and
     // libobs-winrt.dll, which the libobs graphics thread loads by name (its own imports are obs.dll and System32).
@@ -90,7 +116,7 @@ internal static unsafe class Program
 
     private static int Run(string[] args)
     {
-        if (!TryParse(args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl))
+        if (!TryParse(args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl, out string? stockModule))
         {
             Emit("failed arguments");
             return BadArguments;
@@ -137,6 +163,12 @@ internal static unsafe class Program
                 Emit("failed payload-missing data");
                 return PayloadMismatch;
             }
+            // Only a requested module is verified (and locked); a module-free host never touches its files.
+            if (stockModule is not null && VerifyPins(runtime, "module/", PinnedWinCapture, locks) is string moduleFailure)
+            {
+                Emit(moduleFailure);
+                return PayloadMismatch;
+            }
 
             Emit("waiting pid=" + Environment.ProcessId);
             var command = Task.Run(Console.In.ReadLine);
@@ -145,7 +177,7 @@ internal static unsafe class Program
                 Emit("failed no-start");
                 return ProtocolTimeout;
             }
-            return Host(bin, data, scratch, targetControl);
+            return Host(runtime, bin, data, scratch, targetControl, stockModule);
         }
         finally
         {
@@ -153,7 +185,7 @@ internal static unsafe class Program
         }
     }
 
-    private static int Host(string bin, string data, string scratch, bool targetControl)
+    private static int Host(string runtime, string bin, string data, string scratch, bool targetControl, string? stockModule)
     {
         IntPtr self = GetCurrentProcess();
         int gpuBefore = GpuPriority(self);
@@ -186,6 +218,27 @@ internal static unsafe class Program
         {
             Emit("failed version " + (version.Length <= 32 ? version : "?"));
             return WrongVersion;
+        }
+
+        // A requested module is decided before libobs starts: a refusal leaves nothing initialized.
+        ModuleApi modules = default;
+        if (stockModule is not null)
+        {
+            try { modules = new ModuleApi(obs); }
+            catch (EntryPointNotFoundException)
+            {
+                Emit("failed module-exports");
+                return LoadFailed;
+            }
+            StockModuleEnvironment environment = ProbeStockModuleEnvironment();
+            IReadOnlyList<string> refusals = ObsStockModuleGate.Refusals(stockModule, environment, ApprovedInitEffects);
+            if (refusals.Count > 0)
+            {
+                Emit($"module-refused {stockModule} abi=ok hook-directory={environment.HookDirectoryPresent} " +
+                     $"vulkan-layer={environment.VulkanLayerRegistered} installed-obs={environment.InstalledObsPresent} " +
+                     "reasons=" + string.Join(',', refusals));
+                return ModuleRefused;
+            }
         }
 
         string moduleConfig = scratch.Replace('\\', '/') + "/plugin_config/";
@@ -247,6 +300,10 @@ internal static unsafe class Program
                     Emit("failed module-origin " + foreign);
                     result = LoadFailed;
                 }
+                else if (stockModule is not null && !LoadStockModule(modules, runtime, stockModule))
+                {
+                    result = LoadFailed;
+                }
                 else
                 {
                     Emit($"ready gpu-priority={gpuBefore}->{raised}->{afterReset} scene-frames={frames} " +
@@ -270,11 +327,13 @@ internal static unsafe class Program
         return result;
     }
 
-    private static bool TryParse(string[] args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl)
+    private static bool TryParse(string[] args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl,
+        out string? stockModule)
     {
         runtime = scratch = "";
         startTimeoutMs = 10_000;
         targetControl = false;
+        stockModule = null;
         for (int i = 0; i + 1 < args.Length; i += 2)
         {
             switch (args[i])
@@ -283,6 +342,7 @@ internal static unsafe class Program
                 case "--scratch": scratch = args[i + 1]; break;
                 case "--start-timeout-ms" when int.TryParse(args[i + 1], out int ms) && ms is > 0 and <= 600_000: startTimeoutMs = ms; break;
                 case "--target-control" when args[i + 1] is "on" or "off": targetControl = args[i + 1] == "on"; break;
+                case "--stock-module" when args[i + 1] == ObsStockModuleGate.WinCapture: stockModule = args[i + 1]; break;
                 default: return false;
             }
         }
@@ -468,6 +528,91 @@ internal static unsafe class Program
     {
         public uint SamplesPerSec;
         public int Speakers;
+    }
+
+    /// <summary>
+    /// Ported from Kairos ObsHost.ModulePaths and ObsHost.LoadModule (and the post-load/log-loaded tail of
+    /// ObsHost.Start), GPL-2.0-or-later: opens and initializes one stock module from the pinned runtime's
+    /// obs-plugins\64bit and data\obs-plugins\&lt;name&gt;\, then finishes loading. Kairos records a failed module and
+    /// carries on; here any failure ends the host. Reached only when <see cref="ObsStockModuleGate"/> raised nothing.
+    /// </summary>
+    private static bool LoadStockModule(in ModuleApi modules, string runtime, string name)
+    {
+        string binary = Path.Combine(runtime, "obs-plugins", "64bit", name + ".dll");
+        string moduleData = Path.Combine(runtime, "data", "obs-plugins", name) + Path.DirectorySeparatorChar;
+        IntPtr module = IntPtr.Zero;
+        IntPtr path = Marshal.StringToCoTaskMemUTF8(binary), dataPath = Marshal.StringToCoTaskMemUTF8(moduleData);
+        int opened;
+        try { opened = modules.Open(&module, path, dataPath); }
+        finally
+        {
+            Marshal.FreeCoTaskMem(path);
+            Marshal.FreeCoTaskMem(dataPath);
+        }
+        if (opened != ModuleSuccess || module == IntPtr.Zero)
+        {
+            Emit($"failed module-open {name} {opened}");
+            return false;
+        }
+        if (!modules.Init(module))
+        {
+            Emit($"failed module-init {name}");
+            return false;
+        }
+        modules.PostLoad();
+        modules.LogLoaded();
+        Emit($"module-loaded {name}");
+        return true;
+    }
+
+    /// <summary>Read-only: what an installed OBS already owns that win-capture's initialization would replace or shadow.</summary>
+    private static StockModuleEnvironment ProbeStockModuleEnvironment()
+    {
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        bool hook = programData.Length > 0 && Directory.Exists(Path.Combine(programData, "obs-studio-hook"));
+        bool layer = HasObsVulkanLayer(Microsoft.Win32.Registry.LocalMachine) || HasObsVulkanLayer(Microsoft.Win32.Registry.CurrentUser);
+        bool installed;
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"Software\OBS Studio", writable: false);
+            installed = key is not null;
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            installed = true; // Unreadable is treated as present.
+        }
+        installed |= programFiles.Length > 0 && Directory.Exists(Path.Combine(programFiles, "obs-studio"));
+        return new StockModuleEnvironment(hook, layer, installed);
+    }
+
+    private static bool HasObsVulkanLayer(Microsoft.Win32.RegistryKey hive)
+    {
+        try
+        {
+            using var key = hive.OpenSubKey(@"Software\Khronos\Vulkan\ImplicitLayers", writable: false);
+            return key?.GetValueNames().Any(n => n.Contains("obs-vulkan", StringComparison.OrdinalIgnoreCase)) == true;
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return true; // Unreadable is treated as present.
+        }
+    }
+
+    private const int ModuleSuccess = 0;
+
+    // The module ABI Kairos Native/Obs.cs declares for libobs 32.2.2, resolved from the same obs.dll handle.
+    private readonly struct ModuleApi(IntPtr module)
+    {
+        private readonly delegate* unmanaged[Cdecl]<IntPtr*, IntPtr, IntPtr, int> _open = (delegate* unmanaged[Cdecl]<IntPtr*, IntPtr, IntPtr, int>)NativeLibrary.GetExport(module, "obs_open_module");
+        private readonly delegate* unmanaged[Cdecl]<IntPtr, byte> _init = (delegate* unmanaged[Cdecl]<IntPtr, byte>)NativeLibrary.GetExport(module, "obs_init_module");
+        private readonly delegate* unmanaged[Cdecl]<void> _postLoad = (delegate* unmanaged[Cdecl]<void>)NativeLibrary.GetExport(module, "obs_post_load_modules");
+        private readonly delegate* unmanaged[Cdecl]<void> _logLoaded = (delegate* unmanaged[Cdecl]<void>)NativeLibrary.GetExport(module, "obs_log_loaded_modules");
+
+        public int Open(IntPtr* result, IntPtr path, IntPtr dataPath) => _open(result, path, dataPath);
+        public bool Init(IntPtr handle) => _init(handle) != 0;
+        public void PostLoad() => _postLoad();
+        public void LogLoaded() => _logLoaded();
     }
 
     // Resolved from the explicitly loaded obs.dll handle, never by name search.
