@@ -54,12 +54,13 @@ public sealed class GalleryDayFeedTests : IDisposable
     }
 
     [Fact]
-    public void Orders_years_and_repeated_fall_back_hour_by_capture_instant()
+    public void Orders_years_and_repeated_fall_back_hour_by_creation_instant()
     {
         var zone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
-        var firstHour = Clip(1, new(2026, 11, 1, 5, 45, 0, TimeSpan.Zero), "Game");
-        var repeatedHour = Clip(2, new(2026, 11, 1, 6, 15, 0, TimeSpan.Zero), "Game");
-        var earlierYear = Clip(3, firstHour.Details.CapturedAt.AddYears(-1), "Game");
+        var firstSaved = new DateTimeOffset(2026, 11, 1, 5, 45, 0, TimeSpan.Zero);
+        var firstHour = Clip(1, First.AddYears(-2), "Game", firstSaved);
+        var repeatedHour = Clip(2, First.AddYears(-3), "Game", firstSaved.AddMinutes(30));
+        var earlierYear = Clip(3, First.AddYears(-1), "Game", firstSaved.AddYears(-1));
 
         var days = GalleryDayFeed.Build([firstHour, earlierYear, repeatedHour], 4, zone)
             .OfType<GalleryDayHeader>().ToArray();
@@ -153,9 +154,10 @@ public sealed class GalleryDayFeedTests : IDisposable
         for (int pass = 0; pass < 2; pass++)
         {
             var days = GalleryDayFeed.GroupDays(input, TimeZoneInfo.Utc, favoritesFirst: false);
-            Assert.Equal([new DateTime(2026, 11, 25), new DateTime(2026, 11, 24)], days.Select(day => day.Day));
-            Assert.Equal(expected, days[0].Clips.Select(clip => Path.GetFileName(clip.Path)));
-            Assert.Equal("late.mkv", Path.GetFileName(Assert.Single(days[1].Clips).Path));
+            // The cross-midnight replay belongs to its creation day, not the first retained frame's day.
+            var day = Assert.Single(days);
+            Assert.Equal(new DateTime(2026, 11, 25), day.Day);
+            Assert.Equal(expected.Append("late.mkv"), day.Clips.Select(clip => Path.GetFileName(clip.Path)));
             Assert.Equal(expected.Append("late.mkv"),
                 input.Order(GalleryDayFeed.NewestSaved).Select(clip => Path.GetFileName(clip.Path)));
             input = input.Reverse().ToArray();
@@ -180,6 +182,71 @@ public sealed class GalleryDayFeedTests : IDisposable
         var day = Assert.Single(GalleryDayFeed.GroupDays(input, TimeZoneInfo.Utc, favoritesFirst: false));
         Assert.Equal([newest, later, older], day.Clips);
         Assert.All(input, clip => Assert.Equal(First, clip.Details.CapturedAt));
+    }
+
+    [Fact]
+    public void Cross_day_exports_group_by_local_creation_day_and_keep_favorites_and_capture_metadata()
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("fixture+03", TimeSpan.FromHours(3), "fixture", "fixture");
+        // Local midnight is 21:00 UTC. All four files are created on the same UTC day.
+        var boundary = new DateTimeOffset(2026, 11, 11, 21, 0, 0, TimeSpan.Zero);
+        var exported = Named("Export.mp4", First.AddDays(-3), 8, boundary.AddMinutes(3));
+        var regular = Named("Regular.mp4", First, 20, boundary.AddMinutes(2));
+        var favorite = Named("Favorite.mp4", First.AddDays(-1), 10, boundary.AddMinutes(1));
+        var yesterday = Named("Yesterday.mp4", First.AddDays(-2), 10, boundary.AddMinutes(-1));
+        favorite.ApplyDetails(favorite.Details with { IsFavorite = true });
+        yesterday.ApplyDetails(yesterday.Details with { IsFavorite = true });
+        ClipItem[] input = [yesterday, regular, favorite, exported];
+        var captures = input.Select(clip => clip.Details.CapturedAt).ToArray();
+
+        var days = GalleryDayFeed.GroupDays(input, zone, favoritesFirst: false);
+        Assert.Equal([new DateTime(2026, 11, 12), new DateTime(2026, 11, 11)], days.Select(day => day.Day));
+        Assert.Equal([exported, regular, favorite], days[0].Clips);
+        Assert.Same(yesterday, Assert.Single(days[1].Clips));
+
+        days = GalleryDayFeed.GroupDays(input, zone, favoritesFirst: true);
+        Assert.Equal([favorite, exported, regular], days[0].Clips);
+        Assert.Same(yesterday, Assert.Single(days[1].Clips));
+        var filtered = new GalleryClipFilter("", "", true, true).Apply(input, ClipLibrary.AllClips);
+        var filteredDays = GalleryDayFeed.GroupDays(filtered, zone, favoritesFirst: true);
+        Assert.Equal(2, filteredDays.Length);
+        Assert.Same(favorite, Assert.Single(filteredDays[0].Clips));
+        Assert.Same(yesterday, Assert.Single(filteredDays[1].Clips));
+        Assert.Equal(captures, input.Select(clip => clip.Details.CapturedAt));
+    }
+
+    [Fact]
+    public void Equal_creation_times_use_numeric_collision_order_before_capture_jitter()
+    {
+        var saved = First.AddMinutes(5);
+        var alphaBase = Named("Alpha.mkv", First.AddMilliseconds(4), 5, saved);
+        var alphaTwo = Named("Alpha (2).mkv", First.AddMilliseconds(2), 10, saved);
+        var alphaFive = Named("Alpha (5).mkv", First.AddMilliseconds(1), 15, saved);
+        var alphaTen = Named("Alpha (10).mkv", First, 20, saved);
+        var betaBase = Named("Beta.mkv", First.AddMilliseconds(3), 8, saved);
+        var betaTwo = Named("Beta (2).mkv", First.AddMilliseconds(2), 9, saved);
+        var newer = Named("Alpha (3).mkv", First.AddSeconds(-1), 5, saved.AddSeconds(1));
+        var older = Named("Alpha (20).mkv", First.AddSeconds(1), 5, saved.AddSeconds(-1));
+
+        ClipItem[] expected = [newer, alphaTen, alphaFive, alphaTwo, alphaBase, betaTwo, betaBase, older];
+        Assert.All(expected.Skip(1).Take(6), clip => Assert.Equal(saved.UtcDateTime, clip.FileCreatedAt));
+        var random = new Random(17);
+        for (int pass = 0; pass < 12; pass++)
+        {
+            var shuffled = expected.OrderBy(_ => random.Next()).ToArray();
+            Assert.Equal(expected, shuffled.Order(GalleryDayFeed.NewestSaved));
+            Assert.Equal(expected, Assert.Single(GalleryDayFeed.GroupDays(shuffled, TimeZoneInfo.Utc, false)).Clips);
+        }
+
+        // A single global comparison must give consistent order even across families.
+        for (int i = 0; i < expected.Length; i++)
+        for (int j = i + 1; j < expected.Length; j++)
+        {
+            Assert.True(GalleryDayFeed.NewestSaved.Compare(expected[i], expected[j]) < 0);
+            Assert.True(GalleryDayFeed.NewestSaved.Compare(expected[j], expected[i]) > 0);
+        }
+        Assert.Equal(First.AddMilliseconds(4), alphaBase.Details.CapturedAt);
+        Assert.Equal(First, alphaTen.Details.CapturedAt);
     }
 
     private ClipItem Named(string name, DateTimeOffset captured, double? seconds, DateTimeOffset? created = null)

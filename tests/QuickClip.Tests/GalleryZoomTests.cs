@@ -260,6 +260,7 @@ public sealed class GalleryZoomTests
                         string path = Path.Combine(fixture.FullName, $"{i:D3}.mp4");
                         File.WriteAllBytes(path, [0]);
                         var time = at.AddDays(-i / 40).AddSeconds(-i % 40);
+                        File.SetCreationTimeUtc(path, time.UtcDateTime);
                         return new ClipItem(new(path), new(time, "Fixture"), new(1, time)) { ThumbnailWidth = 960 };
                     }).ToList();
                     typeof(GalleryView).GetField("_clips", Private)!.SetValue(gallery, clips);

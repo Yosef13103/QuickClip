@@ -42,20 +42,19 @@ internal static class GalleryDayFeed
         => BuildRows(GroupDays(clips, zone ?? TimeZoneInfo.Local, favoritesFirst), columns);
 
     internal static GalleryDayHeader[] GroupDays(IReadOnlyList<ClipItem> clips, TimeZoneInfo zone, bool favoritesFirst) =>
-        clips.GroupBy(clip => TimeZoneInfo.ConvertTime(clip.Details.CapturedAt, zone).Date)
+        clips.GroupBy(clip => TimeZoneInfo.ConvertTimeFromUtc(clip.FileCreatedAt, zone).Date)
             .OrderByDescending(group => group.Key)
             .Select(group => new GalleryDayHeader(group.Key, group.OrderByDescending(clip => favoritesFirst && clip.IsFavorite)
                 .ThenBy(clip => clip, NewestSaved).ToArray()))
             .ToArray();
 
-    // Use the same local file creation instant as the card's relative age.
-    // Capture time and duration describe the footage, not when an export or
-    // a replay file appeared. Days still group by the truthful capture date.
-    // Exact ties use capture time and then numeric collision ordinals.
+    // Group and order by the file creation instant used for relative age.
+    // Capture time and duration describe footage, not file creation.
+    // For exact creation ties, use a global family/path ordering and numeric
+    // suffixes within a family. This is deterministic, not proof of save order.
     internal static readonly IComparer<ClipItem> NewestSaved = Comparer<ClipItem>.Create((a, b) =>
     {
         int order = b.FileCreatedAt.CompareTo(a.FileCreatedAt);
-        if (order == 0) order = b.Details.CapturedAt.UtcTicks.CompareTo(a.Details.CapturedAt.UtcTicks);
         if (order != 0) return order;
         var (baseA, ordinalA) = Collision(a.Path);
         var (baseB, ordinalB) = Collision(b.Path);

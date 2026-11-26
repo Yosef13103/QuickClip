@@ -1,6 +1,6 @@
 # FT-16 / QC-008 gallery day feed
 
-The gallery groups visible clips by their local capture date, newest day first. Game, tag, search and favorite filters use the same grouping. Favorites-first applies within each day. A date header names up to two games and shows the remaining game count and number of visible clips. The day header, card rows and existing virtualizing panel share one flat feed.
+The gallery groups visible clips by their local file creation date, newest day first. Capture time remains footage metadata and does not determine the default feed grouping. Exact creation-time ties use deterministic collision-family and numeric suffix ordering, not a guarantee of publication chronology. Game, tag, search and favorite filters use the same grouping. Favorites-first applies within each day. A date header names up to two games and shows the remaining game count and number of visible clips. The day header, card rows and existing virtualizing panel share one flat feed.
 
 Each day's checkbox toggles that day's visible clips. A mixed checkbox selects the rest of the day. Multiple days and individual clips share the existing selection. Filters keep hidden selections and the toolbar reports them separately. Batch actions operate on visible selected clips. Clear selection clears both scopes. Multi-clip deletion always confirms the exact count. Inventory reconciliation removes deleted paths from selection and leaves failed deletions selected.
 
