@@ -73,6 +73,16 @@ public sealed class SettingsExperienceTests
         Assert.Equal(quality, saved.RecordQuality);
     }
 
+    [Theory]
+    [InlineData(320, 1)]
+    [InlineData(539, 1)]
+    [InlineData(540, 3)]
+    [InlineData(900, 3)]
+    public void Recording_presets_use_one_column_when_cards_would_be_too_narrow(double width, int columns)
+    {
+        Assert.Equal(columns, SettingsView.RecordingPresetColumns(width));
+    }
+
     [Fact]
     public void Completed_guide_does_not_reopen_and_invalid_step_is_bounded()
     {

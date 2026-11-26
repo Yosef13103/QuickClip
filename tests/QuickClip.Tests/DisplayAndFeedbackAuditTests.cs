@@ -284,6 +284,86 @@ public sealed class DisplayAndFeedbackAuditTests
         return Task.CompletedTask;
     });
 
+    [Fact]
+    public Task Basic_recording_reuses_controls_and_mode_and_guide_disclosure_do_not_change_settings() => OnDispatcher(() =>
+    {
+        if (!AppProfile.IsPersonal) return Task.CompletedTask;
+        var settings = AppSettings.Current;
+        var previous = (settings.BasicSettings, settings.GuidedSetupStep, settings.RecordEncoder,
+            settings.RecordResolution, settings.RecordFps, settings.RecordQuality, settings.NvencPreset);
+        try
+        {
+            settings.BasicSettings = true;
+            settings.GuidedSetupStep = 4;
+            settings.RecordEncoder = "hevc_nvenc";
+            settings.RecordResolution = 1080;
+            settings.RecordFps = 60;
+            settings.RecordQuality = RecordingQuality.High;
+            settings.NvencPreset = CaptureEngine.NvencSpeed.FastestP2;
+            var view = new SettingsView();
+            typeof(SettingsView).GetField("_encoders", InstancePrivate)!.SetValue(view,
+                new HashSet<string> { "hevc_nvenc" });
+            Call(view, "UpdateSettingsExperience");
+
+            Assert.Equal("Selected: Balanced", view.SetupPresetStatus.Text);
+            Assert.Contains("1080p", view.BalancedPresetDetail.Text);
+            Assert.Contains("60 FPS target", view.PerformancePresetDetail.Text);
+            Assert.Contains("Selected", System.Windows.Automation.AutomationProperties.GetName(view.PresetBalancedButton));
+            Assert.Equal(Visibility.Collapsed, view.RecordingDetailsPanel.Visibility);
+            Assert.Equal(Visibility.Visible, view.CapturePermissionCard.Visibility);
+            Assert.Equal(Visibility.Visible, view.RecordingCheck.Visibility);
+            Assert.Equal(Visibility.Visible, view.ResourceSummary.Visibility);
+            Assert.True(view.BufferSlider.Focusable);
+            Assert.True(view.BasicRecordingDetailsButton.Focusable);
+            Assert.True(view.RecordingDetailsPanel.IsAncestorOf(view.QualityCombo));
+            Assert.False(view.RecordingDetailsPanel.IsAncestorOf(view.BufferSlider));
+            Assert.False(view.RecordingDetailsPanel.IsAncestorOf(view.ResourceSummary));
+            var quality = view.QualityCombo;
+            string before = settings.ToJson();
+
+            view.BasicRecordingDetailsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(Visibility.Visible, view.RecordingDetailsPanel.Visibility);
+            Assert.Equal(before, settings.ToJson());
+
+            settings.BasicSettings = false;
+            Call(view, "UpdateSettingsExperience");
+            Assert.Equal(Visibility.Collapsed, view.BasicRecordingDetailsButton.Visibility);
+            Assert.Equal(Visibility.Visible, view.RecordingDetailsPanel.Visibility);
+            Assert.Same(quality, view.QualityCombo);
+            settings.BasicSettings = true;
+            Call(view, "UpdateSettingsExperience");
+            Assert.Equal(before, settings.ToJson());
+
+            // Enter the real step-presentation path without writing settings or completing setup.
+            typeof(SettingsView).GetField("_guideActive", InstancePrivate)!.SetValue(view, true);
+            Call(view, "ShowGuideStep");
+            Assert.Equal("Step 5 of 9", view.GuideProgressLabel.Text);
+            Assert.Equal(Visibility.Visible, view.RecordingQualityControls.Visibility);
+            Assert.Equal(Visibility.Collapsed, view.CapturePermissionCard.Visibility);
+            Assert.Equal(Visibility.Collapsed, view.RecordingCheck.Visibility);
+            view.BasicRecordingDetailsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(before, settings.ToJson());
+
+            settings.GuidedSetupStep = 6;
+            Call(view, "ShowGuideStep");
+            Assert.Equal("Step 7 of 9", view.GuideProgressLabel.Text);
+            Assert.Equal(Visibility.Collapsed, view.RecordingQualityControls.Visibility);
+            Assert.Equal(Visibility.Visible, view.CapturePermissionCard.Visibility);
+            Assert.Equal(Visibility.Collapsed, view.RecordingCheck.Visibility);
+            Call(view, "ExitGuide");
+            settings.GuidedSetupStep = 4;
+            Assert.Equal(before, settings.ToJson());
+            Assert.False(((DispatcherTimer)typeof(SettingsView).GetField("_restartTimer", InstancePrivate)!
+                .GetValue(view)!).IsEnabled);
+        }
+        finally
+        {
+            (settings.BasicSettings, settings.GuidedSetupStep, settings.RecordEncoder,
+                settings.RecordResolution, settings.RecordFps, settings.RecordQuality, settings.NvencPreset) = previous;
+        }
+        return Task.CompletedTask;
+    });
+
     private static void SetFixtureDisplays(AppSettings settings)
     {
         settings.RecordingEnabled = false;
