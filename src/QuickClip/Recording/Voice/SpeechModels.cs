@@ -31,7 +31,8 @@ public sealed record ModelPin(string File, long Bytes, string Sha256);
 public sealed class SpeechModels : IDisposable
 {
     public const int SampleRate = 16000;
-    const int MelWindow = 76, MelStep = 8, MelBands = 32, EmbeddingSize = 96;
+    const int MelWindow = 76, MelStep = 8, MelBands = 32;
+    internal const int EmbeddingSize = 96;
 
     /// <summary>Kairos 1.1.2's bundled copies, unchanged from openWakeWord v0.5.1.</summary>
     public static readonly IReadOnlyList<ModelPin> Pins =
