@@ -991,7 +991,7 @@ internal sealed partial class Recorder
                     : null,
             };
             string path = AppProfile.IsPersonal
-                ? StandardReplayPublication.Publish(receipt, dir, stem, MayPublish, _gate, ReplaySegmentCatalog.Current)
+                ? StandardReplayPublication.Publish(receipt, dir, stem, MayPublish, _gate, ReplaySegmentCatalog.Current, trackNew: true)
                 : ClipNaming.Publish(stagingPath, dir, stem, extension, MayPublish, _gate);
             complete = true;
             receipt = receipt with { Path = path };

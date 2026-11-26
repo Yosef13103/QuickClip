@@ -70,7 +70,7 @@ internal static class MediaRemux
                             !double.IsFinite(result.Duration) || result.Duration <= 0 ||
                             Math.Abs(original.Duration - result.Duration) > 0.2)
                             throw new ExportException("Remux validation failed: media streams or duration changed.");
-                    }, ct);
+                    }, ct, trackNew: true);
             }));
     }
 }

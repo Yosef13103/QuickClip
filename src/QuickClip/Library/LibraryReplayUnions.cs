@@ -226,6 +226,11 @@ internal sealed partial class LibraryIndex
                     """, ("$id", id), ("$previous", predecessor),
                     ("$shift", (previous.Manifest.FirstUs - manifest.FirstUs) * 10));
             }
+            // The result is a new publication even if its footage is old.
+            // Retire consumed originals and the predecessor in the same commit.
+            AddNewPublication(db, tx, result.Stamp);
+            foreach (var clip in selection.Clips) RetireNewPublication(db, tx, clip.Media.Stamp);
+            if (previous != null) RetireNewPublication(db, tx, previous.Media.Stamp);
             // Fence scans that began before the catalog-only publication.
             Execute(db, tx, "UPDATE roots SET scan_revision=scan_revision+1 WHERE id=$id;", ("$id", rootId));
             beforeCommit?.Invoke();
@@ -263,6 +268,15 @@ internal sealed partial class LibraryIndex
                 UPDATE replay_unions SET active=0 WHERE clip_id=$id;
                 UPDATE replay_unions SET active=1 WHERE clip_id=$previous;
                 """, ("$id", id), ("$previous", predecessor));
+            // Undo restores visibility, not NEW status.
+            Execute(db, tx, """
+                UPDATE new_clip_publications SET state=2 WHERE state IN (0,1)
+                    AND EXISTS(SELECT 1 FROM replay_unions u WHERE u.clip_id=$id
+                        AND u.result_identity=new_clip_publications.file_id
+                        AND u.result_created=new_clip_publications.created_ticks
+                        AND u.result_modified=new_clip_publications.modified_ticks
+                        AND u.result_bytes=new_clip_publications.bytes);
+                """, ("$id", id));
             cancellation.ThrowIfCancellationRequested();
             tx.Commit();
             return true;

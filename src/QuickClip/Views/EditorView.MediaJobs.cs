@@ -180,7 +180,7 @@ public partial class EditorView
         long expected = plan.SizeCeilingBytes ?? plan.Media.Size;
         MediaProcessing.CheckFreeSpace(Path.GetDirectoryName(destination)!, expected);
         return await MediaProcessing.PublishAsync(destination, plan.Container.Extension, details,
-            staging => EncodeExportAsync(plan with { OutputPath = staging }, expected, fallback, job, ct), ct);
+            staging => EncodeExportAsync(plan with { OutputPath = staging }, expected, fallback, job, ct), ct, trackNew: true);
     }
 
     private static async Task EncodeExportAsync(ExportRequest plan, long ceiling, string? fallback, MediaJobContext job, CancellationToken ct)

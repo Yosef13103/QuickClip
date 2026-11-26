@@ -21,15 +21,18 @@ internal static class MediaProcessing
     }
 
     internal static async Task<string> PublishAsync(string destination, string extension, ClipDetails? details,
-        Func<string, Task> produce, CancellationToken ct)
+        Func<string, Task> produce, CancellationToken ct, bool trackNew = false)
     {
         SharedReplaySourceProtection.RequireMutable(destination);
         using var staging = MediaStaging.Reserve(Path.GetDirectoryName(destination)!, extension);
         await produce(staging.Path);
         ct.ThrowIfCancellationRequested();
         SharedReplaySourceProtection.RequireMutable(destination);
+        var newStamp = trackNew ? PersonalLibrary.CaptureNewPublicationStamp(staging.Path) : null;
+        ct.ThrowIfCancellationRequested();
         File.Move(staging.Path, destination);
         if (details != null) ClipDetailsStore.TryWrite(destination, details);
+        if (trackNew) PersonalLibrary.TryRecordPublished(destination, newStamp);
         return destination;
     }
 

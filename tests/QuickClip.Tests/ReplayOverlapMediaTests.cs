@@ -66,6 +66,8 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var settings = new AppSettings { ClipsFolder = root };
         var rootId = await index.RegisterRootAsync(root);
         await index.ReconcileAsync(rootId);
+        foreach (var occupant in occupants) index.RecordNewPublication(occupant);
+        Assert.Equal(3, (await index.ReadPendingNewAsync(DateTimeOffset.UtcNow)).Length);
         var captured = DateTimeOffset.UnixEpoch.AddSeconds(2);
         ClipDetailsStore.Write(b, new(captured, "Fixture")
         {
@@ -84,10 +86,14 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.Equal(originals, group.Clips.Select(clip => clip.Media.Path));
         using (MediaOwnership.Current.TryReserveVisibility([occupants[0]]))
             await Assert.ThrowsAsync<LibraryConflictException>(() => service.CombineAsync(group, settings, 60, default));
+        Assert.Equal(3, (await index.ReadPendingNewAsync(DateTimeOffset.UtcNow)).Length);
         var id = await service.CombineAsync(group, settings, 60, default);
         var combined = (await index.ReadGalleryAsync(rootId, null)).Single(row => row.Details.IndexId == id);
         Assert.EndsWith(".mp4", combined.Path);
         Assert.True(combined.IsCombined);
+        var combinedPublication = Assert.Single(await index.ReadPendingNewAsync(DateTimeOffset.UtcNow));
+        Assert.Equal(MediaSource.Capture(combined.Path).Stamp, combinedPublication.Stamp);
+        Assert.Null(combinedPublication.PresentedAt);
         Assert.True(Assert.Single(PersonalLibrary.MaterializeIndexedClips([combined], default, null, null, null)).IsCombined);
         Assert.Equal(DateTimeOffset.UnixEpoch, combined.Details.CapturedAt);
         Assert.Equal(3, Assert.Single(combined.Details.Bookmarks).Seconds);
@@ -101,6 +107,9 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         var otherId = await service.CombineAsync(otherGroup, settings, 60, default);
         Assert.False(await index.UndoReplayUnionAsync(settings, default, Guid.NewGuid()));
         Assert.True(await index.UndoReplayUnionAsync(settings, default, id));
+        var pendingAfterUndo = Assert.Single(await index.ReadPendingNewAsync(DateTimeOffset.UtcNow));
+        Assert.NotEqual(combinedPublication.Stamp, pendingAfterUndo.Stamp);
+        Assert.DoesNotContain(occupants, source => source.Stamp == pendingAfterUndo.Stamp);
         var remaining = await index.ReadGalleryAsync(rootId, null);
         Assert.Contains(remaining, row => row.Details.IndexId == otherId && row.IsCombined);
         Assert.All(originals, path => Assert.Contains(remaining, row => row.Path == path));
@@ -108,6 +117,7 @@ public sealed class ReplayOverlapMediaTests(MediaFixture media)
         Assert.True(await index.UndoReplayUnionAsync(settings, default, otherId));
         await index.ReconcileAsync(rootId);
         var restored = await index.ReadGalleryAsync(rootId, null);
+        Assert.Empty(await index.ReadPendingNewAsync(DateTimeOffset.UtcNow));
         Assert.All(originals, path => Assert.Contains(restored, row => row.Path == path));
         Assert.All(restored, row => Assert.False(row.IsCombined));
         File.Delete(SharedReplayStore.ProofPath(b));

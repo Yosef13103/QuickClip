@@ -7,7 +7,7 @@ namespace QuickClip.Recording;
 internal static class StandardReplayPublication
 {
     internal static string Publish(ReplaySaveReceipt staged, string directory, string stem,
-        Func<bool> authorized, object gate, ReplaySegmentCatalog catalog)
+        Func<bool> authorized, object gate, ReplaySegmentCatalog catalog, bool trackNew = false)
     {
         string stagedProof = SharedReplayStore.ProofPath(staged.Path);
         MediaSource? proof = null;
@@ -26,7 +26,9 @@ internal static class StandardReplayPublication
 
             using (var file = new FileStream(staged.Path, FileMode.Open, FileAccess.Write, FileShare.None))
                 file.Flush(flushToDisk: true);
+            var newStamp = trackNew ? PersonalLibrary.CaptureNewPublicationStamp(staged.Path) : null;
             string path = ClipNaming.Publish(staged.Path, directory, stem, ".mkv", authorized, gate);
+            if (trackNew) PersonalLibrary.TryRecordPublished(path, newStamp);
             if (proof is not { Stamp: { Identity: not null, Bytes: > 40 and <= 64_001_000 } } ||
                 mediaStamp is not { Identity: not null })
                 return path;

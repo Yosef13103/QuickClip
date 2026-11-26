@@ -19,6 +19,37 @@ internal sealed class PersonalLibrary : IClipAnnotationActions, ILibraryInventor
 
     private readonly SemaphoreSlim _scanGate = new(1);
     private readonly Lazy<LibraryIndex> _index = new(LibraryIndex.ForCurrentProfile);
+
+    // Publication tracking is independent of optional media indexing. This
+    // opens only the profile-local database; it never reconciles media roots.
+    internal LibraryIndex NewPublications => _index.Value;
+
+    internal static FileStamp? CaptureNewPublicationStamp(string staged)
+    {
+        if (!AppProfile.IsPersonal) return null;
+        try { return Media.MediaSource.Capture(staged).Stamp; }
+        catch (Exception ex) when (LibraryFiles.IsAccessError(ex) || ex is Media.ExportException)
+        {
+            Log.Failure(DiagnosticCategory.Library, "Could not identify a new clip before publication", ex);
+            return null;
+        }
+    }
+
+    internal static void TryRecordPublished(string path, FileStamp? staged)
+    {
+        if (!AppProfile.IsPersonal || staged is not { Identity: not null } expected) return;
+        try
+        {
+            if (!LibraryFiles.EligibleFile(path) || !WithinConfiguredRoot(path)) return;
+            Current.NewPublications.RecordNewPublicationIfMatches(path, expected);
+        }
+        catch (Exception ex)
+        {
+            // The media is already published. A badge failure must not report
+            // a failed clip save or remove the completed output.
+            Log.Failure(DiagnosticCategory.Library, "Could not record new clip publication", ex);
+        }
+    }
     internal Recording.ReplayOverlapService ReplayOverlaps => new(_index.Value, Recording.ReplaySegmentCatalog.Current);
     internal Task<bool> UndoReplayUnionAsync(Guid resultId, CancellationToken token) => _index.Value.UndoReplayUnionAsync(AppSettings.Current, token, resultId);
 
