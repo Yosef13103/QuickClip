@@ -1,6 +1,6 @@
 namespace QuickClip.Media;
 
-/// <summary>One byte policy and verified execution path for capped shares and exports.</summary>
+/// <summary>Separate share and Editor byte policies with a common verified execution path.</summary>
 internal static class TargetSizeExport
 {
     public const int BytesPerMB = 1_000_000;
@@ -10,12 +10,16 @@ internal static class TargetSizeExport
     internal static bool IsValidLimit(double value) =>
         double.IsFinite(value) && value >= 1d / BytesPerMB && value <= MaximumMB;
 
-    internal static long Ceiling(ExportRequest request, double limitMB)
+    internal static long RequestedCeiling(double limitMB)
     {
         if (!IsValidLimit(limitMB))
             throw new ExportException("Enter a positive size up to 4000 MB.");
-        return Math.Min((long)Math.Floor(limitMB * BytesPerMB), SourceBudget(request));
+        return (long)Math.Floor(limitMB * BytesPerMB);
     }
+
+    // Sharing retains its non-inflation policy; Editor caps are independent of estimates.
+    internal static long Ceiling(ExportRequest request, double limitMB) =>
+        Math.Min(RequestedCeiling(limitMB), SourceBudget(request));
 
     internal static bool IsUsefulLimit(ExportRequest request, double limitMB) =>
         IsValidLimit(limitMB) && limitMB * BytesPerMB < SourceBudget(request);
@@ -28,7 +32,7 @@ internal static class TargetSizeExport
             throw new ExportException("The selection has no measurable video size or duration.");
 
         // Without packet-level accounting, use a proportional estimate for a selection.
-        // The estimate is also a hard upper bound on the bytes we will publish.
+        // Sharing deliberately uses this estimate as a non-inflation ceiling.
         double fraction = Math.Min(1, request.Duration / source.Duration);
         if (request.Crop is { } crop && source.Video is { Width: > 0, Height: > 0 } v)
         {
@@ -40,8 +44,10 @@ internal static class TargetSizeExport
         return (long)Math.Floor(source.Size * fraction);
     }
 
-    internal static ExportRequest Plan(ExportRequest request, double limitMB, bool adaptive)
+    private static void ValidateSizeRequest(ExportRequest request)
     {
+        if (!double.IsFinite(request.Duration) || request.Duration <= 0.01)
+            throw new ExportException("The selection is empty.");
         if (request.Media.Video is not { } video || !request.Container.HasVideo || request.Container.IsGif ||
             request.Container.VideoFamilies.Length == 0 || request.Container.Key == "other" ||
             request.Container.AudioEncoder is "flac" or "alac" ||
@@ -49,9 +55,71 @@ internal static class TargetSizeExport
             throw new ExportException("Size limits require a supported video format with compressed audio.");
         if (request.Fps > 0 && (video.Fps <= 0 || request.Fps > video.Fps + 0.01))
             throw new ExportException("Choose Original or a lower frame rate for a size-limited export.");
+    }
+
+    internal static ExportRequest Plan(ExportRequest request, double limitMB, bool adaptive)
+    {
+        ValidateSizeRequest(request);
         long ceiling = Ceiling(request, limitMB);
         return Adapt(request with { Quality = "size", AdaptiveSize = adaptive, SizeCeilingBytes = ceiling,
             TargetSizeMB = ceiling / (double)BytesPerMB });
+    }
+
+    // Preserve the resolved copy/quality request first. Only measured overshoot
+    // triggers rate-controlled encoding, and adaptive resizing remains opt-in.
+    internal static ExportRequest PlanEditor(ExportRequest request, double limitMB, bool adaptive)
+    {
+        ValidateSizeRequest(request);
+        long ceiling = RequestedCeiling(limitMB);
+        return request with { Quality = request.Quality == "size" ? "original" : request.Quality,
+            AdaptiveSize = adaptive, SizeCeilingBytes = ceiling, TargetSizeMB = ceiling / (double)BytesPerMB };
+    }
+
+    // Advisory average only: selected audio layout and the resolved video plan.
+    // CRF/quality presets, unknown copy bitrate and unusual containers have no
+    // reliable predicted size; never make these estimates an eligibility gate.
+    internal static long? EstimateEditorBytes(ExportRequest plan)
+    {
+        if (!double.IsFinite(plan.Duration) || plan.Duration <= 0 ||
+            plan.Media.Video is not { Width: > 0, Height: > 0 } video ||
+            !plan.Container.HasVideo || plan.Container.IsGif ||
+            plan.Container.AudioEncoder is "flac" or "alac" ||
+            plan.Container.AudioEncoder?.StartsWith("pcm_", StringComparison.Ordinal) == true)
+            return null;
+
+        double videoBps;
+        if (plan.VideoMode == VideoMode.Copy)
+        {
+            if (video.BitRate > 0) videoBps = video.BitRate;
+            else
+            {
+                if (plan.Media.Size <= 0 || !double.IsFinite(plan.Media.Duration) || plan.Media.Duration <= 0)
+                    return null;
+                videoBps = plan.Media.Size * 8d / plan.Media.Duration -
+                    plan.Media.Audio.Sum(a => a.BitRate > 0 ? a.BitRate : 192_000L);
+                if (videoBps <= 0) return null;
+            }
+        }
+        else
+        {
+            if (plan.Quality != "original" || VideoEncoders.Find(plan.EncoderId) is not { } encoder ||
+                !plan.Container.VideoFamilies.Contains(encoder.Family))
+                return null;
+            double w = plan.Crop?.W ?? video.Width, h = plan.Crop?.H ?? video.Height;
+            double shortSide = Math.Min(w, h);
+            if (shortSide <= 0) return null;
+            if (plan.MaxShortSide > 0 && shortSide > plan.MaxShortSide)
+            {
+                double scale = plan.MaxShortSide / shortSide;
+                w *= scale;
+                h *= scale;
+            }
+            double fps = video.Fps > 0 ? video.Fps : 30;
+            if (plan.Fps > 0) fps = Math.Min(fps, plan.Fps);
+            videoBps = ExportBuilder.OriginalVideoKbps(encoder, video, w * h * fps) * 1000d;
+        }
+        double bytes = (videoBps + ExportBuilder.EstimateAudioBitsPerSecond(plan)) * plan.Duration / 8;
+        return double.IsFinite(bytes) && bytes > 0 && bytes < long.MaxValue ? (long)Math.Ceiling(bytes) : null;
     }
 
     private static ExportRequest Adapt(ExportRequest plan)
@@ -114,9 +182,12 @@ internal static class TargetSizeExport
                 plan = Adapt(plan with
                 {
                     VideoMode = VideoMode.Encode,
-                    TargetSizeMB = plan.VideoMode == VideoMode.Copy
-                        ? plan.TargetSizeMB
-                        : plan.TargetSizeMB * (ceiling / (double)bytes) * 0.95,
+                    Quality = "size",
+                    TargetSizeMB = plan.Quality != "size"
+                        ? ceiling / (double)BytesPerMB
+                        : plan.VideoMode == VideoMode.Copy
+                            ? plan.TargetSizeMB
+                            : plan.TargetSizeMB * (ceiling / (double)bytes) * 0.95,
                 });
             }
             throw new ExportException($"The export did not fit under {ceiling / (double)BytesPerMB:0.######} MB. Increase the cap or shorten the selection.");
@@ -140,7 +211,7 @@ internal static class TargetSizeExport
             output.Audio.Count != expectedTracks ||
             (output.Video != null) != (sourceVideo != null && (plan.Container.HasVideo || plan.Container.IsGif)))
             throw new ExportException("The staged output did not match the selected duration or streams.");
-        if (plan.Quality == "size" && output.Video is { } v && sourceVideo is { } source &&
+        if ((plan.SizeCeilingBytes.HasValue || plan.Quality == "size") && output.Video is { } v && sourceVideo is { } source &&
             (v.Width > (plan.Crop?.W ?? source.Width) || v.Height > (plan.Crop?.H ?? source.Height) ||
              v.Fps > (plan.Fps > 0 ? plan.Fps : fps) + 0.5))
             throw new ExportException("The staged output exceeds the selected video dimensions or frame rate.");

@@ -376,6 +376,133 @@ public sealed class ExportTests(MediaFixture media)
         Assert.InRange(outInfo.Duration, 1.9, 3.1);
     }
 
+    private static ExportRequest EditorCapRequest(MediaInfo src, string output) => new()
+    {
+        Media = src, OutputPath = output, Container = Containers.Mp4,
+        Start = 0, End = src.Duration, Tracks = src.Audio.Select(a => Track(a, 1)).ToList(),
+        VideoMode = VideoMode.Copy, EncoderId = "libx264", Quality = "original",
+    };
+
+    [Theory]
+    [InlineData(0.000001)]
+    [InlineData(20)]
+    [InlineData(30)]
+    [InlineData(50)]
+    [InlineData(100)]
+    [InlineData(4000)]
+    public async Task Editor_caps_are_independent_of_source_estimates(double cap)
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var request = EditorCapRequest(clip, media.Out("editor-cap-plan.mp4"));
+        var plan = TargetSizeExport.PlanEditor(request, cap, adaptive: true);
+        Assert.Equal((long)Math.Floor(cap * 1_000_000), plan.SizeCeilingBytes);
+        Assert.Equal(VideoMode.Copy, plan.VideoMode);
+        Assert.Equal("original", plan.Quality);
+        Assert.Equal(0, plan.MaxShortSide);
+        Assert.True(plan.AdaptiveSize);
+        Assert.Equal(Math.Min(plan.SizeCeilingBytes!.Value, TargetSizeExport.SourceBudget(request)),
+            TargetSizeExport.Ceiling(request, cap));
+    }
+
+    [Fact]
+    public async Task Editor_estimate_uses_resolved_audio_and_geometry_and_does_not_predict_crf()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var request = EditorCapRequest(clip, media.Out("editor-estimate.mp4"));
+        var noAudio = request with { Tracks = [] };
+        long full = Assert.IsType<long>(TargetSizeExport.EstimateEditorBytes(request));
+        long silent = Assert.IsType<long>(TargetSizeExport.EstimateEditorBytes(noAudio));
+        Assert.True(full > silent);
+        var encoded = request with { VideoMode = VideoMode.Encode };
+        var cropped = encoded with { Crop = (0, 0, 320, 180), MaxShortSide = 180, Fps = 15 };
+        Assert.True(TargetSizeExport.EstimateEditorBytes(cropped) < TargetSizeExport.EstimateEditorBytes(encoded));
+        Assert.Null(TargetSizeExport.EstimateEditorBytes(encoded with { Quality = "high" }));
+        Assert.Equal(30_000_000L, TargetSizeExport.PlanEditor(encoded with { Quality = "high" }, 30, false).SizeCeilingBytes);
+        Assert.Equal("high", TargetSizeExport.PlanEditor(encoded with { Quality = "high" }, 30, false).Quality);
+    }
+
+    [Fact]
+    public async Task Editor_large_cap_keeps_video_copy_and_selected_audio()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var request = EditorCapRequest(clip, media.Out("editor-cap-copy.mp4"));
+        var plan = TargetSizeExport.PlanEditor(request, 100, false);
+        int attempts = 0;
+        long bytes = await TargetSizeExport.RunAsync(plan, plan.SizeCeilingBytes!.Value, null,
+            new ProgressCallback<(int Attempt, double Progress)>(p => attempts = Math.Max(attempts, p.Attempt)),
+            null, CancellationToken.None);
+        Assert.Equal(1, attempts);
+        Assert.True(bytes <= plan.SizeCeilingBytes.Value);
+        var output = await MediaInfo.ProbeAsync(plan.OutputPath);
+        Assert.Equal(clip.Audio.Count, output.Audio.Count);
+        Assert.Equal(clip.Video!.Codec, output.Video!.Codec);
+        Assert.Contains("copy", ExportBuilder.BuildArgs(plan));
+    }
+
+    [Fact]
+    public async Task Editor_explicit_quality_is_used_when_it_fits_and_equal_estimate_is_allowed()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var request = EditorCapRequest(clip, media.Out("editor-cap-quality.mp4")) with
+        {
+            VideoMode = VideoMode.Encode, Quality = "high",
+        };
+        double equal = TargetSizeExport.SourceBudget(request) / 1_000_000d;
+        Assert.Equal(TargetSizeExport.RequestedCeiling(equal),
+            TargetSizeExport.PlanEditor(request, equal, false).SizeCeilingBytes);
+        var plan = TargetSizeExport.PlanEditor(request, 100, false);
+        Assert.Equal(ExportBuilder.BuildArgs(request), ExportBuilder.BuildArgs(plan));
+        int attempts = 0;
+        long bytes = await TargetSizeExport.RunAsync(plan, plan.SizeCeilingBytes!.Value, null,
+            new ProgressCallback<(int Attempt, double Progress)>(p => attempts = Math.Max(attempts, p.Attempt)),
+            null, CancellationToken.None);
+        Assert.Equal(1, attempts);
+        Assert.InRange(bytes, 1, plan.SizeCeilingBytes.Value);
+    }
+
+    [Fact]
+    public async Task Editor_cancelled_cap_never_publishes_output()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var plan = TargetSizeExport.PlanEditor(EditorCapRequest(clip, media.Out("editor-cap-cancelled.mp4")), 100, false);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => TargetSizeExport.RunAsync(plan,
+            plan.SizeCeilingBytes!.Value, null, new ProgressCallback<(int Attempt, double Progress)>(_ => { }),
+            null, cancelled.Token));
+        Assert.False(File.Exists(plan.OutputPath));
+    }
+
+    [Fact]
+    public async Task Editor_measured_overshoot_retries_and_enforces_requested_bytes()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var request = EditorCapRequest(clip, media.Out("editor-cap-retry.mp4"));
+        var plan = TargetSizeExport.PlanEditor(request, clip.Size * 0.6 / 1_000_000d, false);
+        int attempts = 0;
+        long bytes = await TargetSizeExport.RunAsync(plan, plan.SizeCeilingBytes!.Value, null,
+            new ProgressCallback<(int Attempt, double Progress)>(p => attempts = Math.Max(attempts, p.Attempt)),
+            null, CancellationToken.None);
+        Assert.InRange(attempts, 2, 3);
+        Assert.InRange(bytes, 1, plan.SizeCeilingBytes.Value);
+        var output = await MediaInfo.ProbeAsync(plan.OutputPath);
+        Assert.Equal(clip.Audio.Count, output.Audio.Count);
+        Assert.Equal(clip.Duration, output.Duration, 1);
+        Assert.Equal((clip.Video!.Width, clip.Video.Height), (output.Video!.Width, output.Video.Height));
+        await MediaFixture.Run(["-xerror", "-i", plan.OutputPath, "-f", "null", "-"]);
+    }
+
+    [Fact]
+    public async Task Editor_impossible_cap_does_not_leave_staged_output()
+    {
+        var clip = await MediaInfo.ProbeAsync(media.TwoTracks);
+        var plan = TargetSizeExport.PlanEditor(EditorCapRequest(clip, media.Out("editor-cap-impossible.mp4")),
+            0.000001, false);
+        await Assert.ThrowsAsync<ExportException>(() => TargetSizeExport.RunAsync(plan, plan.SizeCeilingBytes!.Value,
+            null, new ProgressCallback<(int Attempt, double Progress)>(_ => { }), null, CancellationToken.None));
+        Assert.False(File.Exists(plan.OutputPath));
+    }
+
     public static TheoryData<string> Encoders => [.. VideoEncoders.All.Where(e => e.Export).Select(e => e.Id)];
 
     /// <summary>Runs every encoder this machine supports (GPU ones only if the hardware is present).</summary>

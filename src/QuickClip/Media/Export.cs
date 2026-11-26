@@ -286,14 +286,19 @@ internal static class ExportBuilder
     /// </summary>
     private static void AddOriginalBitrate(List<string> outArgs, VideoEncoder enc, VideoStreamInfo v, double outPixelRate)
     {
-        double srcPixelRate = (double)v.Width * v.Height * (v.Fps > 0 ? v.Fps : 30);
-        double bps = v.BitRate > 0 ? v.BitRate : srcPixelRate * 0.1; // unknown: a high-quality H.264 rate
-        // Fewer pixels need fewer bits, though not in proportion: each one carries more of the detail.
-        bps *= Math.Pow(Math.Min(1, outPixelRate / srcPixelRate), 0.8) * Efficiency(v.Codec) / Efficiency(enc.Family);
-        long kbps = Math.Clamp((long)(bps / 1000), 500, 500_000);
+        long kbps = OriginalVideoKbps(enc, v, outPixelRate);
         outArgs.AddRange(["-b:v", $"{kbps}k"]);
         if (enc.Id != "libsvtav1") // SVT-AV1 rejects a VBV cap in VBR mode
             outArgs.AddRange(["-maxrate", $"{kbps * 3 / 2}k", "-bufsize", $"{kbps * 2}k"]);
+    }
+
+    internal static long OriginalVideoKbps(VideoEncoder enc, VideoStreamInfo v, double outPixelRate)
+    {
+        double srcPixelRate = (double)v.Width * v.Height * (v.Fps > 0 ? v.Fps : 30);
+        double bps = v.BitRate > 0 ? v.BitRate : srcPixelRate * 0.1;
+        // Fewer pixels need fewer bits, though not in proportion.
+        bps *= Math.Pow(Math.Min(1, outPixelRate / srcPixelRate), 0.8) * Efficiency(v.Codec) / Efficiency(enc.Family);
+        return Math.Clamp((long)(bps / 1000), 500, 500_000);
     }
 
     /// <summary>Bits a codec needs for the same picture, relative to H.264.</summary>

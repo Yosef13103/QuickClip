@@ -36,9 +36,7 @@ public partial class EditorView
     {
         if (OwnerWindow is not { Content: Panel } owner) return overwrite ? null : ExportLimit.Existing;
         ExportRequest current = CreateDraft("", container);
-        long? sourceBudget = null;
-        try { sourceBudget = TargetSizeExport.SourceBudget(current); }
-        catch (ExportException) { } // Original remains available for non-measurable media.
+
         var panel = new StackPanel();
         panel.Children.Add(new TextBlock { Text = "File size", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
         var presets = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3 };
@@ -50,8 +48,6 @@ public partial class EditorView
         AutomationProperties.SetName(custom, "Custom size in MB");
         foreach (double? size in new double?[] { null, 10, 30, 50, 100, 0 })
         {
-            if (size is > 0 && (sourceBudget is not long budget || size.Value * TargetSizeExport.BytesPerMB >= budget))
-                continue;
             var button = new RadioButton { GroupName = group, Content = size == null ? "Original" : size == 0 ? "Custom" : $"{size} MB",
                 Margin = new Thickness(0, 0, 4, 5), Padding = new Thickness(7, 10, 7, 10),
                 HorizontalContentAlignment = HorizontalAlignment.Center };
@@ -83,8 +79,9 @@ public partial class EditorView
         custom.TextChanged += (_, _) => { choices[^1].Button.IsChecked = true; Refresh(); };
         adaptive.Checked += (_, _) => Refresh();
         adaptive.Unchecked += (_, _) => Refresh();
-        choices[current.Quality == "size" && sourceBudget is long budgetBytes &&
-            current.TargetSizeMB * TargetSizeExport.BytesPerMB < budgetBytes ? choices.Count - 1 : 0].Button.IsChecked = true;
+        int initial = current.Quality == "size" && TargetSizeExport.IsValidLimit(current.TargetSizeMB)
+            ? choices.FindIndex(x => x.MB == current.TargetSizeMB) : 0;
+        choices[initial < 0 ? choices.Count - 1 : initial].Button.IsChecked = true;
         Refresh();
         return ModalDialog.Run(owner, overwrite ? "Save over original" : "Export clip", panel,
             overwrite ? "Save" : "Export", "Cancel", initialFocus: choices.First(x => x.Button.IsChecked == true).Button,
@@ -104,11 +101,6 @@ public partial class EditorView
                     summary.Text = "Enter a size between 0 and 4000 MB (greater than zero).";
                     return null;
                 }
-                if (sourceBudget is not long budget || size * TargetSizeExport.BytesPerMB >= budget)
-                {
-                    summary.Text = "This limit would not reduce the estimated source size. Choose Original or enter a smaller limit.";
-                    return null;
-                }
                 value = size;
             }
             var limit = new ExportLimit(value, capped && adaptive.IsChecked == true, false);
@@ -116,17 +108,14 @@ public partial class EditorView
             {
                 var plan = BuildExportPlan("", container, limit, overwrite);
                 _ = ExportBuilder.BuildArgs(plan);
-                double estimate = plan.Media.Size * Math.Min(1, plan.Duration / plan.Media.Duration) / TargetSizeExport.BytesPerMB;
-                if (plan.Crop is { } crop && plan.Media.Video is { Width: > 0, Height: > 0 } video)
-                {
-                    double ratio = Math.Clamp(crop.W * (double)crop.H / (video.Width * (double)video.Height), 0, 1);
-                    double audio = Math.Clamp(plan.Media.Audio.Sum(a => a.BitRate > 0 ? a.BitRate : 160_000L) * plan.Media.Duration / (8d * plan.Media.Size), 0, 1);
-                    estimate *= audio + (1 - audio) * ratio;
-                }
-                summary.Text = capped ? $"Up to {plan.TargetSizeMB:0.##} MB" :
-                    $"About {estimate:0.##} MB of source footage. No size cap; video is copied when possible, otherwise re-encoded at approximately the source quality.";
-                if (capped && plan.TargetSizeMB < estimate * .35)
-                    warning.Text = "Large size reduction — video quality may be noticeably lower.";
+                long? estimate = TargetSizeExport.EstimateEditorBytes(plan);
+                string estimateText = estimate is long bytes
+                    ? $" Estimated output at current settings: about {bytes / (double)TargetSizeExport.BytesPerMB:0.##} MB (actual size varies)."
+                    : " Actual output size depends on the footage and selected encoding settings.";
+                summary.Text = capped ? $"Up to {plan.TargetSizeMB:0.######} MB. Keep current quality when it fits; compress if needed." + estimateText
+                    : (current.Quality == "size" ? "No size cap; use original quality and copy video when possible." : "No size cap; use the selected editor quality and copy video when possible.") + estimateText;
+                if (capped && estimate is long expected && plan.SizeCeilingBytes is long ceiling && ceiling < expected * .35)
+                    warning.Text = "Large size reduction - video quality may be noticeably lower.";
                 if (overwrite) summary.Text += " · replaces this clip";
                 return limit;
             }
@@ -138,20 +127,15 @@ public partial class EditorView
     {
         var raw = CreateDraft(output, container);
         double? limit = selection.MB ?? (selection.UseEditorQuality && raw.Quality == "size" ? raw.TargetSizeMB : null);
-        var request = BuildRequest(output, container, limit.HasValue || raw.Quality == "size" ? "original" : null);
-        if (limit is { } cap)
-        {
-            if (TargetSizeExport.Ceiling(request, cap) < request.Media.Size * request.Duration / request.Media.Duration)
-                request = request with { VideoMode = VideoMode.Encode, EncoderId = raw.EncoderId.Length == 0 ? SameCodecEncoder(container) : raw.EncoderId,
-                    Start = raw.Start };
-            if (request.EncoderId.Length == 0) request = request with { EncoderId = SameCodecEncoder(container) };
-        }
+        var request = BuildRequest(output, container, raw.Quality == "size" ? "original" : null);
+        if (limit.HasValue && request.EncoderId.Length == 0)
+            request = request with { EncoderId = SameCodecEncoder(container) };
         request = request with
         {
             MergeAudio = !overwrite && request.Tracks.Count > 1,
             HybridAudio = overwrite && container.HasVideo && !container.SingleAudioTrack,
         };
-        return limit is { } max ? TargetSizeExport.Plan(request, max, selection.Adaptive) : request;
+        return limit is { } max ? TargetSizeExport.PlanEditor(request, max, selection.Adaptive) : request;
     }
 
     private async Task QueueExportAsync(string destination, ExportRequest plan, ClipDetails details, bool wait)
@@ -201,7 +185,7 @@ public partial class EditorView
 
     private static async Task EncodeExportAsync(ExportRequest plan, long ceiling, string? fallback, MediaJobContext job, CancellationToken ct)
     {
-        if (plan.Quality == "size")
+        if (plan.SizeCeilingBytes.HasValue || plan.Quality == "size")
         {
             await TargetSizeExport.RunAsync(plan, ceiling, fallback,
                 new ProgressCallback<(int Attempt, double Progress)>(p => job.Progress(p.Attempt, p.Progress)),
