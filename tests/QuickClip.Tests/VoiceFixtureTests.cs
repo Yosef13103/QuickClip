@@ -34,6 +34,12 @@ internal static class VoiceFixtures
     public static string? FixturesDir => Env("QUICKCLIP_VOICE_FIXTURES");
     public static string? EvalDir => Env("QUICKCLIP_VOICE_EVAL");
 
+    /// <summary>
+    /// The test collection of every class that uses the shared <see cref="Models"/>: one instance answers one thread at a
+    /// time, so those classes must not run in parallel.
+    /// </summary>
+    public const string SharedModels = "Shared voice models";
+
     /// <summary>Kairos 1.1.2 (2df7237c) tests/Kairos.Tests/Fixtures/Voice, byte for byte.</summary>
     static readonly Dictionary<string, (long Bytes, string Sha256)> Pins = new()
     {
@@ -92,6 +98,7 @@ internal static class VoiceFixtures
 }
 
 /// <summary>The real ONNX models on the pinned synthetic-voice fixtures.</summary>
+[Collection(VoiceFixtures.SharedModels)]
 public sealed class VoiceModelFixtureTests
 {
     static readonly double Normal = VoiceThresholds.Threshold(VoiceSensitivity.Normal);
@@ -465,6 +472,7 @@ public sealed class VoiceTriggerFixtureTests
 /// The larger generated set (two Windows voices, five speeds, ~105 s of gaming talk with near words) from Kairos
 /// tools/make-voice-eval.ps1. It must neither miss the phrase nor take any talk for it.
 /// </summary>
+[Collection(VoiceFixtures.SharedModels)]
 public sealed class VoiceEvalFixtureTests
 {
     [VoiceFixtureFact(eval: true)]

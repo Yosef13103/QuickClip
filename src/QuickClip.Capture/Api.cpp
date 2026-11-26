@@ -180,6 +180,42 @@ extern "C"
         return guard.owns_lock() && g_engine ? g_engine->GetAudioSignals(signals, capacity) : 0;
     }
 
+    // Voice clipping: a mono copy of the selected microphone stem this recording already captures. It opens no device;
+    // with no recording, or no microphone in it, there is nothing to open. A new recording starts closed, so a reader's
+    // token stops working when the recording stops or restarts.
+    __declspec(dllexport) int qc_voice_tap_available()
+    {
+        std::shared_lock guard(g_engineLock);
+        return g_engine && g_engine->VoiceTrack() >= 0 ? 1 : 0;
+    }
+
+    __declspec(dllexport) int64_t qc_voice_tap_open()
+    {
+        static std::atomic<int64_t> lastToken{ 0 };
+        std::shared_lock guard(g_engineLock);
+        if (!g_engine || g_engine->VoiceTrack() < 0) return 0;
+        int64_t token = ++lastToken;
+        g_engine->Voice().Open(token);
+        return token;
+    }
+
+    __declspec(dllexport) void qc_voice_tap_close(int64_t token)
+    {
+        std::shared_lock guard(g_engineLock);
+        if (g_engine) g_engine->Voice().Close(token);
+    }
+
+    /// Mono 48 kHz samples moved out, 0 when none are ready (or busy), -1 when the tap is closed or this token is stale.
+    __declspec(dllexport) int qc_voice_tap_read(int64_t token, float* samples, int capacity, int64_t* dropped)
+    {
+        if (dropped) *dropped = 0;
+        if (!samples || capacity <= 0 || !dropped) return -1;
+        std::shared_lock guard(g_engineLock, std::try_to_lock);
+        if (!guard.owns_lock()) return 0;
+        if (!g_engine) return -1;
+        return g_engine->Voice().Read(token, samples, capacity, *dropped);
+    }
+
     static HRESULT StartMicTest(const wchar_t* id, int milliseconds, int64_t* token, bool recordSample)
     {
         if (!id || wcsnlen_s(id, 512) >= 512 || milliseconds <= 0 || milliseconds > 10000 || !token)
@@ -257,6 +293,88 @@ extern "C"
             g_micSample.reset();
             ++g_micTestToken;
         }
+    }
+
+    // Synthetic samples only; opens no device. Checks the voice tap's bounds, downmix, tokens, busy drops and freeing,
+    // and times one 20 ms audio block (960 stereo frames) pushed while open and while closed. 1 = passed.
+    __declspec(dllexport) int qc_test_voice_tap(double* openNsPerBlock, double* closedNsPerBlock)
+    {
+        constexpr size_t Block = qc::SampleRate / 50;
+        auto tap = std::make_unique<qc::VoiceTap>();
+        std::vector<float> block(Block * 2), out(qc::VoiceTap::Capacity + 1000);
+        int64_t dropped = 0;
+        auto fill = [&](size_t first) {
+            for (size_t i = 0; i < Block; i++) block[2 * i] = block[2 * i + 1] = static_cast<float>(first + i);
+        };
+
+        tap->Push(block.data(), Block);
+        if (tap->AllocatedSamples() != 0 || tap->Read(1, out.data(), 10, dropped) != -1) return -1;
+
+        tap->Open(7);
+        if (tap->Read(8, out.data(), 10, dropped) != -1 || tap->Read(7, out.data(), 10, dropped) != 0) return -2;
+        for (size_t i = 0; i < Block; i++) { block[2 * i] = static_cast<float>(i); block[2 * i + 1] = static_cast<float>(i) + 1; }
+        tap->Push(block.data(), Block);
+        if (tap->Read(7, out.data(), static_cast<int>(out.size()), dropped) != static_cast<int>(Block) || dropped != 0) return -3;
+        for (size_t i = 0; i < Block; i++)
+            if (out[i] != static_cast<float>(i) + 0.5f) return -4;
+
+        // Over capacity: the oldest go first and are counted.
+        size_t pushed = 0;
+        while (pushed < qc::VoiceTap::Capacity + 100)
+        {
+            size_t n = std::min(Block, qc::VoiceTap::Capacity + 100 - pushed);
+            fill(pushed);
+            tap->Push(block.data(), n);
+            pushed += n;
+        }
+        int n = tap->Read(7, out.data(), static_cast<int>(out.size()), dropped);
+        if (n != static_cast<int>(qc::VoiceTap::Capacity) || dropped != 100) return -5;
+        if (out[0] != 100.0f || out[static_cast<size_t>(n) - 1] != static_cast<float>(pushed - 1)) return -6;
+
+        // A reader holding the lock: the audio thread drops the block instead of waiting.
+        {
+            std::atomic<int> stage{ 0 };
+            std::thread holder([&] {
+                auto hold = tap->TestHold();
+                stage = 1;
+                while (stage.load() != 2) Sleep(1);
+            });
+            while (stage.load() != 1) Sleep(1);
+            fill(0);
+            tap->Push(block.data(), Block);
+            stage = 2;
+            holder.join();
+        }
+        if (tap->Read(7, out.data(), static_cast<int>(out.size()), dropped) != 0 || dropped != static_cast<int64_t>(Block)) return -7;
+
+        // Closing frees everything; a stale token neither closes nor reads a newer opening.
+        if (tap->Close(8) || !tap->Close(7) || tap->AllocatedSamples() != 0 || tap->Read(7, out.data(), 10, dropped) != -1) return -8;
+        tap->Push(block.data(), Block);
+        tap->Open(9);
+        if (tap->Read(7, out.data(), 10, dropped) != -1 || tap->Close(7)) return -9;
+        if (tap->Read(9, out.data(), 10, dropped) != 0 || dropped != 0) return -10;
+
+        LARGE_INTEGER frequency{}, start{}, end{};
+        QueryPerformanceFrequency(&frequency);
+        constexpr int Rounds = 2000;
+        int64_t openTicks = 0;
+        for (int round = 0; round < Rounds; round++)
+        {
+            fill(static_cast<size_t>(round) * Block);
+            QueryPerformanceCounter(&start);
+            if (tap->IsOpen()) tap->Push(block.data(), Block);
+            QueryPerformanceCounter(&end);
+            openTicks += end.QuadPart - start.QuadPart;
+            if (round % 5 == 4) tap->Read(9, out.data(), static_cast<int>(out.size()), dropped);
+        }
+        tap->Close(9);
+        QueryPerformanceCounter(&start);
+        for (int round = 0; round < Rounds; round++)
+            if (tap->IsOpen()) tap->Push(block.data(), Block);
+        QueryPerformanceCounter(&end);
+        if (openNsPerBlock) *openNsPerBlock = openTicks * 1e9 / frequency.QuadPart / Rounds;
+        if (closedNsPerBlock) *closedNsPerBlock = (end.QuadPart - start.QuadPart) * 1e9 / frequency.QuadPart / Rounds;
+        return tap->AllocatedSamples() == 0 ? 1 : -11;
     }
 
     // Synthetic float fixture only: validates the default listening mix's
