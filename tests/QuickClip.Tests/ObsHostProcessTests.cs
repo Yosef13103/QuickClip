@@ -25,9 +25,10 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false, "failed payload-missing obs.dll")]
-    [InlineData(true, "failed payload-mismatch obs.dll")]
-    public void Host_refuses_an_unverified_runtime_before_it_can_be_told_to_load(bool present, string expected)
+    [InlineData(false, "failed payload-missing obs.dll", false)]
+    [InlineData(true, "failed payload-mismatch obs.dll", false)]
+    [InlineData(false, "failed payload-missing obs.dll", true)]
+    public void Host_refuses_an_unverified_runtime_before_it_can_be_told_to_load(bool present, string expected, bool targetControl)
     {
         Assert.True(File.Exists(HostPath), "QuickClip.ObsHost.exe is not in the test output.");
         string root = NewDirectory();
@@ -36,12 +37,15 @@ public sealed class ObsHostProcessTests(ITestOutputHelper output)
             string bin = Directory.CreateDirectory(Path.Combine(root, "runtime", "bin", "64bit")).FullName;
             if (present) File.WriteAllBytes(Path.Combine(bin, "obs.dll"), "MZ generated, not libobs"u8.ToArray());
 
-            var (host, outcome) = ObsHostProcess.Start(HostPath, Path.Combine(root, "runtime"), Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30));
+            var (host, outcome) = ObsHostProcess.Start(HostPath, Path.Combine(root, "runtime"), Path.Combine(root, "scratch"), TimeSpan.FromSeconds(30),
+                targetControl);
             using (host)
             {
                 Log(host);
                 Assert.Equal(ObsHostOutcome.Exited, outcome);
-                Assert.Equal(3, host.ExitCode);
+                Assert.Equal(3, host.ExitCode); // A payload refusal, not a usage error: the control flag was accepted.
+                if (targetControl) Assert.False(host.ReleaseTarget()); // Nothing can be told to an exited host.
+                else Assert.Throws<InvalidOperationException>(() => host.SendTarget(default, Win32TargetProbe.Instance));
                 Assert.Contains(ObsHostProcess.Prefix + expected, host.Lines);
                 Assert.DoesNotContain(host.Lines, line => line.StartsWith(ObsHostProcess.Prefix + "waiting", StringComparison.Ordinal));
             }

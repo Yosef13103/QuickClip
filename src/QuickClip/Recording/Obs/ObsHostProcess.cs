@@ -22,7 +22,8 @@ internal sealed class ObsHostProcess : IDisposable
     private readonly List<string> _lines = [];
     private readonly TaskCompletionSource _waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private bool _disposed;
+    private readonly object _input = new();
+    private bool _disposed, _inputClosed, _targetControl;
 
     private ObsHostProcess(Process process, ExportProcessScope scope)
     {
@@ -41,7 +42,8 @@ internal sealed class ObsHostProcess : IDisposable
     /// Starts the host and waits until it reports libobs ready, it exits, or <paramref name="deadline"/> passes
     /// (the host is then killed). <paramref name="scratch"/> must not exist yet; it becomes the host's working directory.
     /// </summary>
-    internal static (ObsHostProcess Host, ObsHostOutcome Outcome) Start(string hostPath, string runtime, string scratch, TimeSpan deadline)
+    internal static (ObsHostProcess Host, ObsHostOutcome Outcome) Start(string hostPath, string runtime, string scratch, TimeSpan deadline,
+        bool targetControl = false)
     {
         if (!Path.IsPathFullyQualified(hostPath) || !Path.IsPathFullyQualified(runtime) || !Path.IsPathFullyQualified(scratch))
             throw new ArgumentException("The libobs host, runtime and scratch paths must be absolute.");
@@ -65,10 +67,12 @@ internal sealed class ObsHostProcess : IDisposable
         info.ArgumentList.Add(scratch);
         info.ArgumentList.Add("--start-timeout-ms");
         info.ArgumentList.Add(((int)Math.Clamp(deadline.TotalMilliseconds, 1, 600_000)).ToString());
+        info.ArgumentList.Add("--target-control");
+        info.ArgumentList.Add(targetControl ? "on" : "off");
 
         var scope = new ExportProcessScope();
         var process = new Process { StartInfo = info };
-        var host = new ObsHostProcess(process, scope);
+        var host = new ObsHostProcess(process, scope) { _targetControl = targetControl };
         process.OutputDataReceived += (_, e) => host.OnLine(e.Data);
         process.ErrorDataReceived += (_, e) => host.OnLine(e.Data is null ? null : "stderr " + e.Data);
         try
@@ -90,15 +94,8 @@ internal sealed class ObsHostProcess : IDisposable
         Task exited = process.WaitForExitAsync();
         if (Task.WaitAny([host._waiting.Task, exited], deadline) != 0)
             return (host, host.Finish(exited));
-        try
-        {
-            process.StandardInput.WriteLine("start");
-            process.StandardInput.Flush();
-        }
-        catch (IOException)
-        {
-            // The host exited between "waiting" and "start"; its exit code reports why.
-        }
+        // False only when the host exited between "waiting" and "start"; its exit code reports why.
+        host.Send("start");
         TimeSpan left = deadline - timer.Elapsed;
         if (left < TimeSpan.Zero) left = TimeSpan.Zero;
         if (Task.WaitAny([host._ready.Task, exited], left) != 0)
@@ -109,17 +106,21 @@ internal sealed class ObsHostProcess : IDisposable
     /// <summary>Asks the host to shut libobs down, waits <paramref name="cooperative"/>, then kills it. True when it stopped by itself.</summary>
     internal bool Stop(TimeSpan cooperative)
     {
-        if (!_process.HasExited)
+        lock (_input)
         {
-            try
+            if (!_inputClosed && !_process.HasExited)
             {
-                _process.StandardInput.WriteLine("stop");
-                _process.StandardInput.Close();
+                try
+                {
+                    _process.StandardInput.WriteLine("stop");
+                    _process.StandardInput.Close();
+                }
+                catch (IOException)
+                {
+                    // Already gone.
+                }
             }
-            catch (IOException)
-            {
-                // Already gone.
-            }
+            _inputClosed = true;
         }
         if (_process.WaitForExit(cooperative))
         {
@@ -128,6 +129,41 @@ internal sealed class ObsHostProcess : IDisposable
         }
         Kill();
         return false;
+    }
+
+    /// <summary>
+    /// Opt-in: names one exact game window to a host started with target control. The owner admits it first in its
+    /// own process (the host admits it again and keeps re-checking it); a refused target is never sent. The owner's
+    /// eligibility decision stays the authority: this only carries a window it already chose, and never resolves one.
+    /// The host's reply ("target-held", "target-refused ...", later "target-revoked ...") arrives in <see cref="Lines"/>.
+    /// </summary>
+    internal TargetVerdict SendTarget(in ObsGameTarget target, IWindowTargetProbe probe)
+    {
+        if (!_targetControl) throw new InvalidOperationException("The libobs host was started without target control.");
+        TargetVerdict verdict = ObsTargetAdmission.Evaluate(target, probe, (uint)Environment.ProcessId);
+        if (verdict == TargetVerdict.Admitted && !Send(target.ToCommand())) verdict = TargetVerdict.ProcessGone;
+        return verdict;
+    }
+
+    /// <summary>Asks the host to discard its held target. False when the host can no longer be told anything.</summary>
+    internal bool ReleaseTarget() => _targetControl && Send(ObsTargetControl.Release);
+
+    private bool Send(string line)
+    {
+        lock (_input)
+        {
+            if (_inputClosed || _process.HasExited) return false;
+            try
+            {
+                _process.StandardInput.WriteLine(line);
+                _process.StandardInput.Flush();
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
     }
 
     public void Dispose()

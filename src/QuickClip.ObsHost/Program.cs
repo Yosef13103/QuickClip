@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using QuickClip.Recording.Obs;
 
 namespace QuickClip.ObsHost;
 
@@ -15,7 +16,8 @@ namespace QuickClip.ObsHost;
 //
 // Protocol: stdout lines start with "qc-obs-host: ". The host prints "waiting", loads nothing
 // until it reads "start", prints "ready" after video and audio reset, and shuts down on "stop"
-// or end of input.
+// or end of input. Only with "--target-control on" does it consider "target ..." lines (ObsGameTarget.cs): one
+// exact window is admitted, re-checked and revoked, but no capture module is loaded, so no source is created.
 internal static unsafe class Program
 {
     private const string Prefix = "qc-obs-host: ";
@@ -86,7 +88,7 @@ internal static unsafe class Program
 
     private static int Run(string[] args)
     {
-        if (!TryParse(args, out string runtime, out string scratch, out int startTimeoutMs))
+        if (!TryParse(args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl))
         {
             Emit("failed arguments");
             return BadArguments;
@@ -141,7 +143,7 @@ internal static unsafe class Program
                 Emit("failed no-start");
                 return ProtocolTimeout;
             }
-            return Host(bin, data, scratch);
+            return Host(bin, data, scratch, targetControl);
         }
         finally
         {
@@ -149,7 +151,7 @@ internal static unsafe class Program
         }
     }
 
-    private static int Host(string bin, string data, string scratch)
+    private static int Host(string bin, string data, string scratch, bool targetControl)
     {
         IntPtr self = GetCurrentProcess();
         int gpuBefore = GpuPriority(self);
@@ -247,9 +249,8 @@ internal static unsafe class Program
                 {
                     Emit($"ready gpu-priority={gpuBefore}->{raised}->{afterReset} scene-frames={frames} " +
                          $"priority-class=0x{cpuBefore:X}->0x{GetPriorityClass(self):X}");
-                    string? line;
-                    while ((line = Console.In.ReadLine()) is not null && line.Trim() != "stop") { }
-                    Emit((line is null ? "stopping end-of-input" : "stopping") + " gpu-priority=" + Priorities(api, self));
+                    bool endOfInput = CommandLoop(new ObsTargetControl(targetControl, Win32TargetProbe.Instance, (uint)Environment.ProcessId));
+                    Emit((endOfInput ? "stopping end-of-input" : "stopping") + " gpu-priority=" + Priorities(api, self));
                 }
             }
         }
@@ -265,10 +266,36 @@ internal static unsafe class Program
         return result;
     }
 
-    private static bool TryParse(string[] args, out string runtime, out string scratch, out int startTimeoutMs)
+    /// <summary>
+    /// Reads commands until "stop" (false) or end of input (true). A held target is re-checked every 250 ms and
+    /// discarded as soon as it no longer matches; whatever is held is released before the host stops.
+    /// </summary>
+    private static bool CommandLoop(ObsTargetControl targets)
+    {
+        Task<string?> pending = Task.Run(Console.In.ReadLine);
+        while (true)
+        {
+            if (!pending.Wait(250))
+            {
+                if (targets.Poll() is string revoked) Emit(revoked);
+                continue;
+            }
+            string? line = pending.Result?.Trim();
+            if (line is null || line == "stop")
+            {
+                if (targets.Stop(line is null) is string released) Emit(released);
+                return line is null;
+            }
+            if (targets.Handle(line) is string response) Emit(response);
+            pending = Task.Run(Console.In.ReadLine);
+        }
+    }
+
+    private static bool TryParse(string[] args, out string runtime, out string scratch, out int startTimeoutMs, out bool targetControl)
     {
         runtime = scratch = "";
         startTimeoutMs = 10_000;
+        targetControl = false;
         for (int i = 0; i + 1 < args.Length; i += 2)
         {
             switch (args[i])
@@ -276,6 +303,7 @@ internal static unsafe class Program
                 case "--runtime": runtime = args[i + 1]; break;
                 case "--scratch": scratch = args[i + 1]; break;
                 case "--start-timeout-ms" when int.TryParse(args[i + 1], out int ms) && ms is > 0 and <= 600_000: startTimeoutMs = ms; break;
+                case "--target-control" when args[i + 1] is "on" or "off": targetControl = args[i + 1] == "on"; break;
                 default: return false;
             }
         }
