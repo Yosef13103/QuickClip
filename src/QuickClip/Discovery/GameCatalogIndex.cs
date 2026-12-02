@@ -48,29 +48,7 @@ internal sealed class GameCatalogIndex
 
         // An exact selection wins. For overlapping folder claims, prefer the
         // deepest verified install, while equal claims remain ambiguous.
-        CatalogEntry? match = null;
-        bool ambiguous = false;
-        (int Evidence, int Specificity) precedence = (-1, 0);
-        foreach (var candidate in candidates)
-        {
-            bool verified = !candidate.UnverifiedExecutables.Contains(path, StringComparer.OrdinalIgnoreCase);
-            int evidence = IsExplicitAttachment(candidate, path) ? 4 : candidate.Source == CatalogSource.Manual ? 3 : !verified ? 0 :
-                HasGameEvidence(candidate, path) ? 2 : 1;
-            int specificity = evidence != 4 && verified && candidate.Source == CatalogSource.Folder
-                ? candidate.InstallDirectories.Where(root => CatalogPaths.IsWithin(path, root)).Select(root => root.Length).DefaultIfEmpty().Max()
-                : 0;
-            var rank = (evidence, specificity);
-            if (rank.CompareTo(precedence) > 0)
-            {
-                match = candidate;
-                precedence = rank;
-                ambiguous = false;
-            }
-            else if (rank == precedence)
-                ambiguous = true;
-        }
-
-        var entry = match!;
+        var (entry, evidence, ambiguous) = SelectBestClaim(path, candidates);
         if (candidates.FirstOrDefault(candidate => candidate.Rules.Inclusion == CatalogInclusion.Exclude) is { } excluded)
             return new(CatalogMatchKind.Ignored, excluded);
         bool attached = IsExplicitSelection(entry, path);
@@ -100,9 +78,36 @@ internal sealed class GameCatalogIndex
             !candidate.UnverifiedExecutables.Contains(path, StringComparer.OrdinalIgnoreCase) &&
             candidate.DetectedLaunchers.Contains(path, StringComparer.OrdinalIgnoreCase)))
             return new(CatalogMatchKind.Launcher, entry);
-        if (precedence.Evidence == 0) return new(CatalogMatchKind.Inactive, entry);
+        if (evidence == 0) return new(CatalogMatchKind.Inactive, entry);
         if (rules.Activation == CatalogActivation.ForegroundOnly && !isForeground) return new(CatalogMatchKind.Inactive, entry);
         return new(HasGameEvidence(entry, path) ? CatalogMatchKind.Game : CatalogMatchKind.Candidate, entry);
+    }
+
+    private static (CatalogEntry Entry, int Evidence, bool Ambiguous) SelectBestClaim(
+        string path, List<CatalogEntry> candidates)
+    {
+        CatalogEntry? match = null;
+        bool ambiguous = false;
+        (int Evidence, int Specificity) precedence = (-1, 0);
+        foreach (var candidate in candidates)
+        {
+            bool verified = !candidate.UnverifiedExecutables.Contains(path, StringComparer.OrdinalIgnoreCase);
+            int evidence = IsExplicitAttachment(candidate, path) ? 4 : candidate.Source == CatalogSource.Manual ? 3 : !verified ? 0 :
+                HasGameEvidence(candidate, path) ? 2 : 1;
+            int specificity = evidence != 4 && verified && candidate.Source == CatalogSource.Folder
+                ? candidate.InstallDirectories.Where(root => CatalogPaths.IsWithin(path, root)).Select(root => root.Length).DefaultIfEmpty().Max()
+                : 0;
+            var rank = (evidence, specificity);
+            if (rank.CompareTo(precedence) > 0)
+            {
+                match = candidate;
+                precedence = rank;
+                ambiguous = false;
+            }
+            else if (rank == precedence)
+                ambiguous = true;
+        }
+        return (match!, precedence.Evidence, ambiguous);
     }
 
     internal static bool IsExplicitAttachment(CatalogEntry entry, string path) =>
