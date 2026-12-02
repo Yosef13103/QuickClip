@@ -5,7 +5,8 @@
 // enrollment samples and stops the worker; the worker exits and unloads the models whenever
 // nothing is listening; queued audio is bounded by samples, not blocks; model files are pinned
 // (SpeechModels) and a refused model is reported once instead of retried; diagnostics go to an
-// injected callback, numbers only, never audio.
+// injected callback, numbers only, never audio; a trigger carries the authorization it was heard
+// under, so a listener can refuse one decided just before a revoke.
 
 namespace QuickClip.Recording.Voice;
 
@@ -57,6 +58,7 @@ public sealed class VoiceTrigger : IDisposable
     DateTime _lastTrigger = DateTime.MinValue;
     DateTime _testStarted;
     int _generation;                                    // bumps on every mode change so stale audio is ignored
+    int _authorization;                                 // bumps on every SetMicAuthorized call
 
     long _blocks, _chunks, _dropped;
     int _loadedModels;
@@ -90,6 +92,12 @@ public sealed class VoiceTrigger : IDisposable
 
     /// <summary>Raised on the worker thread when the phrase is heard outside its cooldown while listening (never while recording or testing).</summary>
     public event Action? Triggered;
+
+    /// <summary>
+    /// <see cref="Triggered"/>, with the authorization (see <see cref="SetMicAuthorized"/>) the phrase was heard under:
+    /// a listener can refuse a trigger that was decided just before its microphone was revoked or switched.
+    /// </summary>
+    public event Action<int>? TriggeredInAuthorization;
 
     public VoiceTrigger(string modelsDir, string dataDir, Action<string>? diagnostic = null)
     {
@@ -130,20 +138,24 @@ public sealed class VoiceTrigger : IDisposable
 
     /// <summary>
     /// Only an explicitly authorized microphone is heard. Revoking cancels a recording or test, forgets unsaved
-    /// samples and queued audio, and lets the worker stop and unload the models.
+    /// samples and queued audio, and lets the worker stop and unload the models. Returns this authorization's
+    /// number: every call starts a new one (0 once disposed).
     /// </summary>
-    public void SetMicAuthorized(bool authorized)
+    public int SetMicAuthorized(bool authorized)
     {
+        int authorization;
         lock (_gate)
         {
             if (_disposed)
-                return;
+                return 0;
             _micAuthorized = authorized;
+            authorization = ++_authorization;
             if (!authorized)
                 ResetLocked("idle", clearSamples: true);
             EnsureWorkerLocked();
         }
         _wake.Set();
+        return authorization;
     }
 
     /// <summary>Microphone audio at 48 kHz (one channel). Cheap; dropped unless something is listening.</summary>
@@ -443,11 +455,13 @@ public sealed class VoiceTrigger : IDisposable
             return;
         double score = phrase.ScoreAtStart(models, segment, VoiceSegmenter.PhraseStartsWithin);
         bool trigger = false;
+        int authorization = 0;
         string? line = null;
         lock (_gate)
         {
             if (generation != _generation)
                 return;
+            authorization = _authorization;
             double threshold = Threshold(phrase);
             bool heard = VoiceRouting.Heard(score, threshold);
             // What a test shows; a match stays shown for a moment.
@@ -471,7 +485,10 @@ public sealed class VoiceTrigger : IDisposable
         if (line != null)
             Diagnose(line);
         if (trigger)
+        {
             Triggered?.Invoke();
+            TriggeredInAuthorization?.Invoke(authorization);
+        }
     }
 
     /// <summary>How much of what is said listening checks: as long as the recorded phrase (none yet: the most).</summary>

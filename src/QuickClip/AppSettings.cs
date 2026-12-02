@@ -162,6 +162,8 @@ internal sealed class AppSettings
     public string? ClipSoundOutputId { get; set; }
     public string? ClipSoundFilePath { get; set; } // Optional user-selected local chime; null uses bundled shutter.
     public Shell.ClipEventOptions ClipEvents { get; set; } = new();
+    // Phrase clips: opt-in, off by default and for older profiles. No caller reads it yet.
+    public Recording.Voice.VoiceClipSettings Voice { get; set; } = new();
     // Fresh Personal profiles show recording status by default. Existing saved
     // choices, including explicit opt-outs, remain authoritative.
     public bool ShowGameRecordingIndicator { get; set; } = AppProfile.IsPersonal;

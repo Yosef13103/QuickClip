@@ -1,6 +1,6 @@
 // Adapted from Kairos 1.1.2 (2df7237c) src/Kairos/Settings/AppSettings.cs (VoiceSensitivity,
 // VoiceSettings.MaxThreshold and VoiceSettings.Threshold), GPL-2.0-or-later, used here under
-// GPL-3.0. The settings properties are not carried over; this slice persists no setting.
+// GPL-3.0. The chosen sensitivity is persisted by VoiceClipSettings.
 
 namespace QuickClip.Recording.Voice;
 

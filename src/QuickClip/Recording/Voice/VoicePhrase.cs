@@ -12,7 +12,9 @@ public enum EnrollVerdict { Keep, SayAgain, KeepLoose }
 /// <summary>The user's recorded phrase: three samples plus slower and faster copies, as embedding sequences.</summary>
 public sealed class VoicePhrase
 {
-    const double MinSeconds = 0.4, MaxSeconds = 2.5;
+    internal const double MinSeconds = 0.4, MaxSeconds = 2.5;
+    /// <summary>Samples in an enrollment; each gives three templates (as said, 0.9× and 1.1×).</summary>
+    internal const int SampleCount = 3, TemplatesPerSample = 3;
     /// <summary>Enrollment samples must agree at least this well (1.6 × the Easy threshold).</summary>
     static readonly double MaxEnrollCost = 1.6 * VoiceThresholds.Threshold(VoiceSensitivity.Easy);
 
@@ -56,6 +58,10 @@ public sealed class VoicePhrase
         WorstSample = worst;
         Seconds = seconds;
     }
+
+    /// <summary>A phrase rebuilt from stored embeddings (<see cref="VoicePhraseProfile"/>); the caller has validated them.</summary>
+    internal static VoicePhrase FromTemplates(List<float[][]> templates, double spread, int worst, double seconds) =>
+        new(templates, spread, worst, seconds);
 
     public static VoicePhrase Build(SpeechModels models, IReadOnlyList<float[]> samples)
     {

@@ -412,7 +412,7 @@
             <Border x:Name="RecordingCard" Style="{StaticResource Card}">
                 <StackPanel>
                     <TextBlock Text="Instant replay" Style="{StaticResource CardTitle}" />
-                    <TextBlock Style="{StaticResource Hint}"
+                    <TextBlock x:Name="RecordingIntro" Style="{StaticResource Hint}" TextWrapping="Wrap"
                                Text="QuickClip keeps the last few minutes of your screen in memory; press the hotkey to save them as a clip. Nothing is written to disk until you do." />
                     <CheckBox x:Name="RecordingCheck" Style="{StaticResource ReplayMasterControl}" Margin="0,14,0,2" Checked="Changed" Unchecked="Changed" />
 
@@ -509,45 +509,6 @@
                     </StackPanel>
 
                     <StackPanel x:Name="RecordingQualityControls">
-                    <Border x:Name="SetupQualityPresets" Visibility="Collapsed" Background="{DynamicResource CardBrush}" CornerRadius="8" Padding="12" Margin="0,10,0,8">
-                        <StackPanel>
-                            <TextBlock Text="Recording presets" FontWeight="SemiBold" />
-                            <TextBlock x:Name="SetupPresetRecommendation" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,6" />
-                            <UniformGrid Columns="3" Margin="0,0,0,6">
-                                <Button x:Name="PresetPerformanceButton" Tag="Performance" Click="SetupPreset_Click" Margin="0,0,6,0" HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                        ToolTip="Records at a smaller picture size, leaving more hardware resources for the game. FPS depends on available hardware.">
-                                    <StackPanel Margin="5,6">
-                                        <TextBlock Text="Performance" FontWeight="SemiBold" />
-                                        <TextBlock Text="Lighter on your PC" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                    </StackPanel>
-                                </Button>
-                                <Button x:Name="PresetBalancedButton" Tag="Balanced" Click="SetupPreset_Click" Margin="0,0,6,0" HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                        ToolTip="1080p-sized recording, 60 FPS and balanced video detail. A good starting point on supported hardware.">
-                                    <StackPanel Margin="5,6">
-                                        <TextBlock Text="Balanced" FontWeight="SemiBold" />
-                                        <TextBlock Text="Smooth, clear clips" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                    </StackPanel>
-                                </Button>
-                                <Button x:Name="PresetQualityButton" Tag="Quality" Click="SetupPreset_Click" HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                        ToolTip="Full source picture size at 60 FPS and a moderate detail budget. Uses more resources, not an unlimited bitrate.">
-                                    <StackPanel Margin="5,6">
-                                        <TextBlock Text="Quality" FontWeight="SemiBold" />
-                                        <TextBlock Text="Full screen size" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                    </StackPanel>
-                                </Button>
-                            </UniformGrid>
-                            <WrapPanel Margin="0,2,0,5">
-                                <Button Content="Pick for my PC" Tag="Auto" Click="SetupPreset_Click" Margin="0,0,8,0"
-                                        ToolTip="Choose a starting preset based on available recording hardware. Does not benchmark or alter your games." />
-                                <TextBlock x:Name="SetupPresetStatus" Style="{StaticResource Hint}" VerticalAlignment="Center" TextWrapping="Wrap" />
-                            </WrapPanel>
-                            <TextBlock Text="Adjust any video setting below. Audio and clip length stay unchanged." Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                        </StackPanel>
-                    </Border>
-
                     <StackPanel x:Name="GameProfilePanel" Visibility="Collapsed" Margin="0,12,0,0">
                         <TextBlock Text="Recording profile" FontWeight="SemiBold" Margin="0,0,0,4" />
                         <ComboBox x:Name="GameProfileCombo" SelectionChanged="GameProfile_Changed"
@@ -572,6 +533,61 @@
                         </StackPanel>
 
                     </StackPanel>
+                    <Grid Style="{StaticResource Row}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="160" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <DockPanel VerticalAlignment="Center" Margin="0,0,4,4"><Button DockPanel.Dock="Left" x:Name="ResetBufferOverride" Content="&#xE72C;" Tag="Buffer" Click="ResetGameField_Click" Style="{StaticResource IconButton}" Margin="0,0,4,0" Visibility="Collapsed" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=(AutomationProperties.Name)}" AutomationProperties.Name="Reset Clip length override" /><TextBlock x:Name="BufferLabel" Text="Clip length" TextWrapping="Wrap" VerticalAlignment="Center" /></DockPanel>
+                        <Slider x:Name="BufferSlider" Grid.Column="1" Minimum="0" Maximum="10" TickFrequency="1" IsSnapToTickEnabled="True"
+                                TickPlacement="BottomRight" VerticalAlignment="Center" ValueChanged="Changed" Focusable="True" AutomationProperties.Name="Clip length" />
+                        <TextBlock x:Name="BufferText" Grid.Column="2" VerticalAlignment="Center" Margin="14,0,0,0" FontWeight="SemiBold" />
+                    </Grid>
+                    <TextBlock x:Name="RamText" Margin="160,4,0,0" Style="{StaticResource Hint}" />
+                    <Border x:Name="SetupQualityPresets" Visibility="Collapsed" Background="{DynamicResource CardBrush}" CornerRadius="8" Padding="12" Margin="0,10,0,8">
+                        <StackPanel>
+                            <TextBlock Text="Recording presets" FontWeight="SemiBold" />
+                            <TextBlock x:Name="SetupPresetRecommendation" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,6" />
+                            <UniformGrid x:Name="RecordingPresetTiles" Columns="1" Margin="0,0,0,6" SizeChanged="RecordingPresetTiles_SizeChanged">
+                                <Button x:Name="PresetPerformanceButton" Tag="Performance" Click="SetupPreset_Click" Margin="0,0,6,0" HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                        ToolTip="Records at a smaller picture size, leaving more hardware resources for the game. FPS depends on available hardware.">
+                                    <StackPanel Margin="5,6">
+                                        <TextBlock Text="Performance" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="PerformancePresetDetail" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="PresetBalancedButton" Tag="Balanced" Click="SetupPreset_Click" Margin="0,0,6,0" HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                        ToolTip="1080p-sized recording, 60 FPS and balanced video detail. A good starting point on supported hardware.">
+                                    <StackPanel Margin="5,6">
+                                        <TextBlock Text="Balanced" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="BalancedPresetDetail" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="PresetQualityButton" Tag="Quality" Click="SetupPreset_Click" HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                        ToolTip="Full source picture size at 60 FPS and a moderate detail budget. Uses more resources, not an unlimited bitrate.">
+                                    <StackPanel Margin="5,6">
+                                        <TextBlock Text="Quality" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="QualityPresetDetail" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Button>
+                            </UniformGrid>
+                            <WrapPanel Margin="0,2,0,5">
+                                <Button x:Name="AutoRecordingPresetButton" Content="Pick for my PC" Tag="Auto" Click="SetupPreset_Click" Margin="0,0,8,0"
+                                        ToolTip="Choose a starting preset based on available recording hardware. Does not benchmark or alter your games." />
+                                <TextBlock x:Name="SetupPresetStatus" Style="{StaticResource Hint}" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                            </WrapPanel>
+                            <TextBlock Text="Presets keep capture area, audio, clip length, permissions and encoder choice. They use the fast NVENC preset when applicable." Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="BasicRecordingDetailsButton" Content="Show custom settings" Visibility="Collapsed"
+                            Click="BasicRecordingDetails_Click" HorizontalAlignment="Left" Margin="0,8,0,4"
+                            AutomationProperties.HelpText="Show capture area, resolution, picture detail, frame rate and encoder. Opening this does not change recording settings." />
+                    <StackPanel x:Name="RecordingDetailsPanel">
                     <Grid Margin="0,12,0,0">
                         <Grid.ColumnDefinitions><ColumnDefinition x:Name="CaptureAreaColumn" Width="*" /><ColumnDefinition x:Name="CaptureAreaGap" Width="12" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <StackPanel x:Name="CaptureAreaAdvanced" Grid.Column="0">
@@ -639,36 +655,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="160" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="150" />
-                        </Grid.ColumnDefinitions>
-                        <DockPanel VerticalAlignment="Center" Margin="0,0,4,4"><Button DockPanel.Dock="Left" x:Name="ResetBufferOverride" Content="&#xE72C;" Tag="Buffer" Click="ResetGameField_Click" Style="{StaticResource IconButton}" Margin="0,0,4,0" Visibility="Collapsed" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=(AutomationProperties.Name)}" AutomationProperties.Name="Reset Clip length override" /><TextBlock x:Name="BufferLabel" Text="Clip length" TextWrapping="Wrap" VerticalAlignment="Center" /></DockPanel>
-                        <Slider x:Name="BufferSlider" Grid.Column="1" Minimum="0" Maximum="10" TickFrequency="1" IsSnapToTickEnabled="True"
-                                TickPlacement="BottomRight" VerticalAlignment="Center" ValueChanged="Changed" Focusable="False" />
-                        <TextBlock x:Name="BufferText" Grid.Column="2" VerticalAlignment="Center" Margin="14,0,0,0" FontWeight="SemiBold" />
-                    </Grid>
-                    <TextBlock x:Name="RamText" Margin="160,4,0,0" Style="{StaticResource Hint}" />
-                    <Border x:Name="ResourceSummary" Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="16" Margin="0,10,0,0">
-                        <StackPanel>
-                            <TextBlock Text="Recording summary" FontWeight="SemiBold" FontSize="{DynamicResource QuickClipText16}" Margin="0,0,0,6" />
-                            <TextBlock x:Name="ResourceVideo" Style="{StaticResource Hint}" Margin="0,4,0,0" />
-                            <TextBlock x:Name="ResourceSize" Style="{StaticResource Hint}" Margin="0,4,0,0" />
-                            <ContentControl x:Name="RecordingDriveUsage" ContentTemplate="{StaticResource DriveUsageTemplate}" />
-                            <TextBlock Text="Saved recordings location" FontWeight="SemiBold" Margin="0,12,0,4" />
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" Content="Change…" Margin="8,0,0,0" Click="ChangeFolder_Click" />
-                                <TextBox Text="{Binding Text, ElementName=FolderBox, Mode=OneWay}" IsReadOnly="True" MinWidth="0"
-                                         AutomationProperties.Name="Saved recordings location" />
-                            </DockPanel>
-                            <TextBlock Text="{Binding Text, ElementName=FolderBox}" ToolTip="{Binding Text, ElementName=FolderBox}"
-                                       Style="{StaticResource Hint}" Margin="0,2,0,0" />
-                        </StackPanel>
-                    </Border>
-
-                    <Grid Style="{StaticResource Row}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="160" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="150" />
+                            <ColumnDefinition x:Name="QualityRateColumn" Width="150" />
                         </Grid.ColumnDefinitions>
                         <DockPanel VerticalAlignment="Center" Margin="0,0,4,4"><Button DockPanel.Dock="Left" x:Name="ResetQualityOverride" Content="&#xE72C;" Tag="Quality" Click="ResetGameField_Click" Style="{StaticResource IconButton}" Margin="0,0,4,0" Visibility="Collapsed" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=(AutomationProperties.Name)}" AutomationProperties.Name="Reset Quality override" /><TextBlock x:Name="QualityLabel" Text="Quality" TextWrapping="Wrap" VerticalAlignment="Center" /></DockPanel>
                         <ComboBox x:Name="QualityCombo" Grid.Column="1" SelectionChanged="Changed" AutomationProperties.Name="Picture detail and file size" />
@@ -684,7 +671,7 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <DockPanel VerticalAlignment="Center" Margin="0,0,4,4"><Button DockPanel.Dock="Left" x:Name="ResetFpsOverride" Content="&#xE72C;" Tag="Fps" Click="ResetGameField_Click" Style="{StaticResource IconButton}" Margin="0,0,4,0" Visibility="Collapsed" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=(AutomationProperties.Name)}" AutomationProperties.Name="Reset Frame rate override" /><TextBlock x:Name="FpsLabel" Text="Frame rate" TextWrapping="Wrap" VerticalAlignment="Center" /></DockPanel>
-                        <ComboBox x:Name="FpsCombo" Grid.Column="1" SelectionChanged="Changed" />
+                        <ComboBox x:Name="FpsCombo" Grid.Column="1" SelectionChanged="Changed" AutomationProperties.Name="Recording frame rate" />
                     </Grid>
                     <TextBlock x:Name="FpsTradeoffHint" Visibility="Collapsed" Margin="160,2,0,10"
                                Style="{StaticResource Hint}" TextWrapping="Wrap"
@@ -736,6 +723,24 @@
                         </StackPanel>
                     </Expander>
                     </StackPanel>
+                    </StackPanel>
+                    <Border x:Name="ResourceSummary" Background="{DynamicResource CardBrush}" CornerRadius="12" Padding="16" Margin="0,10,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Save location and estimate" FontWeight="SemiBold" FontSize="{DynamicResource QuickClipText16}" Margin="0,0,0,6" />
+                            <TextBlock x:Name="ResourceVideo" Style="{StaticResource Hint}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ResourceSize" Style="{StaticResource Hint}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                            <ContentControl x:Name="RecordingDriveUsage" ContentTemplate="{StaticResource DriveUsageTemplate}" />
+                            <TextBlock Text="Saved recordings location" FontWeight="SemiBold" Margin="0,12,0,4" />
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="Change…" Margin="8,0,0,0" Click="ChangeFolder_Click" />
+                                <TextBox Text="{Binding Text, ElementName=FolderBox, Mode=OneWay}" IsReadOnly="True" MinWidth="0"
+                                         AutomationProperties.Name="Saved recordings location" />
+                            </DockPanel>
+                            <TextBlock Text="{Binding Text, ElementName=FolderBox}" ToolTip="{Binding Text, ElementName=FolderBox}"
+                                       Style="{StaticResource Hint}" Margin="0,2,0,0" />
+                        </StackPanel>
+                    </Border>
+
                     </StackPanel>
                 </StackPanel>
             </Border>

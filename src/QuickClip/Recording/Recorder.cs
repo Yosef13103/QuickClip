@@ -27,6 +27,7 @@ internal sealed partial class Recorder
 
     private readonly object _gate = new();
     private readonly ReplaySaveGate _saveGate = new();
+    private Voice.VoiceClipping? _voiceClipping;
     private readonly ReplayMarkers _replayMarkers = new();
     private Guid _replaySession;
     private long _replayGeneration;
@@ -625,6 +626,7 @@ internal sealed partial class Recorder
             _summary = $"{h}p{captureFps}{(cropped ? $" {aspect}" : "")} · {family.ToUpperInvariant()} · {RecordingPresets.Label(videoOptions.Quality)}" +
                        (endpoints == null ? "" : endpoints.Count == 0 ? " · video only" : $" · {endpoints.Count} endpoint audio tracks");
             Log.Event(DiagnosticCategory.Capture, "Recorder started");
+            Volatile.Read(ref _voiceClipping)?.Connect();
             return default;
         }
         catch (Exception ex)
@@ -655,6 +657,8 @@ internal sealed partial class Recorder
 
     private void StopGraph()
     {
+        // Before the recording (and its microphone stem) goes away: nothing more is heard or saved by voice.
+        Volatile.Read(ref _voiceClipping)?.Disconnect();
         Volatile.Write(ref _readyCapture, null);
         Interlocked.Increment(ref _replayGeneration);
         bool stopNative = IsRunning;
@@ -798,6 +802,22 @@ internal sealed partial class Recorder
             return _replayMarkers.Add(position, _replaySession, game ?? "Desktop", game ?? _monitorTarget, label);
         }
     }
+
+    /// <summary>
+    /// Voice clipping connected to each recording's selected microphone stem from start to stop. None by default:
+    /// only an explicit opt-in attaches one. Replacing or removing it disconnects the previous one.
+    /// </summary>
+    internal void AttachVoiceClipping(Voice.VoiceClipping? clipping)
+    {
+        var previous = Interlocked.Exchange(ref _voiceClipping, clipping);
+        if (ReferenceEquals(previous, clipping)) return;
+        previous?.Disconnect();
+        if (clipping != null && IsRunning) clipping.Connect();
+    }
+
+    /// <summary>Voice clipping on the native recording's selected microphone stem that saves through <see cref="SaveClipAsync"/>.</summary>
+    internal Voice.VoiceClipping CreateVoiceClipping(Voice.VoiceTrigger trigger, Action<string>? diagnostic = null) =>
+        new(trigger, new Voice.NativeVoiceMicSource(), () => SaveClipAsync(), diagnostic, ownsTrigger: true);
 
     /// <summary>Saves the buffer to the clips folder, under the game being played.</summary>
     public async Task<SavedClip?> SaveClipAsync() => (await SaveCoreAsync(null, CancellationToken.None))?.Clip;

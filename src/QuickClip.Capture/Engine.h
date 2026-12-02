@@ -6,6 +6,7 @@
 #include "Audio.h"
 #include "QcGameWindow.h"
 #include "DiscordSource.h"
+#include "VoiceTap.h"
 #include <deque>
 #include <map>
 #include <memory>
@@ -219,6 +220,9 @@ namespace qc
         void TestFlatBelow(int bytes);
         /// Tests: where a subtracted process's sound was found in Desktop's capture, or INT64_MIN while it isn't.
         int64_t TestSubtractOffset(DWORD pid) { return canceller_ ? canceller_->OffsetOf(pid) : INT64_MIN; }
+        /// The selected microphone track the voice listener may copy, or -1 when no microphone is recorded.
+        int VoiceTrack() const { return voiceTrack_; }
+        VoiceTap& Voice() { return voiceTap_; }
 
         struct Shared;
 
@@ -252,6 +256,8 @@ namespace qc
         AudioEncoder playbackMixEncoder_;
         bool hybridAudio_ = false;
         int chatTrack_ = -1, musicTrack_ = -1;
+        int voiceTrack_ = -1;
+        VoiceTap voiceTap_;
 
         // App capture streams by what they record. When the apps change, only the streams that differ are
         // stopped or started, so the other tracks keep recording without a gap.

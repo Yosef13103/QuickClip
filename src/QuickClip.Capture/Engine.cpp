@@ -1594,6 +1594,14 @@ namespace qc
                 micTracks.push_back(track);
             }
         }
+        // Voice clipping may only hear a microphone the user chose to record: the first such track, never a playback one.
+        voiceTrack_ = -1;
+        if (endpointMode_)
+        {
+            for (size_t i = 0; i < endpoints_.size() && voiceTrack_ < 0; i++)
+                if (endpoints_[i].kind == SourceKind::Microphone) voiceTrack_ = static_cast<int>(i);
+        }
+        else if (!micTracks.empty()) voiceTrack_ = micTracks[0];
 
         // An ordinary player chooses one audio stream. With at least two stems,
         // encode a complete listening mix as stream 1 and keep the stems at 2..N.
@@ -1898,6 +1906,8 @@ namespace qc
             for (size_t i = 0; i < tracks_.size(); i++)
             {
                 tracks_[i]->mixer->Take(upTo, samples);
+                if (static_cast<int>(i) == voiceTrack_ && !samples.empty() && voiceTap_.IsOpen())
+                    voiceTap_.Push(samples.data(), samples.size() / Channels);
                 if (hybridAudio_ && !samples.empty())
                 {
                     if (playbackMix.size() < samples.size())

@@ -11,6 +11,7 @@ public partial class SettingsView
 {
     private bool _guideActive, _finishingGuide;
     private bool? _qualityChoicesBasic;
+    private bool? _basicRecordingDetailsOpen;
     private int _guideAttempt;
     private bool IsBasicExperience => AppProfile.IsPersonal && (_guideActive || AppSettings.Current.BasicSettings);
     private int GuideStep => Math.Clamp(AppSettings.Current.GuidedSetupStep ?? 0, 0, 8);
@@ -88,6 +89,9 @@ public partial class SettingsView
     {
         if (!AppProfile.IsPersonal || CaptureAreaAdvanced == null) return;
         bool basic = IsBasicExperience;
+        RecordingIntro.Text = basic
+            ? "Keep recent footage from permitted sources. Use Save Clip or your shortcut to save it."
+            : "QuickClip keeps the last few minutes of your screen in memory; press the hotkey to save them as a clip. Nothing is written to disk until you do.";
         RefreshQualityPresentation(basic);
         var advanced = basic ? Visibility.Collapsed : Visibility.Visible;
         foreach (FrameworkElement element in new FrameworkElement[] { CustomSizeAdvanced,
@@ -102,6 +106,7 @@ public partial class SettingsView
         BasicQualityHint.Visibility = BasicAudioHint.Visibility = BasicNotificationPreview.Visibility =
             basic ? Visibility.Visible : Visibility.Collapsed;
         QualityTradeoffHint.Visibility = basic ? Visibility.Visible : Visibility.Collapsed;
+        QualityRateColumn.Width = basic ? new GridLength(0) : new GridLength(150);
         SoundOutputPanel.Visibility = basic ? Visibility.Collapsed : Visibility.Visible;
         FeedbackVisualGuide.Visibility = _guideActive && GuideStep == 7 ? Visibility.Visible : Visibility.Collapsed;
         var settings = AppSettings.Current;
@@ -139,6 +144,7 @@ public partial class SettingsView
         RecordingQualityControls.Visibility = !_guideActive || step == 4 ? visible : hidden;
         SetupQualityPresets.Visibility = !_guideActive || step == 4 ? visible : hidden;
         RefreshGameProfiles((GameProfileCombo.SelectedItem as QuickClip.Discovery.RecordingProfileRow)?.GameId);
+        RefreshQualityPresentation(basic); // Profile refresh may restore Advanced field labels.
         UpdateSetupPresetStatus();
         GeneralPreferences.Visibility = _guideActive ? hidden : visible;
         ManualDesktopButton.Visibility = _guideActive ? hidden : visible;
@@ -159,17 +165,14 @@ public partial class SettingsView
 
         // Switching Basic/Advanced only changes presentation. Preserve any per-game
         // override and avoid a SelectionChanged recorder restart or settings write.
-        var selected = (QualityCombo.SelectedItem as Choice)?.Value is RecordingQuality current
-            ? current : EditingVideo().Quality;
+        var selected = basic ? AppSettings.Current.RecordQuality :
+            (QualityCombo.SelectedItem as Choice)?.Value is RecordingQuality current ? current : EditingVideo().Quality;
         bool wasLoading = _loading;
         _loading = true;
         try
         {
             IEnumerable<RecordingQuality> values = Enum.GetValues<RecordingQuality>();
-            if (basic)
-                values = values.Where(q => q != RecordingQuality.Indistinguishable ||
-                    selected == RecordingQuality.Indistinguishable);
-            else values = values.Reverse(); // Preserve existing Advanced order.
+            if (!basic) values = values.Reverse(); // Preserve existing Advanced order.
             QualityCombo.ItemsSource = values
                 .Select(q => new Choice(basic ? RecordingPresets.BasicDetailLabel(q) : RecordingPresets.Label(q), q))
                 .ToList();
@@ -280,6 +283,36 @@ public partial class SettingsView
             ? new("Performance", 720, 30, RecordingQuality.Medium, CaptureEngine.NvencSpeed.FastestP2)
             : SetupPresets.First(p => p.Name == name);
 
+    private void BasicRecordingDetails_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsBasicExperience || (_guideActive && GuideStep != 4)) return;
+        _basicRecordingDetailsOpen = RecordingDetailsPanel.Visibility != Visibility.Visible;
+        UpdateBasicRecordingDetails(custom: false);
+    }
+
+    private void UpdateBasicRecordingDetails(bool custom)
+    {
+        bool basic = IsBasicExperience;
+        bool open = !basic || (_basicRecordingDetailsOpen ?? custom);
+        BasicRecordingDetailsButton.Visibility = basic ? Visibility.Visible : Visibility.Collapsed;
+        BasicRecordingDetailsButton.Content = open ? "Hide custom settings" : "Show custom settings";
+        RecordingDetailsPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    internal static int RecordingPresetColumns(double width) => width >= 540 ? 3 : 1;
+
+    private void RecordingPresetTiles_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Primitives.UniformGrid grid && e.WidthChanged)
+        {
+            int columns = RecordingPresetColumns(e.NewSize.Width);
+            if (grid.Columns != columns) grid.Columns = columns;
+        }
+    }
+
+    private static string PresetDetail(SetupVideoPreset preset) =>
+        $"{(preset.Resolution == 0 ? "Source size" : $"Up to {preset.Resolution}p short side")} · {preset.Fps} FPS target · {RecordingPresets.BasicDetailLabel(preset.Quality)}";
+
     private void UpdateSetupPresetStatus()
     {
         if (SetupPresetStatus == null || SetupPresetRecommendation == null || (_guideActive && GuideStep != 4)) return;
@@ -298,16 +331,23 @@ public partial class SettingsView
                     ? resolved.Speed == settings.NvencPreset : true);
         });
         SetupPresetStatus.Text = active == null ? "Selected: Custom" : "Selected: " + active.Name;
-        foreach (var (button, name) in new[]
+        AutoRecordingPresetButton.IsEnabled = ready && !_loading && !_finishingGuide;
+        foreach (var (button, detail, name) in new[]
         {
-            (PresetPerformanceButton, "Performance"), (PresetBalancedButton, "Balanced"), (PresetQualityButton, "Quality")
+            (PresetPerformanceButton, PerformancePresetDetail, "Performance"),
+            (PresetBalancedButton, BalancedPresetDetail, "Balanced"),
+            (PresetQualityButton, QualityPresetDetail, "Quality")
         })
         {
-            button.BorderThickness = active?.Name == name ? new Thickness(2) : new Thickness(1);
-            if (active?.Name == name && Application.Current?.TryFindResource("AccentBrush") is System.Windows.Media.Brush accent)
-                button.BorderBrush = accent;
+            bool selected = active?.Name == name;
+            detail.Text = PresetDetail(ResolveSetupPreset(name, preferred));
+            System.Windows.Automation.AutomationProperties.SetName(button,
+                $"{name}: {detail.Text}{(selected ? ". Selected" : "")}");
+            button.BorderThickness = selected ? new Thickness(2) : new Thickness(1);
+            if (selected) button.SetResourceReference(Control.BorderBrushProperty, "AccentBrush");
             else button.ClearValue(Control.BorderBrushProperty);
         }
+        UpdateBasicRecordingDetails(active == null);
     }
 
     private void SetupPreset_Click(object sender, RoutedEventArgs e)
@@ -337,6 +377,7 @@ public partial class SettingsView
             return;
         }
         GuideError.Text = "";
+        if (IsBasicExperience) _basicRecordingDetailsOpen = false;
         Refresh();
         ScheduleRecorderRestart();
     }
