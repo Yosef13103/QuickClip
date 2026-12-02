@@ -140,7 +140,7 @@ public partial class App : Application
             Dispatcher.BeginInvoke(async () =>
             {
                 try { await window.RenderPagesAsync(render["--render=".Length..], file); }
-                catch (Exception ex) { Log.Essential(DiagnosticCategory.General, "render failed", ex); }
+                catch (Exception ex) { Log.Essential(DiagnosticCategory.General, "render failed", ex, crash: true); }
                 Quit();
             }, DispatcherPriority.ApplicationIdle);
             return;
