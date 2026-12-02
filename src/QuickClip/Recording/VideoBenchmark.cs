@@ -8,7 +8,8 @@ internal static class VideoBenchmark
 {
     internal sealed record Options(bool AllowDesktopCapture = false, int Seconds = 10, string Monitor = "", int Fps = 60,
         int Height = 0, string Encoder = "hevc_nvenc", string Preset = "p4", string Backend = "DesktopDuplication", int? VideoKbps = 20000,
-        bool TimingSampling = true, bool VerboseDiagnostics = false);
+        bool TimingSampling = true, bool VerboseDiagnostics = false,
+        bool SaveMedia = false, string SaveFormat = "mp4");
     private sealed record Sample(DateTimeOffset Utc, double ElapsedSeconds, double CpuPercentMachine, long WorkingSetBytes, long PrivateBytes,
         double SubmittedFps, long ReplayBytes, double ReplaySeconds, long MissingTimelineSlots, string Diagnostics,
         long ManagedAllocatedBytes, int Handles, int Threads);
@@ -18,6 +19,7 @@ internal static class VideoBenchmark
         if (!options.AllowDesktopCapture || options.Seconds is < 5 or > 30 || options.Fps is < 15 or > 240 ||
             options.Height < 0 || options.Height > 4320 ||
             options.Encoder is not ("h264_nvenc" or "hevc_nvenc") || options.Preset is not ("p4" or "p3" or "p2") ||
+            options.SaveFormat is not ("mp4" or "mkv") ||
             !Enum.TryParse<CaptureEngine.MonitorBackend>(options.Backend, out var backend) || !Enum.IsDefined(backend))
             throw new ArgumentException("Benchmark needs explicit desktop consent, 5–30 seconds, 15–240 fps, NVENC and a supported preset/backend.");
         RecordingPresets.ValidateTargetVideoKbps(options.VideoKbps);
@@ -44,7 +46,7 @@ internal static class VideoBenchmark
                 Diagnostics = options.TimingSampling ? 1 : 0,
             };
             string? error = CaptureEngine.Start(monitor.DeviceName, "", options.Fps, size.Width, size.Height, options.Encoder,
-                targetVideoKbps, 192, 5, false, false, false, [], false, [], video);
+                targetVideoKbps, 192, options.SaveMedia ? Math.Max(5, options.Seconds + 2) : 5, false, false, false, [], false, [], video);
             if (error != null) throw new InvalidOperationException(error);
             started = true;
             var samples = new List<Sample>();
@@ -64,12 +66,48 @@ internal static class VideoBenchmark
                     stats.DroppedFrames, CaptureEngine.VideoDiagnostics(), GC.GetTotalAllocatedBytes(), process.HandleCount, process.Threads.Count));
                 cpu = nextCpu; previous = elapsed;
             }
+            // Explicit lab-only opt-in; never read or write user recording locations.
+            string? savedMedia = null;
+            long? savedBytes = null;
+            double? savedSpanSeconds = null;
+            double? saveElapsedMs = null;
+            if (options.SaveMedia)
+            {
+                string root = Environment.GetEnvironmentVariable("QUICKCLIP_BENCH_OUTPUT_ROOT")
+                    ?? throw new InvalidOperationException("Explicit benchmark output root required for SaveMedia.");
+                string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                string jsonOutput = Path.GetFullPath(output);
+                if (!jsonOutput.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("SaveMedia output must be inside approved isolated benchmark root.");
+                savedMedia = Path.ChangeExtension(jsonOutput, "." + options.SaveFormat);
+                if (File.Exists(savedMedia))
+                    throw new IOException("Refusing to overwrite existing benchmark media.");
+                var position = CaptureEngine.GetReplayPosition()
+                    ?? throw new InvalidOperationException("No encoded replay position available.");
+                var saveTimer = Stopwatch.StartNew();
+                string? saveError = CaptureEngine.SaveReplay(savedMedia, Math.Max(3, options.Seconds - 2),
+                    "Isolated benchmark capture", position, false, [], out var span);
+                saveTimer.Stop();
+                if (saveError != null) throw new InvalidOperationException("Native replay save: " + saveError);
+                savedBytes = new FileInfo(savedMedia).Length;
+                savedSpanSeconds = span.DurationUs / 1000000d;
+                saveElapsedMs = saveTimer.Elapsed.TotalMilliseconds;
+                if (savedSpanSeconds <= 0 || savedBytes <= 0)
+                    throw new InvalidDataException("Native replay output is empty or duration invalid.");
+            }
             DiagnosticCursor cursor = default;
             var events = Log.Read(ref cursor);
             File.WriteAllText(output, JsonSerializer.Serialize(new
             {
                 Options = options,
                 TargetVideoKbps = targetVideoKbps,
+                SavedMedia = savedMedia,
+                SavedBytes = savedBytes,
+                SavedSpanSeconds = savedSpanSeconds,
+                SaveElapsedMs = saveElapsedMs,
+                MeasuredFileMbps = savedBytes.HasValue && savedSpanSeconds > 0
+                    ? (double?)(savedBytes.Value * 8d / savedSpanSeconds.Value / 1000000d) : null,
                 Displays = Monitors.Diagnostics(),
                 Samples = samples,
                 RetainedDiagnosticEvents = events?.Entries.Length ?? 0,
