@@ -13,8 +13,8 @@ namespace QuickClip.Updates;
 internal static class MuninnTransfer
 {
     private const string SetupUrl = "https://github.com/Yosef13103/Muninn/releases/download/v0.0.1/Muninn-0.0.1-setup.exe";
-    private const long SetupBytes = 179437814;
-    private const string SetupHash = "70B0B7F1955CF376F72BF96EE6287C58CEBDD169462C1E79CE5B59E9760DCD98";
+    private const long SetupBytes = 179335178;
+    private const string SetupHash = "70647E1712C29C9ADDF21BEB6A6760AA43B9369369A8AD2F6AD331696908EBD4";
     private const string MuninnInstall = @"Software\Muninn\Install";
     private const string QuickClipUninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{90FB3786-4F27-41D1-B7D6-44E671DE28CA}_is1";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
