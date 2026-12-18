@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using System.Windows;
 using Microsoft.Win32;
@@ -204,30 +206,115 @@ internal static class MuninnTransfer
         return (outputSettings, outputLocal, emptyShared);
     }
 
+    // The bridge, not Muninn, owns this conversion. The raw verified snapshot
+    // stays untouched for recovery; the new app upgrades its own library schema.
     internal static string PrepareProfile(string work, string assemblyFolder, string settings, string local, string clips)
     {
         var snapshot = Snapshot(work, settings, local);
-        string backup = Directory.CreateDirectory(Path.Combine(work,"verified-backup")).FullName;
-        var assembly = Assembly.LoadFrom(Path.Combine(assemblyFolder, "Muninn.dll"));
-        Type Api(string name) => assembly.GetType("QuickClip.Updates." + name, true)!;
-        var api = Api("PersonalProfileMigration");
-        var request = Activator.CreateInstance(Api("PersonalProfileMigrationRequest"))!;
         string target = Path.Combine(work, "activated");
-        void Set(string name, object value) => request.GetType().GetProperty(name)!.SetValue(request, value);
-        Set("SourceSettingsDirectory", snapshot.Settings);
-        Set("SourceLocalDirectory", snapshot.Local);
-        Set("LegacyDefaultClipsDirectory", clips);
-        // Original shared export files stay in place: they are neither migrated nor expired by Muninn.
-        Set("LegacySharedDirectory", snapshot.EmptyShared);
-        Set("StagingRoot", backup);
-        Set("TargetSettingsDirectory", Path.Combine(target, "settings"));
-        Set("TargetLocalDirectory", Path.Combine(target, "local"));
-        Set("SourceQuiescenceConfirmed", true);
-        // Only the candidate is activated here. Actual existing registrations are retired after publication.
-        Set("LegacyRegistrationsConfirmedResolved", true);
-        api.GetMethod("ActivatePortable")!.Invoke(null, [request, CancellationToken.None]);
-        api.GetMethod("ReadPortableActivation")!.Invoke(null, [backup, target]);
+        string targetSettings = Path.Combine(target, "settings");
+        string targetLocal = Path.Combine(target, "local");
+        if (Path.Exists(target)) throw new IOException("Migration candidate already exists.");
+        CopyTree(snapshot.Settings, targetSettings);
+        Directory.CreateDirectory(targetLocal);
+        foreach (string name in new[] { "clip-details", "editor-recovery" })
+        {
+            string input = Path.Combine(snapshot.Local, name);
+            if (Directory.Exists(input)) CopyTree(input, Path.Combine(targetLocal, name));
+        }
+        string file = Path.Combine(targetSettings, "settings.json");
+        string raw = File.ReadAllText(file);
+        using (var document = JsonDocument.Parse(raw))
+        {
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                document.RootElement.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
+                throw new InvalidDataException("The legacy settings file is not a unique JSON object.");
+        }
+        var json = JsonNode.Parse(raw)!.AsObject();
+        if (!json.ContainsKey("ClipsFolder")) json["ClipsFolder"] = clips;
+        void ValidateMediaRoot(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+                throw new InvalidDataException("A recording folder is not an absolute path.");
+            string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            foreach (string profile in new[] { settings, local })
+            {
+                string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profile));
+                if (normalized.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                    normalized.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("A recording folder is inside the retired profile. Move those recordings to a normal recording folder first.");
+            }
+        }
+        ValidateMediaRoot(json["ClipsFolder"]?.GetValue<string>());
+        if (json["AdditionalClipSources"] is JsonArray additional)
+            foreach (var path in additional) ValidateMediaRoot(path?.GetValue<string>());
+        json["RecordingEnabled"] = false;
+        json["ReplayOnboardingCompleted"] = false;
+        json["GuidedSetupStep"] = 0;
+        json["LegacyMigrationReview"] = true;
+        File.WriteAllText(file, json.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        // Verify roundtrip without accessing or changing any live application settings.
+        var result = JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+        if (result["RecordingEnabled"]!.GetValue<bool>() || !result["LegacyMigrationReview"]!.GetValue<bool>())
+            throw new IOException("Migrated recording consent could not be verified.");
+
+        string snapshotLibrary = Path.Combine(snapshot.Local, "library");
+        if (Directory.Exists(snapshotLibrary))
+        {
+            string snapshotDb = Path.Combine(snapshotLibrary, "clips.sqlite3");
+            if (!File.Exists(snapshotDb)) throw new InvalidDataException("The library journal has no database.");
+            string working = Path.Combine(work, "library-working");
+            CopyTree(snapshotLibrary, working);
+            string destination = Path.Combine(Directory.CreateDirectory(Path.Combine(targetLocal, "library")).FullName, "clips.sqlite3");
+            using var source = OpenSnapshot(Path.Combine(working, "clips.sqlite3"), false);
+            var expected = InspectDatabase(source);
+            using (var output = OpenSnapshot(destination, true)) source.BackupDatabase(output);
+            using var verified = OpenSnapshot(destination, false);
+            var actual = InspectDatabase(verified);
+            if (actual.Count != expected.Count || expected.Any(p => !actual.TryGetValue(p.Key, out long count) || count != p.Value))
+                throw new IOException("The migrated SQLite library does not match the snapshot.");
+        }
         return target;
+    }
+
+    private static SqliteConnection OpenSnapshot(string path, bool create)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path, Mode = create ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite,
+            Pooling = false, DefaultTimeout = 10
+        }.ToString());
+        try { connection.Open(); return connection; }
+        catch { connection.Dispose(); throw; }
+    }
+
+    private static Dictionary<string, long> InspectDatabase(SqliteConnection connection)
+    {
+        object? Scalar(string query)
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = query;
+            return command.ExecuteScalar();
+        }
+        if (Convert.ToInt64(Scalar("PRAGMA application_id;")) != 0x51434C49 ||
+            Convert.ToInt64(Scalar("PRAGMA user_version;")) is < 1 or > 17 ||
+            !string.Equals(Scalar("PRAGMA quick_check;") as string, "ok", StringComparison.Ordinal))
+            throw new InvalidDataException("The legacy SQLite library is invalid or unsupported.");
+        using (var check = connection.CreateCommand())
+        {
+            check.CommandText = "PRAGMA foreign_key_check;";
+            using var reader = check.ExecuteReader();
+            if (reader.Read()) throw new InvalidDataException("The legacy library has foreign key violations.");
+        }
+        var names = new List<string>();
+        using (var tables = connection.CreateCommand())
+        {
+            tables.CommandText = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%';";
+            using var reader = tables.ExecuteReader();
+            while (reader.Read()) names.Add(reader.GetString(0));
+        }
+        return names.ToDictionary(name => name, name => Convert.ToInt64(Scalar("SELECT count(*) FROM \"" + name.Replace("\"", "\"\"") + "\";")),
+            StringComparer.Ordinal);
     }
 
     internal static void PublishProfile(string candidate, string settings, string local, bool replaceExisting, string work,

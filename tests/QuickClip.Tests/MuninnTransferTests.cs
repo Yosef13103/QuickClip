@@ -30,6 +30,40 @@ public class MuninnTransferTests
         finally { Directory.Delete(root,true); }
     }
 
+    [Fact]
+    public void PrepareProfile_is_independent_of_Muninn_assembly_and_preserves_verified_database()
+    {
+        var root = Directory.CreateTempSubdirectory("muninn-bridge-").FullName;
+        try
+        {
+            string Dir(string name) => Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+            string settings = Dir("settings"), local = Dir("local"), work = Dir("work"), clips = Dir("clips");
+            string original = "{\"RecordingEnabled\":true,\"EnableReplayOnStartup\":true,\"BufferSeconds\":47,\"UnknownLegacyValue\":17}";
+            File.WriteAllText(Path.Combine(settings, "settings.json"), original);
+            var db = new QuickClip.Library.LibraryDatabase(Path.Combine(Dir(@"local\library"), "clips.sqlite3"));
+            using (var connection = db.Open())
+            using (var sql = connection.CreateCommand())
+            {
+                sql.CommandText = "INSERT INTO tags(name,name_key) VALUES ('Keep','KEEP')";
+                sql.ExecuteNonQuery();
+            }
+            string candidate = MuninnTransfer.PrepareProfile(work, Dir("no-muninn-assembly"), settings, local, clips);
+            var migrated = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(candidate, "settings", "settings.json")))!;
+            Assert.False(migrated["RecordingEnabled"]!.GetValue<bool>());
+            Assert.True(migrated["LegacyMigrationReview"]!.GetValue<bool>());
+            Assert.True(migrated["EnableReplayOnStartup"]!.GetValue<bool>());
+            Assert.Equal(47, migrated["BufferSeconds"]!.GetValue<int>());
+            Assert.Equal(17, migrated["UnknownLegacyValue"]!.GetValue<int>());
+            Assert.Equal(clips, migrated["ClipsFolder"]!.GetValue<string>());
+            Assert.Equal(original, File.ReadAllText(Path.Combine(settings, "settings.json")));
+            using var migratedDb = new QuickClip.Library.LibraryDatabase(Path.Combine(candidate, "local", "library", "clips.sqlite3")).Open();
+            using var check = migratedDb.CreateCommand();
+            check.CommandText = "SELECT count(*) FROM tags WHERE name='Keep'";
+            Assert.Equal(1L, (long)check.ExecuteScalar()!);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(false,false)]
     [InlineData(false,true)]
