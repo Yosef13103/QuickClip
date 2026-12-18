@@ -50,10 +50,14 @@
   <ItemGroup>
     <CaptureEngineSource Include="$(CaptureEngineDir)*.cpp;$(CaptureEngineDir)*.h;$(MSBuildThisFileDirectory)..\..\scripts\build-capture.ps1;$(DepsDir)ffmpeg-dev\lib\*.lib;$(DepsDir)ffmpeg-dev\include\**\*.h" />
   </ItemGroup>
-  <Target Name="BuildCaptureEngine" BeforeTargets="BeforeBuild" Inputs="@(CaptureEngineSource)" Outputs="$(CaptureEngineDll)">
+  <PropertyGroup Condition="'$(TransferPayload)' == 'true' And '$(RUNNER_ENVIRONMENT)' == 'github-hosted'">
+    <CaptureEngineDll>$(DepsDir)QuickClipCapture.dll</CaptureEngineDll>
+    <UseReleasedCapture>true</UseReleasedCapture>
+  </PropertyGroup>
+  <Target Name="BuildCaptureEngine" Condition="'$(UseReleasedCapture)' != 'true'"  BeforeTargets="BeforeBuild" Inputs="@(CaptureEngineSource)" Outputs="$(CaptureEngineDll)">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\build-capture.ps1&quot;" ContinueOnError="$(CaptureBuildFailure)" />
   </Target>
-  <Target Name="IncludeCaptureEngine" AfterTargets="BuildCaptureEngine">
+  <Target Name="IncludeCaptureEngine" BeforeTargets="BeforeBuild" DependsOnTargets="BuildCaptureEngine">
     <ItemGroup Condition="Exists('$(CaptureEngineDll)')">
       <None Include="$(CaptureEngineDll)" Link="QuickClipCapture.dll" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
