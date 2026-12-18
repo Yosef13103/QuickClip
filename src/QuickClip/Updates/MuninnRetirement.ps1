@@ -19,13 +19,35 @@ try {
     if ($registration.InstallLocation.TrimEnd('\') -ine (Split-Path -Parent $OldExe) -or $registration.UninstallString.Trim('"') -ine $Uninstaller) {
         throw 'QuickClip uninstall registration changed.'
     }
+    $app=Start-Process -FilePath $MuninnExe -WorkingDirectory (Split-Path -Parent $MuninnExe) -PassThru
+    if ($app.WaitForExit(3000)) {throw "Muninn exited during startup ($($app.ExitCode))."}
     $args='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /LOG="{0}"' -f (Join-Path $work 'uninstall.log')
     $proc=Start-Process -FilePath $Uninstaller -ArgumentList $args -PassThru -Wait
     if ($proc.ExitCode -ne 0 -or (Test-Path -LiteralPath $OldExe) -or (Test-Path -LiteralPath $oldUninstall) -or (Test-Path -LiteralPath $oldKey)) {
         throw "QuickClip removal did not complete (exit $($proc.ExitCode))."
     }
-    $app=Start-Process -FilePath $MuninnExe -WorkingDirectory (Split-Path -Parent $MuninnExe) -PassThru
-    if ($app.WaitForExit(3000)) {throw "Muninn exited during startup ($($app.ExitCode))."}
+    $profileText=''
+    $newSettings=Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Muninn\settings.json'
+    if(Test-Path -LiteralPath $newSettings){$profileText=Get-Content -LiteralPath $newSettings -Raw}
+    $id=Split-Path -Leaf $work
+    foreach($parent in @([Environment]::GetFolderPath('ApplicationData'),[Environment]::GetFolderPath('LocalApplicationData'))) {
+        $legacy=Join-Path $parent 'QuickClip Personal'
+        if(!(Test-Path -LiteralPath $legacy -PathType Container)){continue}
+        try {
+            # Do not relocate a live media location or one that imported settings still refer to.
+            $escaped=$legacy.Replace('\','\\')
+            $media=@(Get-ChildItem -LiteralPath $legacy -File -Recurse | Where-Object Extension -match '^\.(mp4|mkv|webm|avi|mov|m4v|mp3|wav|flac|ogg|m4a|aac)$' | Select-Object -First 1)
+            $links=@(Get-ChildItem -LiteralPath $legacy -Recurse -Attributes ReparsePoint | Select-Object -First 1)
+            if($profileText.IndexOf($escaped,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $media.Count -or $links.Count) {continue}
+            $backup=Join-Path $parent ('Muninn-legacy-profile-'+$id)
+            if(Test-Path -LiteralPath $backup){throw 'Backup path exists'}
+            [IO.Directory]::Move($legacy,$backup)
+            Add-Content -LiteralPath (Join-Path $work 'original-profiles.txt') -Value $backup
+        } catch {
+            # Muninn is already installed and running. Preserve any original files that could not be retired.
+            Add-Content -LiteralPath (Join-Path $work 'original-profiles.txt') -Value ("Retained {0}: {1}" -f $legacy,$_.Exception.Message)
+        }
+    }
     Set-Content -LiteralPath (Join-Path $work 'complete') -Value 'Muninn installed and opened; QuickClip uninstalled'
 } catch {
     Set-Content -LiteralPath (Join-Path $work 'error.txt') -Value $_.Exception.Message

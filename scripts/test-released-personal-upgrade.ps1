@@ -205,6 +205,9 @@ throw new InvalidDataException("Released worker resource missing.");
         $muninn=(Get-ItemProperty -LiteralPath $newKey -Name Executable).Executable
         if ($muninn -ine "$env:LOCALAPPDATA\Programs\Muninn\Muninn.exe" -or !(Test-Path $muninn)) {throw 'Normal Muninn installation missing'}
         if (Test-Path $exe) {throw 'QuickClip executable was retained'}
+        if ((Test-Path $profile) -or (Test-Path $local)) {throw 'Legacy profile was not retired to recovery'}
+        if (!(Get-ChildItem -LiteralPath $migration -Recurse -File -Filter original-profiles.txt | Select-Object -First 1)) {throw 'No retirement receipt'}
+
         if ((Test-Path $installKey) -or (Test-Path $uninstallKey)) {throw 'QuickClip installation registration was retained'}
         if (Get-ItemProperty -LiteralPath $runKey -Name 'QuickClip Personal' -ErrorAction SilentlyContinue) {throw 'QuickClip startup was retained'}
         $menu=[Environment]::GetFolderPath('Programs')
