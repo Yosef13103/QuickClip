@@ -37,6 +37,11 @@ public static class FixtureDialogs {
             result = title + " " + b.ToString();
             if (title != caption || (choice == 6 && !b.ToString().Contains("Download Muninn 0.0.1"))) return true;
             var button = GetDlgItem(w,choice);
+            // A one-button Windows message box may expose its close action as IDCANCEL.
+            if (choice == 1 && title == "Transfer complete" && b.ToString().Contains("Open Muninn (transferred)")) {
+                if (PostMessage(w,0x0010,IntPtr.Zero,IntPtr.Zero)) result="invoked";
+                return false;
+            }
             if (button != IntPtr.Zero && PostMessage(button,0x00F5,IntPtr.Zero,IntPtr.Zero)) result="invoked";
             return false;
         },IntPtr.Zero);
