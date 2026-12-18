@@ -10,33 +10,58 @@ $start=(New-Object -ComObject WScript.Shell).CreateShortcut("$menu\Transfer to M
 if ($start.TargetPath -ine "$env:LOCALAPPDATA\Programs\QuickClip Personal\QuickClip.exe" -or $start.Arguments -cne '--transfer-to-muninn') { throw 'Transfer shortcut missing' }
 $dest="$env:LOCALAPPDATA\Muninn Transfer"
 if(Test-Path $dest){throw 'Already transferred'}
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FixtureDialogs {
+    public delegate bool Visit(IntPtr w, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint id, Visit visit, IntPtr data);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder b, int size);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w, StringBuilder b, int size);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr w, int id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetDlgItemText(IntPtr w, int id, StringBuilder b, int size);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr w, uint msg, IntPtr id, IntPtr param);
+    public static string Check(uint thread, uint owner, string caption, int choice) {
+        string result = "";
+        EnumThreadWindows(thread, (w,unused) => {
+            GetWindowThreadProcessId(w, out uint actual);
+            if (owner != actual) return true;
+            var b = new StringBuilder(4096);
+            GetClassName(w,b,b.Capacity);
+            if (b.ToString() != "#32770") return true;
+            GetWindowText(w,b,b.Capacity);
+            var title = b.ToString();
+            GetDlgItemText(w,65535,b,b.Capacity);
+            result = title + " " + b.ToString();
+            if (title != caption || (choice == 6 && !b.ToString().Contains("Download Muninn 0.0.1"))) return true;
+            var button = GetDlgItem(w,choice);
+            if (button != IntPtr.Zero && PostMessage(button,0x00F5,IntPtr.Zero,IntPtr.Zero)) result="invoked";
+            return false;
+        },IntPtr.Zero);
+        return result;
+    }
+}
+"@
 $proc=Start-Process $start.TargetPath -ArgumentList $start.Arguments -PassThru
-function Invoke-FixtureButton([string]$caption,[string]$button) {
-    $until=[DateTime]::UtcNow.AddMinutes(3)
+function Invoke-FixtureButton([string]$caption,[int]$button) {
+    $until=[DateTime]::UtcNow.AddSeconds(100)
+    $last=''
     do {
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 500
+        $proc.Refresh()
         if ($proc.HasExited) { throw "Transfer exited before $caption" }
-        $u=[Windows.Automation.AutomationElement]
-        $scope=[Windows.Automation.TreeScope]
-        $condition=[Windows.Automation.PropertyCondition]::new($u::ProcessIdProperty,$proc.Id)
-        foreach ($win in $u::RootElement.FindAll($scope::Children,$condition)) {
-            if ($win.Current.ClassName -ne '#32770') {continue}
-            $nodes=$win.FindAll($scope::Descendants,[Windows.Automation.Condition]::TrueCondition)
-            $text=($nodes|ForEach-Object {$_.Current.Name}) -join ' '
-            if ($win.Current.Name -ne $caption -or ($button -eq 'Yes' -and $text -notlike '*Download Muninn 0.0.1*')) {throw "Unexpected fixture message: $text"}
-            foreach($node in $nodes){
-                if ($node.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $node.Current.Name.Replace('&','') -eq $button){
-                    $node.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-                    return
-                }
-            }
+        foreach ($thread in $proc.Threads) {
+            $msg=[FixtureDialogs]::Check($thread.Id,$proc.Id,$caption,$button)
+            if ($msg -eq 'invoked') {return}
+            if ($msg) { $last=$msg }
         }
     }while([DateTime]::UtcNow -lt $until)
-    throw "No $button button for $caption"
+    throw "Missing fixture dialog $caption. Last dialog $last"
 }
-Invoke-FixtureButton 'Transfer to Muninn' 'Yes'
-Invoke-FixtureButton 'Transfer complete' 'OK'
+Invoke-FixtureButton 'Transfer to Muninn' 6
+Invoke-FixtureButton 'Transfer complete' 1
 if (!$proc.WaitForExit(15000) -or $proc.ExitCode) {throw 'Transfer failed'}
 $shortcut=(New-Object -ComObject WScript.Shell).CreateShortcut("$menu\Muninn (transferred).lnk")
 if ($shortcut.TargetPath -ine "$dest\Muninn\Launch-Muninn-Portable.cmd" -or !(Test-Path $shortcut.TargetPath)) {throw 'Missing isolated launcher'}
