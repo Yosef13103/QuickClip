@@ -11,12 +11,9 @@ using Microsoft.Win32;
 namespace QuickClip.Updates;
 
 // The final QuickClip installer is a compatibility bridge for the old OTA worker.
-// The real installation is the pinned, published Muninn setup.
+// The real installation is the verified setup from the latest stable Muninn release.
 internal static class MuninnTransfer
 {
-    private const string SetupUrl = "https://github.com/Yosef13103/Muninn/releases/download/v0.0.1/Muninn-0.0.1-setup.exe";
-    private const long SetupBytes = 179335178;
-    private const string SetupHash = "70647E1712C29C9ADDF21BEB6A6760AA43B9369369A8AD2F6AD331696908EBD4";
     private const string MuninnInstall = @"Software\Muninn\Install";
     private const string QuickClipUninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{90FB3786-4F27-41D1-B7D6-44E671DE28CA}_is1";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -101,6 +98,10 @@ internal static class MuninnTransfer
 
     private static async Task<string> InstallMuninn(string work)
     {
+        using var client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("QuickClip-Muninn-Transfer");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var release = await MuninnTransferRelease.ReadLatestAsync(client, timeout.Token);
         using var current = Registry.CurrentUser.OpenSubKey(MuninnInstall);
         string? existing = current?.GetValue("Executable") as string;
         string destination = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Muninn");
@@ -109,35 +110,38 @@ internal static class MuninnTransfer
             PersonalInstaller.RequireOrdinaryPath(existing);
             if (!File.Exists(existing) || !string.Equals(Path.GetFileName(existing), "Muninn.exe", StringComparison.OrdinalIgnoreCase))
                 throw new IOException("The existing Muninn registration is invalid.");
-            if (FileVersionInfo.GetVersionInfo(existing).FileVersion?.Trim() != "0.0.1.0")
-                throw new IOException("A different Muninn version is already installed. No downgrade was attempted.");
+            if (!Version.TryParse(FileVersionInfo.GetVersionInfo(existing).FileVersion?.Trim(), out var installed))
+                throw new IOException("The existing Muninn version could not be verified.");
+            if (installed >= Version.Parse(release.FileVersion)) return existing;
             destination = Path.GetDirectoryName(existing)!;
         }
         else if (Path.Exists(destination))
             throw new IOException("A Muninn installation folder already exists without a registered installer. No files were overwritten.");
 
-        string setup = Path.Combine(work, "Muninn-0.0.1-setup.exe");
-        using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        using (var input = await client.GetStreamAsync(SetupUrl, timeout.Token))
-        using (var output = new FileStream(setup, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        string setup = Path.Combine(work, release.Name);
+        using (var download = await release.OpenInstallerAsync(client, timeout.Token))
         {
+            download.EnsureSuccessStatusCode();
+            using var input = await download.Content.ReadAsStreamAsync(timeout.Token);
+            using var output = new FileStream(setup, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             var buffer = new byte[81920];
             int read;
             while ((read = await input.ReadAsync(buffer, timeout.Token)) > 0)
             {
-                if (output.Length + read > SetupBytes) throw new InvalidDataException("Unexpected installer size.");
+                if (output.Length + read > release.Size) throw new InvalidDataException("Unexpected installer size.");
                 await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
             }
             output.Position = 0;
-            if (output.Length != SetupBytes || Convert.ToHexString(await SHA256.HashDataAsync(output, timeout.Token)) != SetupHash)
+            if (output.Length != release.Size || Convert.ToHexString(await SHA256.HashDataAsync(output, timeout.Token)) != release.Sha256)
                 throw new InvalidDataException("Muninn installer verification failed.");
             output.Flush(true);
         }
         // Keep the verified bytes locked against changes while Setup opens and runs them.
         using var readLock = new FileStream(setup, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (Convert.ToHexString(await SHA256.HashDataAsync(readLock)) != SetupHash)
+        if (Convert.ToHexString(await SHA256.HashDataAsync(readLock, timeout.Token)) != release.Sha256)
             throw new InvalidDataException("Muninn installer changed before launch.");
+        if (!release.MatchesInstaller(FileVersionInfo.GetVersionInfo(setup)))
+            throw new InvalidDataException("The Muninn installer does not match the verified release.");
         var info = new ProcessStartInfo(setup) { UseShellExecute = false, WorkingDirectory = work };
         foreach (var arg in new[] { "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART",
             "/RESTARTEXITCODE=20", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/DIR=" + destination, "/LOG=" + Path.Combine(work,"setup.log") })
@@ -148,7 +152,7 @@ internal static class MuninnTransfer
         using var registered = Registry.CurrentUser.OpenSubKey(MuninnInstall);
         string exe = Path.Combine(destination, "Muninn.exe");
         if (!string.Equals(registered?.GetValue("Executable") as string, exe, StringComparison.OrdinalIgnoreCase) ||
-            !File.Exists(exe) || FileVersionInfo.GetVersionInfo(exe).FileVersion?.Trim() != "0.0.1.0")
+            !File.Exists(exe) || FileVersionInfo.GetVersionInfo(exe).FileVersion?.Trim() != release.FileVersion)
             throw new IOException("Muninn installation could not be verified.");
         PersonalInstaller.RequireOrdinaryPath(exe);
         return exe;
