@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$CandidateSetup,
     [Parameter(Mandatory)][string]$CandidatePayload,
     [ValidateSet('1.2.0','1.2.2','1.3.2')][string]$ReleasedVersion = '1.2.0',
-    [ValidateSet('1.2.1','1.3.1','1.3.2','1.3.3')][string]$CandidateVersion = '1.2.1'
+    [ValidateSet('1.2.1','1.3.1','1.3.2','1.3.3')][string]$CandidateVersion = '1.2.1',
+    [switch]$ExpectMuninnTransfer
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner only.' }
@@ -142,6 +143,10 @@ throw new InvalidDataException("Released worker resource missing.");
         BufferSeconds=47; ClipsFolder=$clips; SeenVersion=$version
         Games=@{EnabledLaunchers=@(); DiscoverSteam=$false; DiscoverEpic=$false; DiscoverGog=$false}
     } | ConvertTo-Json -Depth 5))
+    if ($ExpectMuninnTransfer) {
+        $null=New-Item -ItemType Directory -Path $local -Force
+        Set-Content -LiteralPath (Join-Path $local 'quickclip.log') -Value 'obsolete diagnostics'
+    }
     $parent = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru
     Wait-Until {
         if ($parent.HasExited) { throw 'Released application exited before readiness.' }
@@ -149,6 +154,20 @@ throw new InvalidDataException("Released worker resource missing.");
         catch [Threading.WaitHandleCannotBeOpenedException] { return $false }
     } 30 'Released application did not acquire its primary instance.'
     Start-Sleep -Seconds 2
+    if ($ExpectMuninnTransfer) {
+        $shared = Join-Path ([Environment]::GetFolderPath('MyVideos')) 'QuickClip Personal Shared'
+        $null=New-Item -ItemType Directory -Path $shared -Force
+        1..5 | ForEach-Object { Set-Content -LiteralPath (Join-Path $shared "$_.mp4") -Value "shared fixture $_" }
+        $sharedProof = @(Get-ChildItem $shared -File | Get-FileHash)
+        $db=Join-Path $local 'library\clips.sqlite3'
+        Wait-Until { Test-Path -LiteralPath $db } 30 'Released app never opened its library.'
+        Set-Content -LiteralPath (Join-Path $scratch 'seed.py') -Value 'import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=15);c.execute("INSERT INTO tags(name,name_key) VALUES (?,?)",("Keep","KEEP"));c.commit();c.close()'
+        python (Join-Path $scratch 'seed.py') $db
+        if ($LASTEXITCODE) {throw 'Could not seed legacy library'}
+        $runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if (!(Test-Path $runKey)) {$null=New-Item -Path $runKey -Force}
+        Set-ItemProperty -LiteralPath $runKey -Name 'QuickClip Personal' -Value ('"{0}" --windows-startup' -f $exe)
+    }
     $plan = @{Executable=$exe; Package=[IO.Path]::GetFileName($package); Size=$size; Sha256=$hash
         CurrentVersion=$ReleasedVersion; Version=$version; ParentId=$parent.Id; ParentStart=$parent.StartTime.ToFileTimeUtc().ToString()}
     [IO.File]::WriteAllText((Join-Path $stage 'plan.json'),($plan | ConvertTo-Json))
@@ -172,6 +191,38 @@ throw new InvalidDataException("Released worker resource missing.");
         $worker.HasExited
     } 240 'Released worker did not finish.'
     if ($worker.ExitCode -ne 0) { throw "Released worker exited $($worker.ExitCode)." }
+    if ($ExpectMuninnTransfer) {
+        $migration = Join-Path $env:LOCALAPPDATA 'Muninn Migration'
+        Wait-Until {
+            if (Test-Path $migration) {
+                $errorFile=Get-ChildItem -LiteralPath $migration -Recurse -File -Filter error.txt | Select-Object -First 1
+                if ($errorFile) { throw (Get-Content -LiteralPath $errorFile.FullName -Raw) }
+                return [bool](Get-ChildItem -LiteralPath $migration -Recurse -File -Filter complete | Select-Object -First 1)
+            }
+            return $false
+        } 600 'The automatic Muninn migration did not finish.'
+        $newKey='HKCU:\Software\Muninn\Install'
+        $muninn=(Get-ItemProperty -LiteralPath $newKey -Name Executable).Executable
+        if ($muninn -ine "$env:LOCALAPPDATA\Programs\Muninn\Muninn.exe" -or !(Test-Path $muninn)) {throw 'Normal Muninn installation missing'}
+        if (Test-Path $exe) {throw 'QuickClip executable was retained'}
+        if ((Test-Path $installKey) -or (Test-Path $uninstallKey)) {throw 'QuickClip installation registration was retained'}
+        if (Get-ItemProperty -LiteralPath $runKey -Name 'QuickClip Personal' -ErrorAction SilentlyContinue) {throw 'QuickClip startup was retained'}
+        $menu=[Environment]::GetFolderPath('Programs')
+        $lnk=Join-Path $menu 'Muninn.lnk'
+        if (!(Test-Path $lnk) -or (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath -ine $muninn) {throw 'Muninn Start shortcut missing'}
+        if (Test-Path (Join-Path $menu 'QuickClip Personal.lnk')) {throw 'QuickClip Start shortcut was retained'}
+        if (!(Get-Process Muninn -ErrorAction SilentlyContinue | Where-Object Path -ieq $muninn)) {throw 'Muninn was not opened automatically'}
+        $newSettings=Get-Content -LiteralPath "$env:APPDATA\Muninn\settings.json" -Raw | ConvertFrom-Json
+        if ($newSettings.BufferSeconds -ne 47 -or $newSettings.RecordingEnabled -or $newSettings.ClipsFolder -ine $clips) {throw 'Muninn settings did not transfer'}
+        $newDb="$env:LOCALAPPDATA\Muninn\library\clips.sqlite3"
+        Set-Content -LiteralPath (Join-Path $scratch 'verify.py') -Value 'import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=15);assert c.execute("pragma quick_check").fetchone()[0]=="ok";assert c.execute("select count(*) from tags where name=?",("Keep",)).fetchone()[0]==1'
+        python (Join-Path $scratch 'verify.py') $newDb
+        if ($LASTEXITCODE) {throw 'Migrated library did not preserve tag and integrity'}
+        foreach ($proof in $sharedProof) { if ((Get-FileHash $proof.Path).Hash -ne $proof.Hash) {throw 'Shared media changed'} }
+        if ((Get-FileHash $sentinel).Hash -ne $sentinelHash) {throw 'Recording media changed'}
+        Write-Host 'PASS: released 1.3.2 OTA automatically installed and opened normal Muninn, migrated settings and library, ignored logs, preserved all five shared files, and uninstalled QuickClip.'
+        return
+    }
     Assert-Installed $version
     if (Test-Path -LiteralPath (Join-Path $local 'updates\pending')) { throw 'Successful upgrade left a recovery marker.' }
     foreach ($rel in [IO.File]::ReadAllLines((Join-Path $CandidatePayload 'quickclip-install-files.txt'))) {

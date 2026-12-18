@@ -35,12 +35,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+Type: files; Name: "{autoprograms}\Transfer to Muninn.lnk"
+
 [Icons]
-Name: "{autoprograms}\Transfer to Muninn"; Filename: "{app}\QuickClip.exe"; Parameters: "--transfer-to-muninn"
 Name: "{autoprograms}\QuickClip Personal"; Filename: "{app}\QuickClip.exe"
 
 [Run]
-Filename: "{app}\QuickClip.exe"; Description: "Open QuickClip Personal"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\QuickClip.exe"; Description: "Upgrade to Muninn"; Flags: nowait skipifsilent
 
 [UninstallRun]
 Filename: "{app}\QuickClip.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitQuickClipPersonal"

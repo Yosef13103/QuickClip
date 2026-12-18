@@ -65,6 +65,19 @@ public partial class App : Application
             return;
         }
 
+        // The 1.3.3 installed Personal build is the terminal update bridge.
+        // The original updater restarts this executable with no arguments.
+        if (AppProfile.IsPersonal && AppProfile.UsesDefaultDataRoot && Updates.Updater.IsPersonalInstalledCopy)
+        {
+            if (args.Contains("--quit") || args.Contains("--save-clip"))
+            {
+                Shutdown(0);
+                return;
+            }
+            _ = OfferTransferAsync();
+            return;
+        }
+
         bool renderTest = false;
 #if DEBUG
         // Page renders run beside a normal QuickClip, without recording or touching its settings.

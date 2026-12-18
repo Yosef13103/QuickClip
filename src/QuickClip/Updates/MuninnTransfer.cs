@@ -1,5 +1,5 @@
+using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -8,123 +8,294 @@ using Microsoft.Win32;
 
 namespace QuickClip.Updates;
 
-// Only the final Personal update offers this command. Muninn does not depend on it.
+// The final QuickClip installer is a compatibility bridge for the old OTA worker.
+// The real installation is the pinned, published Muninn setup.
 internal static class MuninnTransfer
 {
-    private const string Url = "https://github.com/Yosef13103/Muninn/releases/download/v0.0.1/Muninn-0.0.1-win-x64.zip";
-    private const long Bytes = 248995253;
-    private const string Digest = "B55EB7CD39AF91C48417B974A2A161D1D44F54C534B981C4489C0922C8A2D4EC";
-    internal const string Launcher = "Launch-Muninn-Portable.cmd";
+    private const string SetupUrl = "https://github.com/Yosef13103/Muninn/releases/download/v0.0.1/Muninn-0.0.1-setup.exe";
+    private const long SetupBytes = 179437814;
+    private const string SetupHash = "70B0B7F1955CF376F72BF96EE6287C58CEBDD169462C1E79CE5B59E9760DCD98";
+    private const string MuninnInstall = @"Software\Muninn\Install";
+    private const string QuickClipUninstall = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{90FB3786-4F27-41D1-B7D6-44E671DE28CA}_is1";
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     internal static async Task<int> Offer()
     {
+        string? work = null;
         try
         {
-            if (!Updater.IsPersonalInstalledCopy || !AppProfile.UsesDefaultDataRoot || !Shell.SingleInstance.TryBecomePrimary() ||
-                !PersonalInstaller.CanStartInstalledApp() || !File.Exists(Path.Combine(AppProfile.SettingsDirectory, "settings.json")))
-                throw new InvalidOperationException("Exit QuickClip from the tray and finish any pending update. An installed Personal profile is required.");
-            using var startup = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            if (startup?.GetValue("QuickClip Personal") != null)
-                throw new InvalidOperationException("Please disable QuickClip startup in Settings before transferring. This avoids two recorders at sign-in.");
+            if (!Updater.IsPersonalInstalledCopy || !AppProfile.UsesDefaultDataRoot ||
+                !Shell.SingleInstance.TryBecomePrimary() || !PersonalInstaller.CanStartInstalledApp() ||
+                PersonalInstaller.PendingRecoveryScript() != null)
+                throw new InvalidOperationException("Finish the current update and close QuickClip before retrying.");
+            // Holding the named object prevents a default-profile Muninn from starting during publication.
+            using var muninn = new Mutex(false, @"Local\Muninn.Instance", out bool newMutex);
+            if (!newMutex) throw new InvalidOperationException("Close Muninn before the upgrade and reopen QuickClip.");
+            var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var root = Path.Combine(local, "Muninn Transfer");
-            var shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Muninn (transferred).lnk");
-            if (Path.Exists(root) || Path.Exists(shortcut))
-                throw new IOException("A transfer folder or shortcut already exists. No files were replaced.");
-            if (MessageBox.Show("Download Muninn 0.0.1 (249 MB) and copy your settings and library into a separate portable profile?\n\n" +
-                "Your recordings stay in place. Both apps can edit the same media. QuickClip and any installed Muninn profile stay separate. " +
-                "Recording starts off. Close both apps and their installers before continuing.\n\nDestination: " + root,
-                "Transfer to Muninn", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return 0;
-            var progress = new Window { Title = "Transfer to Muninn", Width = 460, Height = 145,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen, ResizeMode = ResizeMode.NoResize,
-                Content = new System.Windows.Controls.TextBlock { Text = "Downloading and checking Muninn, then copying your library.\nYour original files will stay in place.", Margin = new Thickness(18) } };
+            var targetSettings = Path.Combine(roaming, "Muninn");
+            var targetLocal = Path.Combine(local, "Muninn");
+            var root = Path.Combine(local, "Muninn Migration");
+            PersonalInstaller.RequireOrdinaryPath(root);
+            Directory.CreateDirectory(root);
+            work = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName;
+            bool hasLegacy = File.Exists(Path.Combine(AppProfile.SettingsDirectory, "settings.json"));
+            bool conflict = Path.Exists(targetSettings) || Path.Exists(targetLocal);
+            if (hasLegacy && conflict &&
+                MessageBox.Show("Muninn already has settings or local data. To import your QuickClip library, the existing Muninn profile will be kept in backup folders next to its original location. Continue with the import?",
+                    "Upgrade to Muninn", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return 0;
+
+            string oldExe = Environment.ProcessPath!;
+            string uninstaller = RegisteredUninstaller(oldExe);
+            var status = new System.Windows.Controls.TextBlock { Text = "Downloading the verified Muninn installer...", Margin = new Thickness(18), TextWrapping = TextWrapping.Wrap };
+            var window = new Window { Title = "Upgrading to Muninn", Width = 470, Height = 132,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen, ResizeMode = ResizeMode.NoResize, Content = status };
             bool busy = true;
-            progress.Closing += (_,e) => e.Cancel = busy;
-            progress.Show();
-            string app;
+            window.Closing += (_, e) => e.Cancel = busy;
+            window.Show();
+            string exe;
             try
             {
-                app = await Transfer(root, AppProfile.SettingsDirectory, AppProfile.LocalDirectory,
-                    AppProfile.ClipsDirectory, AppProfile.SharedDirectory);
+                exe = await InstallMuninn(work);
+                status.Text = "Moving your settings and library into Muninn. Your videos stay where they are.";
+                if (hasLegacy)
+                {
+                    var candidate = await Task.Run(() => PrepareProfile(work, Path.GetDirectoryName(exe)!,
+                        AppProfile.SettingsDirectory, AppProfile.LocalDirectory, AppProfile.ClipsDirectory));
+                    await Task.Run(() => PublishProfile(candidate, targetSettings, targetLocal, conflict, work));
+                }
+                DisableLegacyStartup(oldExe);
+                // The helper must run outside the old installation and wait for this process to exit.
+                status.Text = "Finishing the upgrade. Muninn will open automatically.";
+                StartRetirement(work, oldExe, uninstaller, exe);
             }
-            finally { busy = false; progress.Close(); }
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true)!)!;
-            dynamic link = shell.CreateShortcut(shortcut);
-            link.TargetPath = Path.Combine(app, Launcher);
-            link.WorkingDirectory = app;
-            link.IconLocation = Path.Combine(app, "Muninn.exe") + ",0";
-            link.Save();
-            MessageBox.Show("Open Muninn (transferred) from Start to review recording permissions. To go back, exit Muninn and reopen QuickClip. Changes made in either library will not sync.", "Transfer complete");
+            finally { busy = false; window.Close(); }
             return 0;
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.GetBaseException().Message + "\n\nYour original QuickClip profile was not replaced. Keep any transfer folder for recovery.", "Transfer to Muninn");
+            if (work != null) try { File.WriteAllText(Path.Combine(work,"error.txt"),ex.GetBaseException().Message); } catch { }
+            MessageBox.Show(ex.GetBaseException().Message + "\n\nQuickClip was not removed. Your original settings and recordings are safe. Close other copies and retry the upgrade.",
+                "Upgrade to Muninn", MessageBoxButton.OK, MessageBoxImage.Warning);
             return 1;
         }
     }
 
-    internal static async Task<string> Transfer(string root, string settings, string local, string clips, string shared, Action? beforePublish = null)
+    private static string RegisteredUninstaller(string exe)
     {
-        if (Path.Exists(root)) throw new IOException("Transfer destination already exists.");
-        var work = Path.GetTempPath();
-        string zip = Path.Combine(work, $"muninn-{Guid.NewGuid():N}.zip");
+        string folder = Path.GetDirectoryName(exe)!;
+        using var key = Registry.CurrentUser.OpenSubKey(QuickClipUninstall);
+        if (!string.Equals((key?.GetValue("InstallLocation") as string)?.TrimEnd('\\'), folder, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Could not verify QuickClip's installed product registration.");
+        string? uninstaller = (key?.GetValue("UninstallString") as string)?.Trim('"');
+        if (uninstaller == null || !string.Equals(Path.GetDirectoryName(uninstaller), folder, StringComparison.OrdinalIgnoreCase) ||
+            !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(uninstaller), @"^unins\d+\.exe$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
+            !File.Exists(uninstaller))
+            throw new IOException("Could not verify QuickClip's uninstaller.");
+        PersonalInstaller.RequireOrdinaryPath(uninstaller);
+        return uninstaller;
+    }
+
+    private static async Task<string> InstallMuninn(string work)
+    {
+        using var current = Registry.CurrentUser.OpenSubKey(MuninnInstall);
+        string? existing = current?.GetValue("Executable") as string;
+        string destination = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Muninn");
+        if (existing != null)
+        {
+            PersonalInstaller.RequireOrdinaryPath(existing);
+            if (!File.Exists(existing) || !string.Equals(Path.GetFileName(existing), "Muninn.exe", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The existing Muninn registration is invalid.");
+            if (FileVersionInfo.GetVersionInfo(existing).FileVersion?.Trim() != "0.0.1.0")
+                throw new IOException("A different Muninn version is already installed. No downgrade was attempted.");
+            destination = Path.GetDirectoryName(existing)!;
+        }
+        else if (Path.Exists(destination))
+            throw new IOException("A Muninn installation folder already exists without a registered installer. No files were overwritten.");
+
+        string setup = Path.Combine(work, "Muninn-0.0.1-setup.exe");
         using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        using var input = await client.GetStreamAsync(Url, timeout.Token);
-        using var file = new FileStream(zip, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose);
-        var buffer = new byte[81920];
-        int read;
-        while ((read = await input.ReadAsync(buffer, timeout.Token)) > 0)
+        using (var input = await client.GetStreamAsync(SetupUrl, timeout.Token))
+        using (var output = new FileStream(setup, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
         {
-            if (file.Length + read > Bytes) throw new InvalidDataException("Unexpected download size.");
-            await file.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await input.ReadAsync(buffer, timeout.Token)) > 0)
+            {
+                if (output.Length + read > SetupBytes) throw new InvalidDataException("Unexpected installer size.");
+                await output.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+            }
+            output.Position = 0;
+            if (output.Length != SetupBytes || Convert.ToHexString(await SHA256.HashDataAsync(output, timeout.Token)) != SetupHash)
+                throw new InvalidDataException("Muninn installer verification failed.");
+            output.Flush(true);
         }
-        file.Position = 0;
-        if (file.Length != Bytes || Convert.ToHexString(await SHA256.HashDataAsync(file, timeout.Token)) != Digest)
-            throw new InvalidDataException("Muninn download verification failed.");
-        file.Position = 0;
-        return await Task.Run(() =>
-        {
-            if (Path.Exists(root)) throw new IOException("Transfer destination already exists.");
-            Directory.CreateDirectory(root);
-            PersonalInstaller.RequireOrdinaryPath(root);
-            string stage = Directory.CreateDirectory(Path.Combine(root, "Backup")).FullName;
-            string app = Path.Combine(root, "Muninn");
-            ZipFile.ExtractToDirectory(file, root, false);
-            if (!File.Exists(Path.Combine(app, Launcher)) || !File.Exists(Path.Combine(app, "Muninn.exe")))
-                throw new InvalidDataException("Missing portable launcher.");
+        // Keep the verified bytes locked against changes while Setup opens and runs them.
+        using var readLock = new FileStream(setup, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (Convert.ToHexString(await SHA256.HashDataAsync(readLock)) != SetupHash)
+            throw new InvalidDataException("Muninn installer changed before launch.");
+        var info = new ProcessStartInfo(setup) { UseShellExecute = false, WorkingDirectory = work };
+        foreach (var arg in new[] { "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART",
+            "/RESTARTEXITCODE=20", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/DIR=" + destination, "/LOG=" + Path.Combine(work,"setup.log") })
+            info.ArgumentList.Add(arg);
+        using var process = Process.Start(info) ?? throw new IOException("Could not start Muninn Setup.");
+        await process.WaitForExitAsync();
+        if (process.ExitCode != 0) throw new IOException("Muninn Setup exited with code " + process.ExitCode);
+        using var registered = Registry.CurrentUser.OpenSubKey(MuninnInstall);
+        string exe = Path.Combine(destination, "Muninn.exe");
+        if (!string.Equals(registered?.GetValue("Executable") as string, exe, StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(exe) || FileVersionInfo.GetVersionInfo(exe).FileVersion?.Trim() != "0.0.1.0")
+            throw new IOException("Muninn installation could not be verified.");
+        PersonalInstaller.RequireOrdinaryPath(exe);
+        return exe;
+    }
+    internal static void CopyVerified(string source, string destination)
+    {
+        PersonalInstaller.RequireOrdinaryPath(source);
+        PersonalInstaller.RequireOrdinaryPath(destination);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        input.CopyTo(output);
+        output.Flush(true);
+        input.Position = output.Position = 0;
+        if (!SHA256.HashData(input).SequenceEqual(SHA256.HashData(output)))
+            throw new IOException("Profile copy verification failed.");
+    }
 
-            // The pinned release contains the exact schema upgrader for v0.0.1.
-            // Keep this version-specific adapter out of subsequent Muninn packages.
-            var assembly = Assembly.LoadFrom(Path.Combine(app, "Muninn.dll"));
-            Type Api(string name) => assembly.GetType("QuickClip.Updates." + name, true)!;
-            var api = Api("PersonalProfileMigration");
-            var request = Activator.CreateInstance(Api("PersonalProfileMigrationRequest"))!;
-            string target = Path.Combine(app, "Data");
-            void Set(string name, object value) => request.GetType().GetProperty(name)!.SetValue(request, value);
-            Set("SourceSettingsDirectory", settings);
-            Set("SourceLocalDirectory", local);
-            Set("LegacyDefaultClipsDirectory", clips);
-            Set("LegacySharedDirectory", shared);
-            Set("StagingRoot", stage);
-            Set("TargetSettingsDirectory", Path.Combine(target, "settings"));
-            Set("TargetLocalDirectory", Path.Combine(target, "local"));
-            Set("SourceQuiescenceConfirmed", true);
-            // The separate portable edition takes over no registry entries.
-            Set("LegacyRegistrationsConfirmedResolved", true);
-            object active = api.GetMethod("ActivatePortable")!.Invoke(null, [request, CancellationToken.None])!;
-            try
+    private static void CopyTree(string source, string destination)
+    {
+        PersonalInstaller.RequireOrdinaryPath(source);
+        PersonalInstaller.RequireOrdinaryPath(destination);
+        Directory.CreateDirectory(destination);
+        foreach (string item in Directory.EnumerateFileSystemEntries(source))
+        {
+            PersonalInstaller.RequireOrdinaryPath(item);
+            string next = Path.Combine(destination, Path.GetFileName(item));
+            if (Directory.Exists(item)) CopyTree(item, next);
+            else CopyVerified(item, next);
+        }
+    }
+
+    // Copy only the persistent library and settings inputs. Log files, thumbnails, old
+    // installer state and shared-export folders are not inputs to the schema upgrade.
+    // The original profile and every video remain available for rollback.
+    internal static (string Settings, string Local, string EmptyShared) Snapshot(string work, string settings, string local)
+    {
+        string snapshot = Directory.CreateDirectory(Path.Combine(work, "source")).FullName;
+        string outputSettings = Directory.CreateDirectory(Path.Combine(snapshot, "settings")).FullName;
+        string outputLocal = Directory.CreateDirectory(Path.Combine(snapshot, "local")).FullName;
+        string emptyShared = Directory.CreateDirectory(Path.Combine(work, "shared-placeholder")).FullName;
+        CopyVerified(Path.Combine(settings,"settings.json"), Path.Combine(outputSettings,"settings.json"));
+        string profiles = Path.Combine(settings,"game-recording-profiles.json");
+        if (File.Exists(profiles)) CopyVerified(profiles, Path.Combine(outputSettings,Path.GetFileName(profiles)));
+        foreach (var name in new[] { "clip-details", "editor-recovery" })
+        {
+            string input = Path.Combine(local,name);
+            if (Directory.Exists(input)) CopyTree(input, Path.Combine(outputLocal,name));
+        }
+        foreach (var name in new[] { "clips.sqlite3", "clips.sqlite3-wal", "clips.sqlite3-journal" })
+        {
+            string input = Path.Combine(local,"library",name);
+            if (File.Exists(input)) CopyVerified(input, Path.Combine(outputLocal,"library",name));
+        }
+        return (outputSettings, outputLocal, emptyShared);
+    }
+
+    internal static string PrepareProfile(string work, string assemblyFolder, string settings, string local, string clips)
+    {
+        var snapshot = Snapshot(work, settings, local);
+        string backup = Directory.CreateDirectory(Path.Combine(work,"verified-backup")).FullName;
+        var assembly = Assembly.LoadFrom(Path.Combine(assemblyFolder, "Muninn.dll"));
+        Type Api(string name) => assembly.GetType("QuickClip.Updates." + name, true)!;
+        var api = Api("PersonalProfileMigration");
+        var request = Activator.CreateInstance(Api("PersonalProfileMigrationRequest"))!;
+        string target = Path.Combine(work, "activated");
+        void Set(string name, object value) => request.GetType().GetProperty(name)!.SetValue(request, value);
+        Set("SourceSettingsDirectory", snapshot.Settings);
+        Set("SourceLocalDirectory", snapshot.Local);
+        Set("LegacyDefaultClipsDirectory", clips);
+        // Original shared export files stay in place: they are neither migrated nor expired by Muninn.
+        Set("LegacySharedDirectory", snapshot.EmptyShared);
+        Set("StagingRoot", backup);
+        Set("TargetSettingsDirectory", Path.Combine(target, "settings"));
+        Set("TargetLocalDirectory", Path.Combine(target, "local"));
+        Set("SourceQuiescenceConfirmed", true);
+        // Only the candidate is activated here. Actual existing registrations are retired after publication.
+        Set("LegacyRegistrationsConfirmedResolved", true);
+        api.GetMethod("ActivatePortable")!.Invoke(null, [request, CancellationToken.None]);
+        api.GetMethod("ReadPortableActivation")!.Invoke(null, [backup, target]);
+        return target;
+    }
+
+    internal static void PublishProfile(string candidate, string settings, string local, bool replaceExisting, string work,
+        Action? afterFirst = null)
+    {
+        string id = Path.GetFileName(work);
+        var pairs = new[] { (From: Path.Combine(candidate,"settings"), To: settings), (From: Path.Combine(candidate,"local"), To: local) };
+        string Incoming(string path) => path + ".incoming-" + id;
+        string Backup(string path) => path + ".before-" + id;
+        var moved = new List<string>();
+        var backedUp = new List<string>();
+        foreach (var pair in pairs)
+        {
+            PersonalInstaller.RequireOrdinaryPath(pair.To);
+            if (File.Exists(pair.To) || (!replaceExisting && Path.Exists(pair.To)) ||
+                Path.Exists(Incoming(pair.To)) || Path.Exists(Backup(pair.To)))
+                throw new IOException("An existing Muninn profile was not overwritten.");
+            CopyTree(pair.From, Incoming(pair.To));
+        }
+        File.WriteAllText(Path.Combine(work,"publication.json"),System.Text.Json.JsonSerializer.Serialize(
+            pairs.Select(p => new { Destination = p.To, Incoming = Incoming(p.To), Backup = Backup(p.To) })));
+        try
+        {
+            foreach (var pair in pairs)
             {
-                api.GetMethod("ReadPortableActivation")!.Invoke(null, [stage, target]);
-                beforePublish?.Invoke();
-                return app;
+                if (Directory.Exists(pair.To))
+                {
+                    if (!replaceExisting) throw new IOException("A Muninn profile appeared during migration.");
+                    Directory.Move(pair.To, Backup(pair.To));
+                    backedUp.Add(pair.To);
+                }
+                Directory.Move(Incoming(pair.To), pair.To);
+                moved.Add(pair.To);
+                if (moved.Count == 1) afterFirst?.Invoke();
             }
-            catch
-            {
-                api.GetMethod("RollbackPortable")!.Invoke(null, [stage, active, true]);
-                throw;
-            }
-        });
+            File.WriteAllText(Path.Combine(work,"profile-published"),"verified");
+        }
+        catch
+        {
+            foreach (var p in moved.AsEnumerable().Reverse()) Directory.Move(p, Incoming(p));
+            foreach (var p in backedUp.AsEnumerable().Reverse()) Directory.Move(Backup(p), p);
+            File.WriteAllText(Path.Combine(work,"profile-rolled-back"),"restored");
+            throw;
+        }
+    }
+
+    private static void DisableLegacyStartup(string oldExe)
+    {
+        using var startup = Registry.CurrentUser.OpenSubKey(RunKey,true);
+        if (startup?.GetValue("QuickClip Personal") is string command &&
+            string.Equals(command, "\"" + oldExe + "\" --windows-startup", StringComparison.OrdinalIgnoreCase))
+            startup.DeleteValue("QuickClip Personal", false);
+    }
+
+    private static void StartRetirement(string work, string oldExe, string uninstaller, string muninn)
+    {
+        string script = Path.Combine(work, "finish.ps1");
+        using (var input = typeof(MuninnTransfer).Assembly.GetManifestResourceStream("QuickClip.MuninnRetirement.ps1") ??
+            throw new InvalidOperationException("Retirement helper missing."))
+        using (var output = new FileStream(script,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            input.CopyTo(output);
+        var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "System32","WindowsPowerShell","v1.0","powershell.exe")) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = work };
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+            "-BridgePid", Environment.ProcessId.ToString(), "-BridgeStart", Process.GetCurrentProcess().StartTime.ToFileTimeUtc().ToString(),
+            "-OldExe", oldExe, "-Uninstaller", uninstaller, "-MuninnExe", muninn })
+            info.ArgumentList.Add(arg);
+        if (Process.Start(info) is not Process child) throw new IOException("Could not start the upgrade finalizer.");
+        child.Dispose();
     }
 }

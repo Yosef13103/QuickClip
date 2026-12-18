@@ -1,59 +1,83 @@
-using System.Text.Json;
-using QuickClip.Library;
 using QuickClip.Updates;
 
 namespace QuickClip.Tests;
 
 public class MuninnTransferTests
 {
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Transfer_and_interrupted_publication(bool interrupt)
+    [Fact]
+    public void Snapshot_ignores_logs_and_keeps_original_media()
     {
-        if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
-            throw Xunit.Sdk.SkipException.ForSkip("Isolated hosted Windows only");
-        var root = Directory.CreateTempSubdirectory("upgrade-").FullName;
-        string Dir(string name) => Directory.CreateDirectory(Path.Combine(root,name)).FullName;
-        string settings = Dir("settings"), local = Dir("local"), clips = Dir("clips"), shared = Dir("shared");
-        string original = Path.Combine(settings, "settings.json");
-        var json = JsonSerializer.Serialize(new {RecordingEnabled=true, ClipsFolder=clips, BufferSeconds=47});
-        File.WriteAllText(original,json);
-        string db = Path.Combine(Dir(@"local\library"),"clips.sqlite3");
-        using (var c = new LibraryDatabase(db).Open())
-        using (var cmd = c.CreateCommand())
+        var root = Directory.CreateTempSubdirectory("muninn-snapshot-").FullName;
+        try
         {
-            cmd.CommandText = "INSERT INTO tags(name,name_key) VALUES ('Keep','KEEP')";
-            cmd.ExecuteNonQuery();
+            string Dir(string name) => Directory.CreateDirectory(Path.Combine(root,name)).FullName;
+            string settings=Dir("old-settings"), local=Dir("old-local"), shared=Dir("shared"), work=Dir("work");
+            File.WriteAllText(Path.Combine(settings,"settings.json"),"{\"BufferSeconds\":47}");
+            File.WriteAllText(Path.Combine(settings,"game-recording-profiles.json"),"{}");
+            File.WriteAllText(Path.Combine(local,"quickclip.log"),"old log");
+            File.WriteAllText(Path.Combine(Dir(@"old-local\library"),"clips.sqlite3"),"library");
+            File.WriteAllText(Path.Combine(Dir(@"old-local\thumbs"),"cache"),"regenerable");
+            for (int i=0;i<5;i++) File.WriteAllText(Path.Combine(shared,i+".mp4"),"fixture "+i);
+            var snapshot=MuninnTransfer.Snapshot(work,settings,local);
+            Assert.Equal("{\"BufferSeconds\":47}",File.ReadAllText(Path.Combine(snapshot.Settings,"settings.json")));
+            Assert.Equal("library",File.ReadAllText(Path.Combine(snapshot.Local,"library","clips.sqlite3")));
+            Assert.False(File.Exists(Path.Combine(snapshot.Local,"quickclip.log")));
+            Assert.False(Directory.Exists(Path.Combine(snapshot.Local,"thumbs")));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(snapshot.EmptyShared));
+            Assert.Equal(5,Directory.GetFiles(shared).Length);
+            Assert.Equal("old log",File.ReadAllText(Path.Combine(local,"quickclip.log")));
         }
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        var old = File.ReadAllBytes(db);
-        string destination = Path.Combine(root,"Transfer");
-        Task<string> Run() => MuninnTransfer.Transfer(destination,settings,local,clips,shared,
-            () => { if (interrupt) throw new IOException("test interruption"); });
-        string data = Path.Combine(destination,"Muninn","Data");
-        if (interrupt)
+        finally { Directory.Delete(root,true); }
+    }
+
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(false,true)]
+    [InlineData(true,false)]
+    [InlineData(true,true)]
+    public void Publication_preserves_existing_profile_and_rolls_back(bool existing,bool fail)
+    {
+        var root=Directory.CreateTempSubdirectory("muninn-publication-").FullName;
+        try
         {
-            var failure = await Assert.ThrowsAsync<IOException>(Run);
-            Assert.Equal("test interruption",failure.Message);
-            Assert.False(Directory.Exists(data));
+            string Dir(string name)=>Directory.CreateDirectory(Path.Combine(root,name)).FullName;
+            string candidate=Dir("candidate"), work=Dir("transaction");
+            File.WriteAllText(Path.Combine(Dir(@"candidate\settings"),"settings.json"),"new settings");
+            File.WriteAllText(Path.Combine(Dir(@"candidate\local"),"library"),"new library");
+            string settings=Path.Combine(root,"settings"), local=Path.Combine(root,"local");
+            if (existing)
+            {
+                File.WriteAllText(Path.Combine(Dir("settings"),"settings.json"),"old settings");
+                File.WriteAllText(Path.Combine(Dir("local"),"library"),"old library");
+                Assert.Throws<IOException>(()=>MuninnTransfer.PublishProfile(candidate,settings,local,false,work));
+            }
+            void Publish()=>MuninnTransfer.PublishProfile(candidate,settings,local,existing,work,
+                ()=>{if(fail) throw new IOException("injected publication failure");});
+            if (fail)
+            {
+                Assert.Throws<IOException>(Publish);
+                Assert.Equal(existing,Directory.Exists(settings));
+                Assert.Equal(existing,Directory.Exists(local));
+                if (existing)
+                {
+                    Assert.Equal("old settings",File.ReadAllText(Path.Combine(settings,"settings.json")));
+                    Assert.Equal("old library",File.ReadAllText(Path.Combine(local,"library")));
+                }
+                Assert.True(File.Exists(Path.Combine(work,"profile-rolled-back")));
+            }
+            else
+            {
+                Publish();
+                Assert.Equal("new settings",File.ReadAllText(Path.Combine(settings,"settings.json")));
+                Assert.Equal("new library",File.ReadAllText(Path.Combine(local,"library")));
+                if (existing)
+                {
+                    Assert.Equal("old settings",File.ReadAllText(Path.Combine(settings+".before-transaction","settings.json")));
+                    Assert.Equal("old library",File.ReadAllText(Path.Combine(local+".before-transaction","library")));
+                }
+            }
+            Assert.Equal("new settings",File.ReadAllText(Path.Combine(candidate,"settings","settings.json")));
         }
-        else
-        {
-            string app = await Run();
-            Assert.True(File.Exists(Path.Combine(app,MuninnTransfer.Launcher)));
-            using var profile = JsonDocument.Parse(File.ReadAllText(Path.Combine(data,"settings","settings.json")));
-            Assert.False(profile.RootElement.GetProperty("RecordingEnabled").GetBoolean());
-            Assert.Equal(47,profile.RootElement.GetProperty("BufferSeconds").GetInt32());
-            Assert.Equal(clips,profile.RootElement.GetProperty("ClipsFolder").GetString());
-            using var c = new Microsoft.Data.Sqlite.SqliteConnection("Data Source="+Path.Combine(data,@"local\library\clips.sqlite3")+";Mode=ReadOnly");
-            c.Open();
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = "SELECT name FROM tags WHERE name_key='KEEP'";
-            Assert.Equal("Keep",cmd.ExecuteScalar());
-            await Assert.ThrowsAsync<IOException>(Run);
-        }
-        Assert.Equal(json,File.ReadAllText(original));
-        Assert.Equal(old,File.ReadAllBytes(db));
+        finally { Directory.Delete(root,true); }
     }
 }
