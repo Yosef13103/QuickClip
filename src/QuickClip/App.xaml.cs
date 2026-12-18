@@ -65,7 +65,7 @@ public partial class App : Application
             return;
         }
 
-        // The 1.3.3 installed Personal build is the terminal update bridge.
+        // The installed Personal build is the terminal migration bridge.
         // The original updater restarts this executable with no arguments.
         if (AppProfile.IsPersonal && AppProfile.UsesDefaultDataRoot && Updates.Updater.IsPersonalInstalledCopy)
         {

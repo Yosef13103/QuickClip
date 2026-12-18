@@ -1,9 +1,89 @@
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
 using QuickClip.Updates;
 
 namespace QuickClip.Tests;
 
 public class MuninnTransferTests
 {
+    [Theory]
+    [InlineData("0.1.1")]
+    [InlineData("0.1.2")]
+    [InlineData("12.34.56")]
+    public async Task Resolves_the_official_latest_setup_without_a_pinned_Muninn_version(string version)
+    {
+        using var client = new HttpClient(new Handler(request =>
+        {
+            Assert.Equal("https://api.github.com/repos/Yosef13103/Muninn/releases/latest", request.RequestUri!.AbsoluteUri);
+            return new(HttpStatusCode.OK) { Content = new StringContent(ReleaseJson(version)) };
+        }));
+        var release = await MuninnTransferRelease.ReadLatestAsync(client, default);
+        Assert.Equal(version + ".0", release.FileVersion);
+        Assert.Equal($"Muninn-{version}-setup.exe", release.Name);
+        Assert.Equal($"https://github.com/Yosef13103/Muninn/releases/download/v{version}/{release.Name}", release.Url);
+        Assert.Equal(123L, release.Size);
+        Assert.Equal(new string('A', 64), release.Sha256);
+    }
+
+    [Fact]
+    public void Rejects_unverifiable_installers_and_nonstable_releases()
+    {
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", draft: true)));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", prerelease: true)));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2-rc1")));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", digest: "missing")));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", host: "example.com")));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", assetCount: 2)));
+        Assert.Throws<InvalidDataException>(() => MuninnTransferRelease.Parse(ReleaseJson("0.1.2", assetCount: 0)));
+    }
+
+    [Theory]
+    [InlineData("https://release-assets.githubusercontent.com/test", true)]
+    [InlineData("https://example.com/test", false)]
+    [InlineData("http://release-assets.githubusercontent.com/test", false)]
+    public async Task Installer_redirect_is_limited_to_GitHub_release_assets(string redirect, bool allowed)
+    {
+        var release = MuninnTransferRelease.Parse(ReleaseJson("0.1.2"));
+        var requests = new List<string>();
+        using var client = new HttpClient(new Handler(request =>
+        {
+            string uri = request.RequestUri!.AbsoluteUri;
+            requests.Add(uri);
+            return uri == release.Url
+                ? new(HttpStatusCode.Found) { Headers = { Location = new Uri(redirect) } }
+                : new(HttpStatusCode.OK);
+        }));
+        if (allowed)
+        {
+            using var response = await release.OpenInstallerAsync(client, default);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        else
+            await Assert.ThrowsAsync<InvalidDataException>(() => release.OpenInstallerAsync(client, default));
+        Assert.Equal(allowed ? [release.Url, redirect] : new[] { release.Url }, requests);
+    }
+
+    private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request));
+    }
+
+    private static string ReleaseJson(string version, bool draft = false, bool prerelease = false,
+        string? digest = null, string host = "github.com", int assetCount = 1) =>
+        JsonSerializer.Serialize(new
+        {
+            tag_name = "v" + version, html_url = $"https://github.com/Yosef13103/Muninn/releases/tag/v{version}",
+            draft, prerelease,
+            assets = Enumerable.Repeat(new
+            {
+                name = $"Muninn-{version}-setup.exe", size = 123, state = "uploaded",
+                digest = digest ?? "sha256:" + new string('a', 64),
+                browser_download_url = $"https://{host}/Yosef13103/Muninn/releases/download/v{version}/Muninn-{version}-setup.exe",
+            }, assetCount)
+        });
+
     [Fact]
     public void Snapshot_ignores_logs_and_keeps_original_media()
     {
