@@ -4,8 +4,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('Default','Alternate')][string]$Layout,
     [Parameter(Mandatory)][string]$CandidateSetup,
     [Parameter(Mandatory)][string]$CandidatePayload,
-    [ValidateSet('1.2.0','1.2.2')][string]$ReleasedVersion = '1.2.0',
-    [ValidateSet('1.2.1','1.3.1','1.3.2')][string]$CandidateVersion = '1.2.1'
+    [ValidateSet('1.2.0','1.2.2','1.3.2')][string]$ReleasedVersion = '1.2.0',
+    [ValidateSet('1.2.1','1.3.1','1.3.2','1.3.3')][string]$CandidateVersion = '1.2.1'
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner only.' }
@@ -80,6 +80,7 @@ try {
     $releasedPin = switch ($ReleasedVersion) {
         '1.2.0' { @{ Size=134864259; Sha256='087bc18fbc57930f1c3bfca53720562ee8a2ae2184443650cd2091fe2291e916' } }
         '1.2.2' { @{ Size=134857168; Sha256='14f90c04db9c57b63793be8ec6147ad3281451a148a21417164cff29d76c793e' } }
+        '1.3.2' { @{ Size=134988074; Sha256='8bf7aacdbee876d4627297a8dff5fd096654f37e0880201371868c312a980de6' } }
         default { throw 'Unpinned released baseline.' }
     }
     $releasedUrl = "https://github.com/Yosef13103/QuickClip/releases/download/personal-v$ReleasedVersion/QuickClip-Personal-$ReleasedVersion-setup.exe"

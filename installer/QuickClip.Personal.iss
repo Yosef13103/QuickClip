@@ -36,6 +36,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
+Name: "{autoprograms}\Transfer to Muninn"; Filename: "{app}\QuickClip.exe"; Parameters: "--transfer-to-muninn"
 Name: "{autoprograms}\QuickClip Personal"; Filename: "{app}\QuickClip.exe"
 
 [Run]

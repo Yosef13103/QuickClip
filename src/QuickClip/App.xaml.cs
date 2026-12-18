@@ -19,6 +19,8 @@ public partial class App : Application
     // (and then a second QuickClip window would open beside this one).
     private QuickClip.MainWindow? _main;
 
+    private async Task OfferTransferAsync() => Shutdown(await Updates.MuninnTransfer.Offer());
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -27,6 +29,11 @@ public partial class App : Application
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
         var args = e.Args;
+        if (AppProfile.IsPersonal && args is ["--transfer-to-muninn"])
+        {
+            _ = OfferTransferAsync();
+            return;
+        }
         if (args.Length == 3 && args[0] == "--benchmark-video" && AppProfile.IsPersonal)
         {
             _ = BenchmarkAndQuitAsync(args[1], args[2]);
