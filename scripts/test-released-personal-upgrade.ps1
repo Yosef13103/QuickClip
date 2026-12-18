@@ -146,6 +146,21 @@ throw new InvalidDataException("Released worker resource missing.");
     if ($ExpectMuninnTransfer) {
         $null=New-Item -ItemType Directory -Path $local -Force
         Set-Content -LiteralPath (Join-Path $local 'quickclip.log') -Value 'obsolete diagnostics'
+        $seedSource=Join-Path $scratch 'SeedLibrary.cs'
+        $seedProject=Join-Path $scratch 'SeedLibrary.csproj'
+        Set-Content -LiteralPath $seedSource -Encoding utf8 -Value @(
+            'using System; using System.IO; using System.Reflection; using System.Runtime.Loader; using System.Runtime.InteropServices; using System.Data.Common;',
+            'string folder=Path.GetDirectoryName(args[0])!;',
+            'AssemblyLoadContext.Default.Resolving += (context,name) => { string file=Path.Combine(folder,name.Name+".dll"); return File.Exists(file)?context.LoadFromAssemblyPath(file):null; };',
+            'string sqlite=Path.Combine(folder,"e_sqlite3.dll"); if(File.Exists(sqlite)) NativeLibrary.Load(sqlite);',
+            'var assembly=Assembly.LoadFrom(args[0]); var type=assembly.GetType("QuickClip.Library.LibraryDatabase",true)!;',
+            'var db=Activator.CreateInstance(type,args[1]); using var connection=(DbConnection)type.GetMethod("Open")!.Invoke(db,null)!;',
+            'using var cmd=connection.CreateCommand();cmd.CommandText="INSERT INTO tags(name,name_key) VALUES (''Keep'',''KEEP'')";cmd.ExecuteNonQuery();'
+        )
+        Set-Content -LiteralPath $seedProject -Value '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableDefaultCompileItems>false</EnableDefaultCompileItems><PlatformTarget>x64</PlatformTarget></PropertyGroup><ItemGroup><Compile Include="SeedLibrary.cs" /></ItemGroup></Project>'
+        $db=Join-Path $local 'library\clips.sqlite3'
+        dotnet run --project $seedProject -- (Join-Path $destination 'QuickClip.dll') $db
+        if($LASTEXITCODE -or !(Test-Path -LiteralPath $db)){throw 'Could not seed the actual released library schema'}
     }
     $parent = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru
     Wait-Until {
@@ -159,11 +174,6 @@ throw new InvalidDataException("Released worker resource missing.");
         $null=New-Item -ItemType Directory -Path $shared -Force
         1..5 | ForEach-Object { Set-Content -LiteralPath (Join-Path $shared "$_.mp4") -Value "shared fixture $_" }
         $sharedProof = @(Get-ChildItem $shared -File | Get-FileHash)
-        $db=Join-Path $local 'library\clips.sqlite3'
-        Wait-Until { Test-Path -LiteralPath $db } 30 'Released app never opened its library.'
-        Set-Content -LiteralPath (Join-Path $scratch 'seed.py') -Value 'import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=15);c.execute("INSERT INTO tags(name,name_key) VALUES (?,?)",("Keep","KEEP"));c.commit();c.close()'
-        python (Join-Path $scratch 'seed.py') $db
-        if ($LASTEXITCODE) {throw 'Could not seed legacy library'}
         $runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         if (!(Test-Path $runKey)) {$null=New-Item -Path $runKey -Force}
         Set-ItemProperty -LiteralPath $runKey -Name 'QuickClip Personal' -Value ('"{0}" --windows-startup' -f $exe)
